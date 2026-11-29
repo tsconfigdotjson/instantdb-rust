@@ -37,7 +37,7 @@ the replay leg (three PR seeds, ten nightly): they are cheap HTTP/socket round
 trips behind a generated setup, so they add no leg to the inventory while still
 getting their own seed list (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`). The
 schema-push planner seeds (`schemapush`) ride the four perms legs through
-`LAYER_SHARDS schemapush:k/4`: one PR seed on each of perms-1/2/3 and three
+`LAYER_SHARDS schemapush:k/4`: one PR seed on each of perms-1..4 and three
 nightly seeds per perms leg run together (`FUZZ_SCHEMAPUSH_JOBS`); a planner
 seed is seconds of work and a perms leg's single PR seed leaves it shorter
 than the seed legs. The other
@@ -713,7 +713,14 @@ everything and checks coverage itself, as before.
   maps) / steps; the apply result (`transaction`, steps with job ids,
   `indexing-jobs`); the settled jobs (type, status, stage, error, invalid
   triple samples with their fixed entity ids, error data); the pulled schema
-  and attrs; every write's status / error envelope. Only server-chosen values
+  and attrs; every write's status / error envelope. Legacy answers the pull
+  (and the plan) from its attr cache, which a write's new inferred type
+  reaches only when the WAL feed evicts it, so while legacy's pull differs
+  from rust's only by `inferred-types` lists that are strict subsets of
+  rust's, the layer re-pulls legacy (every 100 ms, at most 5 s; counted as
+  `legacyAttrCacheLag`) and then compares exactly (`legacyInferredTypesLag`
+  in lib.mjs, pinned by `attr-cache-lag.test.mjs`; seed 607, nightly run
+  46142329924). Only server-chosen values
   are normalized: an attr / ident id becomes the name of the attr it belongs
   to on that server (`attr:posts.slug`, `fwd:posts.slug`), a new attr's id
   `<uuid>`, plus job / group / tx ids and timestamps. Steps are compared in
@@ -733,7 +740,7 @@ everything and checks coverage itself, as before.
   only planned in random rounds. A seed fails unless it saw an errored job,
   a completed job, a refused plan and an in-order step comparison.
   `node fuzz-schema-push.mjs <app> <app> <token> [seed] [rounds]`; seeds
-  601-603 at 30 rounds per PR (`FUZZ_SCHEMAPUSH_SEEDS` /
+  601-603 and 607 at 30 rounds per PR (`FUZZ_SCHEMAPUSH_SEEDS` /
   `FUZZ_SCHEMAPUSH_ROUNDS`), 12 seeds at 100 nightly, three at a time
   (`FUZZ_SCHEMAPUSH_JOBS`), on the perms legs (a seed is seconds of work).
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):

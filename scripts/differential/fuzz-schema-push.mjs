@@ -57,7 +57,7 @@
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, loadAllowlist, makeIdFactory } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyInferredTypesLag, loadAllowlist, makeIdFactory } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -291,7 +291,7 @@ function txView(name, res) {
 // comparison
 
 const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), { prefixes: DIVERGENCE_PREFIXES.schemapush });
-const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0 };
+const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0, legacyAttrCacheLag: 0 };
 class Divergence extends Error {}
 
 function compare(label, views, raw) {
@@ -831,12 +831,32 @@ async function cliStep(label, schema) {
   compare(`${label}/cli-${rename ? "rename" : "delete"}`, { legacy: view("legacy"), rust: view("rust") }, `${e}.${l}`);
 }
 const lastPullBy = { legacy: null, rust: null };
+// Legacy's pull (and the plan after it) reads its attr cache, which a write's
+// new inferred type only reaches once the WAL feed evicts it (lib.mjs
+// legacyInferredTypesLag). While that is the only difference, re-pull legacy;
+// the comparison below is still exact, so a legacy cache that never catches
+// up, or any other difference, still fails.
+const LEGACY_ATTR_CACHE_POLL_MS = 100;
+const LEGACY_ATTR_CACHE_POLLS = 50;
 async function pullBoth(label) {
-  const res = await both((n) => call(n, "GET", `/dash/apps/:app/schema/pull`));
-  for (const n of NAMES) {
+  const pull = (n) => call(n, "GET", `/dash/apps/:app/schema/pull`);
+  const res = await both(pull);
+  const learn = (n) => {
     if (res[n].status === 200) learnAttrs(n, res[n].body.attrs);
-    lastPullBy[n] = res[n].body;
+  };
+  for (const n of NAMES) learn(n);
+  let polls = 0;
+  while (polls < LEGACY_ATTR_CACHE_POLLS && legacyInferredTypesLag(pullView("legacy", res.legacy), pullView("rust", res.rust))) {
+    polls++;
+    await sleep(LEGACY_ATTR_CACHE_POLL_MS);
+    res.legacy = await pull("legacy");
+    learn("legacy");
   }
+  if (polls) {
+    stats.legacyAttrCacheLag++;
+    console.log(`${label}: legacy's attr cache was behind an inferred-types write; re-pulled legacy ${polls} time(s)`);
+  }
+  for (const n of NAMES) lastPullBy[n] = res[n].body;
   compare(label, { legacy: pullView("legacy", res.legacy), rust: pullView("rust", res.rust) });
   if (chance(0.2)) {
     const sa = await both((n) => call(n, "GET", `/superadmin/apps/:app/schema`));

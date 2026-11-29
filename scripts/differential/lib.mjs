@@ -892,6 +892,43 @@ export function firstDifference(a, b, p = "") {
   return { p, a, b };
 }
 
+// Legacy reads attrs (schema/pull, schema/push plans, transactions) from a
+// per-app cache (attr.clj `attr-cache`, `get-by-app-id`). A write whose value
+// type is new for an attr grows `attrs.inferred_types` inside the write's own
+// statement (triple.clj `insert-attr-inferred-types-cte`), but nothing evicts
+// the cache synchronously for that: only the WAL feed does, later
+// (jdbc/cache_evict.clj, "attrs"). So a read right after the write can still
+// see the attr's previous list, while this server's catalog already has the
+// type (fuzz-schema-push seed 607 round 91, run 46142329924: legacy pulled
+// `["number"]`, rust `["number", "string"]`).
+//
+// True when the two views differ and every difference is an `inferred-types`
+// field whose legacy value is null or a strict subset of rust's list: the one
+// shape legacy's lagging cache can produce. The caller re-reads legacy until
+// the cache catches up and then compares exactly; any other difference
+// (rust behind, a different type, a missing key, any other field) is not lag.
+export function legacyInferredTypesLag(legacy, rust) {
+  let lagging = false;
+  const isObj = (v) => v !== null && typeof v === "object";
+  const walk = (a, b, key) => {
+    if (canon(a) === canon(b)) return true;
+    if (key === "inferred-types") {
+      if (!Array.isArray(b) || !(a === null || Array.isArray(a))) return false;
+      const la = a ?? [];
+      if (new Set(la).size !== la.length || la.length >= b.length || !la.every((t) => b.includes(t))) return false;
+      lagging = true;
+      return true;
+    }
+    if (!isObj(a) || !isObj(b) || Array.isArray(a) !== Array.isArray(b)) return false;
+    if (Array.isArray(a) && a.length !== b.length) return false;
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (!(k in a) || !(k in b) || !walk(a[k], b[k], k)) return false;
+    }
+    return true;
+  };
+  return walk(legacy, rust, null) && lagging;
+}
+
 // Does `entry` (compiled) allow this legacy/rust pair? The caller has already
 // matched the entry's path. Returns { ok: true, differed: [sub-paths] } or
 // { ok: false, why }.
