@@ -556,7 +556,12 @@ everything and checks coverage itself, as before.
     including after a >100-transaction burst. The change set is compared
     whole, with only the within-tx row order canonicalized by entity/attr
     (removed before added): Postgres transition-table / WAL row order is not
-    stable, and SyncTable applies different attrs independently. Frames for
+    stable, and SyncTable applies different attrs independently. That
+    canonical order is only the compared view: the folded store applies each
+    tx's changes in server order like SyncTable.ts, because under the burst
+    legacy's invalidator merges queued WAL records into one tx
+    (`combine-wal-records`) that chains several updates to the same attr
+    (fuzz-sync seed 302; pinned by `wait-frames.test.mjs`). Frames for
     different subscription ids are grouped by the plan's stable subscription
     name: SyncTable keeps one independent store per id, so their relative
     arrival order is not client-visible; each subscription's own frame order
