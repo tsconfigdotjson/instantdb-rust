@@ -165,6 +165,74 @@ export function sortFramesByKey(frames, keyOf) {
 }
 
 // ---------------------------------------------------------------------------
+// sync-table client fold (SyncTable.ts)
+
+export function hasEntityTriple(store, eid) {
+  return store.some((t) => t[0] === eid);
+}
+
+export function applySyncChange(triples, change) {
+  const t = change.triple;
+  const key = canon(t);
+  if (change.action === "added") {
+    if (!triples.some((x) => canon(x) === key)) triples.push(t);
+  } else {
+    const i = triples.findIndex((x) => canon(x) === key);
+    if (i >= 0) triples.splice(i, 1);
+  }
+}
+
+export function syncIdOf(store) {
+  for (const t of store) if (t[1] && t[2] === t[0]) return t[3];
+  return undefined;
+}
+
+// Fold one sync-update-triples tx into a subscription's entity list the way
+// SyncTable.ts onSyncUpdateTriples does: group the changes by entity and
+// apply each entity's changes in the order the server sent them
+// (applyChangesToStore), dropping an entity whose id triple went away.
+//
+// Server order matters and must not be canonicalized before folding: legacy's
+// invalidator merges WAL records that queue up behind each other
+// (invalidator.clj combine-wal-records: changes concatenated, tx-id advanced
+// to the latest), so under a burst one legacy "tx" can carry a chain of
+// updates to the same attr (removed burst-103, added burst-104, removed
+// burst-104, ... added burst-130). Sorting that chain removed-first leaves
+// every intermediate value behind (fuzz-sync seed 302, run 46260817186).
+export function foldSyncTx(entities, tx) {
+  const byEid = new Map();
+  for (const change of tx.changes ?? []) {
+    const eid = change.triple[0];
+    if (!byEid.has(eid)) byEid.set(eid, []);
+    byEid.get(eid).push(change);
+  }
+  for (const [eid, changes] of byEid) {
+    const idx = entities.findIndex((e) => hasEntityTriple(e.triples, eid));
+    if (idx >= 0) {
+      for (const c of changes) applySyncChange(entities[idx].triples, c);
+      if (!hasEntityTriple(entities[idx].triples, eid)) entities.splice(idx, 1);
+    } else {
+      const triples = [];
+      for (const c of changes) applySyncChange(triples, c);
+      if (!triples.length) continue;
+      entities.push({ eid, triples, serverCreatedAt: syncIdOf(triples) });
+    }
+  }
+}
+
+// Comparison-only view of a tx's changes: Postgres transition-table / WAL row
+// order across different triples is not stable, so the compared frame sorts
+// a tx's changes per entity/attr (removed before added). Never fold this
+// view; see foldSyncTx.
+export function canonicalSyncChanges(changes) {
+  return [...(changes ?? [])].sort((a, b) => {
+    const ka = `${a.triple[0]}|${a.triple[1]}|${a.action === "removed" ? "0" : "1"}|${canon(a.triple)}`;
+    const kb = `${b.triple[0]}|${b.triple[1]}|${b.action === "removed" ? "0" : "1"}|${canon(b.triple)}`;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+}
+
+// ---------------------------------------------------------------------------
 // capture client
 
 // First frame at or after `from` that matches `pred`. Waiting from a frame
