@@ -67,6 +67,8 @@ echo "== differential frame-wait self-test =="
 node wait-frames.test.mjs
 echo "== differential cancelled-refresh self-test =="
 node cancelled-refresh.test.mjs
+echo "== differential legacy attr-cache lag self-test =="
+node attr-cache-lag.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 
@@ -316,7 +318,7 @@ run_seeded_layer authfuzz "${FUZZ_AUTH_JOBS:-1}" $AUTH_SEEDS
 # supports_background_updates values, interleaved data writes so the indexing
 # jobs run against real data (fuzz-schema-push.mjs). The plan steps, error
 # envelopes, apply results, settled jobs and pulled schema are compared.
-SCHEMAPUSH_SEEDS="${FUZZ_SCHEMAPUSH_SEEDS:-601 602 603}"
+SCHEMAPUSH_SEEDS="${FUZZ_SCHEMAPUSH_SEEDS:-601 602 603 607}"
 run_seeded_layer schemapush "${FUZZ_SCHEMAPUSH_JOBS:-1}" $SCHEMAPUSH_SEEDS
 # subscription race fuzz (issue #51): rust-only invariants for queries
 # registered while transactions are in flight, against a rust server booted
