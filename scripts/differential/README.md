@@ -258,11 +258,12 @@ everything and checks coverage itself, as before.
   and a nested page walk at slot 177 read the bio Rust had committed). An
   unresolved lookup masks nothing and later reads stay strict. The generator
   keeps producing both the pure and mixed shapes, and every seed appends a
-  fixed mixed regression with an unrelated write and a non-id lookup step
-  that writes (a deep-merge through the helper's handle lookup) followed by a
-  read of the helper; the run fails unless the tx hits the exception, the
-  helper resolves and is masked, and that read still shows legacy without the
-  bio and this server with it.
+  fixed mixed regression with an unrelated write and a non-id lookup step,
+  plus seed 32446's shape: an `id`-attr lookup that creates a fresh entity
+  the tx deletes, next to a deep-merge through the helper's handle lookup,
+  followed by a read of the helper. The run fails unless that tx hits the
+  exception, the helper resolves and is masked, and the read still shows
+  legacy without the bio and this server with it.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
   a batch with an unknown attr and a missing link-value lookup may make
   legacy raise the attr `sql-raise` instead of the lookup error, depending

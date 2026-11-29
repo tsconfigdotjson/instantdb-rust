@@ -880,11 +880,6 @@ function buildScript() {
   // target the harness cannot name statically. The id lookup updates an
   // entity that already exists, so legacy's rollback leaves it while Rust
   // deletes it; the mixed exception masks the known entities it records.
-  // Nightly seed 32446 (tx140) wrote through the non-id lookup too, so the
-  // helper also gets a bio through its handle lookup: legacy rolls it back,
-  // Rust commits it, and the read after the tx sees the helper differ. The
-  // harness resolves the handle lookup on both servers before the tx and must
-  // mask exactly that helper (checked below as MIXED LOOKUP RESOLUTION).
   const mixedLookupTarget = mk();
   const mixedLookupHelper = mk();
   const mixedLookupHelperHandle = `mixed-lookup-helper-${seed}`;
@@ -904,10 +899,25 @@ function buildScript() {
     regression: true,
     steps: [
       ["add-triple", [attrs.profileId, mixedLookupTarget], attrs.profileBio, "after"],
-      ["deep-merge-triple", [attrs.profileHandle, mixedLookupHelperHandle], attrs.profileBio, { k1: [1, 2] }],
       ["retract-triple", [attrs.profileHandle, mixedLookupHelperHandle], attrs.profileBio, "never"],
       ["add-triple", entities[0], attrs.labels.p1, `mixed-lookup-${seed}`],
       ["delete-entity", mixedLookupTarget, PROFILE],
+    ],
+  });
+  // Nightly seed 32446's tx140: the id lookup creates a fresh entity (legacy
+  // refuses only then; the tx above updates an existing one, which legacy
+  // commits) and a non-id lookup step writes. Legacy rolls the helper's bio
+  // back, Rust commits it, and the read right after sees the helper differ.
+  // The harness resolves the handle lookup on both servers before the tx and
+  // must mask exactly that helper (checked below as MIXED LOOKUP RESOLUTION).
+  const mixedLookupCreated = mk();
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["deep-merge-triple", [attrs.profileHandle, mixedLookupHelperHandle], attrs.profileBio, { k1: [1, 2] }],
+      ["add-triple", [attrs.id, mixedLookupCreated], attrs.labels.p1, `mixed-lookup-created-${seed}`],
+      ["delete-entity", mixedLookupCreated, NS],
     ],
   });
   script.push({
