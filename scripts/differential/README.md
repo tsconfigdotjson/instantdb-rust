@@ -250,11 +250,19 @@ everything and checks coverage itself, as before.
   lookup; later reads are compared with only those entities' triples masked,
   so changed values and page membership/order shifts from the rollback are
   accepted while every other entity, query shape and error stays strict. A
-  non-id lookup step (seed 31299's 400-round shape) is accepted without
-  masking its target, because the target is unknown until the tx runs; any
-  change it makes is still caught by later strict comparisons. The generator
+  non-id lookup step (seed 31299's 400-round shape) names no entity
+  statically, so the harness resolves it with a where query on each server
+  right before the tx; its target is masked too only when both servers
+  resolved it to the same scenario-chosen entity (nightly seed 32446: tx140
+  deep-merged `profile[lookup('handle', 'h0')].bio`, legacy rolled it back,
+  and a nested page walk at slot 177 read the bio Rust had committed). An
+  unresolved lookup masks nothing and later reads stay strict. The generator
   keeps producing both the pure and mixed shapes, and every seed appends a
-  fixed mixed regression with an unrelated write and a non-id lookup step.
+  fixed mixed regression with an unrelated write and a non-id lookup step
+  that writes (a deep-merge through the helper's handle lookup) followed by a
+  read of the helper; the run fails unless the tx hits the exception, the
+  helper resolves and is masked, and that read still shows legacy without the
+  bio and this server with it.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
   a batch with an unknown attr and a missing link-value lookup may make
   legacy raise the attr `sql-raise` instead of the lookup error, depending
@@ -348,9 +356,9 @@ everything and checks coverage itself, as before.
   seed; the fuzz layer still plans one run per seed, so `legs.sh inventory`
   and the CI matrix do not change.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs twenty-one seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs twenty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
-  32139 and 32141); the nightly (`schedule` in ci.yml, or a manual run with
+  32139, 32141 and 32446); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus a window of 40
   fresh seeds that moves every day (`FUZZ_SEED_WINDOW`). `run.sh` runs every
   seed and lists the failing ones at the end.
