@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::routes::dash::{param_malformed, param_missing, parse_body, DashRole, DashUser};
 use crate::routes::dash_apps::{
     app_role_for_user, app_row, apps_for_org, assert_app_access, body_str, create_app,
-    live_app_row, org_role_for_user, orgs_for_user, path_uuid, record_not_found,
+    live_app_row, org_for_user, org_role_for_user, orgs_for_user, path_uuid, record_not_found,
 };
 use crate::routes::dash_manage::{app_and_user, token_lookup_key};
 use crate::routes::runtime::{coerce_email_pub, json_or_err};
@@ -369,7 +369,9 @@ pub async fn org_apps_list(
     let r = async {
         let user = superadmin_user(&state, &headers, Scope::AppsRead).await?;
         let org_id = path_uuid(&org_id, "org_id")?;
-        let org = org_role_for_user(&state, org_id, user.id, DashRole::Collaborator).await?;
+        // orgs-list-apps-get (superadmin/routes.clj:132-138) only needs
+        // get-org-for-user!, no role assertion
+        let org = org_for_user(&state, org_id, user.id).await?;
         let apps = apps_for_org(&state, org_id, user.id, &org).await?;
         Ok(json!({"apps": enhance_apps(&state, &params, apps).await?}))
     }

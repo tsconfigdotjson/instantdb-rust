@@ -172,6 +172,9 @@ jobs:
         run: node scripts/webhooks-test.mjs "$APP_ID" "$ADMIN_TOKEN"
       - name: "e2e: dashboard Google login (mock Google) + get-a-db"
         run: node scripts/dash-login-test.mjs
+      # fuzz-dash regressions: plan-gated members, listings, org visibility
+      - name: "e2e: dashboard teams, plans and org visibility"
+        run: node scripts/dash-teams-test.mjs
       - name: "e2e: multinode ws"
         run: node scripts/multinode-ws.mjs "$APP_ID"
       - name: "e2e: multinode storage"
@@ -338,11 +341,13 @@ jobs:
             layers: schema replay reftopics stress syncfuzz streamfuzz authfuzz
             shard: 1/1
           - leg: dash
-            layers: dash storage storagefuzz rulewheres errors
+            layers: dash storage storagefuzz rulewheres errors dashfuzz
             shard: 1/1
             # the storage fuzz seeds have their own leg; take the other half
             # here so a PR run keeps one ~72s seed and the nightly's ten
-            # seeds divide 5/5 instead of piling onto one leg
+            # seeds divide 5/5 instead of piling onto one leg. The dashboard
+            # route fuzz seeds (dashfuzz) are HTTP round trips against the
+            # same routes dash.mjs replays, so they ride this leg too.
             layer_shards: storagefuzz:2/2
           - leg: storagefuzz
             layers: storagefuzz
@@ -608,6 +613,12 @@ jobs:
           FUZZ_SCHEMAPUSH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '601 602 603 604 605 606 607 608 609 610 611 612' || '601 602 603 607' }}
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
           FUZZ_SCHEMAPUSH_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
+          # dashboard / platform route fuzz (fuzz-dash.mjs): three seeds per
+          # PR, twelve nightly at a longer script, three at a time on the
+          # dash leg (each seed runs on its own users / apps / orgs)
+          FUZZ_DASH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '701 702 703 704 705 706 707 708 709 710 711 712' || '701 702 703' }}
+          FUZZ_DASH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '200' || '80' }}
+          FUZZ_DASH_JOBS: "3"
           FUZZ_RACE_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '1 2 3 4 5 6 7 8 9 10' || '1 2 3' }}
           RACE_URL: http://localhost:8885
         run: KEEP=1 ./scripts/differential/run.sh
