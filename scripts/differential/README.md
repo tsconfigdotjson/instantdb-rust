@@ -40,7 +40,10 @@ schema-push planner seeds (`schemapush`) ride the four perms legs through
 `LAYER_SHARDS schemapush:k/4`: one PR seed on each of perms-1..4 and three
 nightly seeds per perms leg run together (`FUZZ_SCHEMAPUSH_JOBS`); a planner
 seed is seconds of work and a perms leg's single PR seed leaves it shorter
-than the seed legs. The other
+than the seed legs. The dashboard route fuzz seeds (`dashfuzz`) ride the
+dash leg (three PR seeds, twelve nightly, three at a time with
+`FUZZ_DASH_JOBS`): a seed is a few hundred HTTP round trips on its own users,
+apps and orgs. The other
 seven legs
 each carry one schema-evolution seed (~2 minutes at PR depth; the nightly's 12
 seeds spread over the same 7 shards, two at a time with `FUZZ_SCHEMA_JOBS`)
@@ -757,6 +760,40 @@ everything and checks coverage itself, as before.
   601-603 and 607 at 30 rounds per PR (`FUZZ_SCHEMAPUSH_SEEDS` /
   `FUZZ_SCHEMAPUSH_ROUNDS`), 12 seeds at 100 nightly, three at a time
   (`FUZZ_SCHEMAPUSH_JOBS`), on the perms legs (a seed is seconds of work).
+- `fuzz-dash.mjs` — seeded **dashboard / platform route** sequences: the
+  routes the self-hosted dashboard and instant-cli call, driven by five
+  dashboard users at once over seeded apps (a Pro-plan and a free personal
+  app, an app in a Startup-plan org and one in a free org), apps and orgs the
+  script creates, an app that never exists and a malformed id. Actions: app
+  create (fresh, duplicate id, malformed id / token, blank / long / non-string
+  title, into an org, with valid and invalid rules), get, delete, rename and
+  admin-token rotation; rules push, perms pull, schema pull and push plan;
+  app and org invites sent to members, strangers, addresses without an
+  account and malformed addresses with every role (including `creator` and
+  invalid ones), revoked through their own and another app's / org's path,
+  accepted / declined by the invitee and by everyone else, aged past the
+  3-day window; member role updates and removals at every role pair; org
+  create / get / rename / delete; app transfer into an org; OAuth provider
+  creation, the `/auth` summary and the webhook list; malformed JSON bodies;
+  and a granted self-hosted Pro / Startup subscription mid-script (legacy's
+  `get-app-with-role!` admits non-owner members only on a members-capable
+  plan). Each call runs as a member, the app's admin token, another app's
+  admin token, a personal access token, an unknown token, a malformed bearer
+  or no token. A fixed prefix accepts invites into every plan / org shape,
+  probes the insufficient-plan and org-member paths, accepts an invite as an
+  existing member and an aged invite, and pins the invite-revoke scope
+  divergence; `GET /dash` and `GET /dash/orgs/:id` snapshots are interleaved
+  and taken for every user / org at the end. Compared per action: status,
+  error `type` / `message` / `hint` / key set, the app / org / member /
+  invite fields the dashboard and CLI read, and the referenced invite's
+  status after a revoke / accept / decline. Server-chosen invite, member and
+  org ids are read back from each server's own tables and replaced by
+  semantic labels (`<inv:A1:u2>`, `<omem:O1:u0>`, `<org:N1>`), so naming the
+  wrong row still differs; timestamps become `<ts>`. Deliberate divergences
+  are named, pinned exceptions in the script (`EXCEPTIONS`), each driven by
+  the fixed prefix of every seed. `node fuzz-dash.mjs <app> <app> <token>
+  [seed] [rounds]`; seeds 701-703 at 80 rounds per PR (`FUZZ_DASH_SEEDS` /
+  `FUZZ_DASH_ROUNDS`), 701-712 at 200 nightly on the dash leg.
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):
   seeded bursts of unawaited transacts and add-queries of order/limit pages
   (a transact then a subscription to the page it changes, as an infinite
