@@ -45,6 +45,7 @@ import {
   canon,
   connect,
   connectSse,
+  isFixedId,
   makeIdFactory,
   normalize,
   settle,
@@ -903,6 +904,28 @@ function buildScript() {
       ["delete-entity", mixedLookupTarget, PROFILE],
     ],
   });
+  // Nightly seed 32446's tx140: the id lookup creates a fresh entity (legacy
+  // refuses only then; the tx above updates an existing one, which legacy
+  // commits) and a non-id lookup step writes. Legacy rolls the helper's bio
+  // back, Rust commits it, and the read right after sees the helper differ.
+  // The harness resolves the handle lookup on both servers before the tx and
+  // must mask exactly that helper (checked below as MIXED LOOKUP RESOLUTION).
+  const mixedLookupCreated = mk();
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["deep-merge-triple", [attrs.profileHandle, mixedLookupHelperHandle], attrs.profileBio, { k1: [1, 2] }],
+      ["add-triple", [attrs.id, mixedLookupCreated], attrs.labels.p1, `mixed-lookup-created-${seed}`],
+      ["delete-entity", mixedLookupCreated, NS],
+    ],
+  });
+  script.push({
+    kind: "query",
+    regression: true,
+    mixedLookupHelper,
+    q: { [PROFILE]: { $: { where: { handle: mixedLookupHelperHandle } } } },
+  });
   script.push({
     kind: "tx",
     regression: true,
@@ -1221,7 +1244,26 @@ async function runOn(serverName, script) {
     return { error: { type: "unexpected", op: reply.op } };
   };
 
+  // Resolve a mixed lookup rollback tx's non-id lookups (see
+  // MIXED_LOOKUP_ROLLBACK_EXCEPTION) to the entity each names on this server
+  // right before the tx runs. Only a scenario-chosen id counts: a lookup that
+  // matches nothing, or an entity with a server-chosen id, stays unresolved.
+  const lookupTargets = {};
+  const resolveLookup = async ([attrId, value]) => {
+    const identity = attrIdentity.get(attrId);
+    if (!identity || typeof value !== "string") return null;
+    const [ns, label] = identity;
+    const r = await query({ [ns]: { $: { where: { [label]: value } } } });
+    const hits = (r.result?.triples ?? []).filter(([, a, v]) => a === attrId && v === value).map(([e]) => e);
+    return hits.length === 1 && isFixedId(hits[0]) ? hits[0] : null;
+  };
+
   for (const [i, op] of script.entries()) {
+    const unknownLookups = mixedLookupCreateDelete(op)?.unknownLookups ?? [];
+    if (unknownLookups.length) {
+      lookupTargets[i] = [];
+      for (const ref of unknownLookups) lookupTargets[i].push(await resolveLookup(ref));
+    }
     // each op only ever matches frames that arrive after it was sent
     conn.takeNewFrames();
     const ceid = uuid();
@@ -1393,7 +1435,7 @@ async function runOn(serverName, script) {
   }
   await settle([conn], 500);
   conn.close();
-  return { queryResults, adminResults, violations, txOk, txOkBy };
+  return { queryResults, adminResults, violations, txOk, txOkBy, lookupTargets };
 }
 
 // An error compares by type and status. Its message rides along
@@ -1475,6 +1517,70 @@ function pageFeatures(key, dir) {
 }
 
 const script = buildScript();
+// An `id`-attr lookup creates an entity, the same tx deletes it by id, and
+// other steps write elsewhere. Legacy's post-create lookup fetch runs after
+// all groups, cannot resolve the deleted lookup, and rolls the whole tx back;
+// Rust commits every step. The pure two-step version leaves both databases in
+// the same state and has its own exception. This mixed version needs a second
+// narrow exception that also remembers the exact entities the rolled-back tx
+// wrote, so later reads can ignore only those entities (nightly seed 32063).
+// Defined before the runs: runOn resolves the shape's non-id lookups.
+const MIXED_LOOKUP_ROLLBACK_EXCEPTION = "lookup-created-entity-deleted-with-other-writes";
+const idAttrIds = new Set(
+  script[0].steps
+    .filter(([o, a]) => o === "add-attr" && a["forward-identity"]?.[2] === "id")
+    .map(([, a]) => a.id),
+);
+const knownStepEntity = (e) =>
+  Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
+function mixedLookupCreateDelete(op) {
+  if (op?.kind !== "tx") return null;
+  const createdByLookup = new Set(
+    op.steps
+      .filter(([o, e]) => (o === "add-triple" || o === "deep-merge-triple") && Array.isArray(e) && idAttrIds.has(e[0]))
+      .map(([, e]) => e[1])
+      .filter((v) => typeof v === "string"),
+  );
+  const deletes = op.steps.filter(([o, e]) => o === "delete-entity" && typeof e === "string").map(([, e]) => e);
+  const targets = [...createdByLookup].filter((t) => deletes.includes(t));
+  // Exactly one lookup-created id is deleted, and it is the only delete step:
+  // the shape seed 32063 caught, without adding unrelated delete semantics.
+  if (targets.length !== 1 || deletes.length !== 1) return null;
+  const target = targets[0];
+  const entities = new Set([target]);
+  let hasUnrelatedWrite = false;
+  const unknownLookups = [];
+  for (const [kind, e] of op.steps) {
+    if (kind === "rule-params") continue;
+    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
+    const entity = knownStepEntity(e);
+    if (!entity) {
+      // A non-id lookup step names no entity statically. Seed 31299 mixes
+      // such a step (`profile[lookup('handle', 'h4')]...`) into this shape.
+      // runOn resolves it on each server right before the tx
+      // (`lookupTargets`), and the exception masks the target only when both
+      // servers resolved it to the same scenario-chosen entity: nightly seed
+      // 32446's tx140 deep-merged `profile[lookup('handle', 'h0')].bio`,
+      // legacy rolled it back, Rust committed it, and a page walk at slot
+      // 177 read that bio. An unresolved lookup masks nothing, so every later
+      // read still compares that entity strictly.
+      if (Array.isArray(e)) {
+        unknownLookups.push(e);
+        continue;
+      }
+      return null;
+    }
+    entities.add(entity);
+    if (entity !== target) hasUnrelatedWrite = true;
+  }
+  return hasUnrelatedWrite || unknownLookups.length ? { target, entities: [...entities], unknownLookups } : null;
+}
+// attr id -> [namespace, label], to read a lookup ref back as a where query
+const attrIdentity = new Map(
+  script[0].steps
+    .filter(([o, a]) => o === "add-attr" && Array.isArray(a["forward-identity"]))
+    .map(([, a]) => [a.id, a["forward-identity"].slice(1, 3)]),
+);
 const LOOKUP_REGRESSION_EXCEPTION = "lookup-created-entity-deleted-in-same-tx";
 const lookupRegressionSlot = script.findIndex(
   (op) => op.kind === "tx" && op.steps.some(([, , , v]) => v === "lookup-create-then-delete"),
@@ -1574,59 +1680,6 @@ const whereEntries = (v, out = []) => {
   }
   return out;
 };
-// An `id`-attr lookup creates an entity, the same tx deletes it by id, and
-// other steps write elsewhere. Legacy's post-create lookup fetch runs after
-// all groups, cannot resolve the deleted lookup, and rolls the whole tx back;
-// Rust commits every step. The pure two-step version leaves both databases in
-// the same state and has its own exception. This mixed version needs a second
-// narrow exception that also remembers the exact entities the rolled-back tx
-// wrote, so later reads can ignore only those entities (nightly seed 32063).
-const MIXED_LOOKUP_ROLLBACK_EXCEPTION = "lookup-created-entity-deleted-with-other-writes";
-const idAttrIds = new Set(
-  script[0].steps
-    .filter(([o, a]) => o === "add-attr" && a["forward-identity"]?.[2] === "id")
-    .map(([, a]) => a.id),
-);
-const knownStepEntity = (e) =>
-  Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
-function mixedLookupCreateDelete(op) {
-  if (op?.kind !== "tx") return null;
-  const createdByLookup = new Set(
-    op.steps
-      .filter(([o, e]) => (o === "add-triple" || o === "deep-merge-triple") && Array.isArray(e) && idAttrIds.has(e[0]))
-      .map(([, e]) => e[1])
-      .filter((v) => typeof v === "string"),
-  );
-  const deletes = op.steps.filter(([o, e]) => o === "delete-entity" && typeof e === "string").map(([, e]) => e);
-  const targets = [...createdByLookup].filter((t) => deletes.includes(t));
-  // Exactly one lookup-created id is deleted, and it is the only delete step:
-  // the shape seed 32063 caught, without adding unrelated delete semantics.
-  if (targets.length !== 1 || deletes.length !== 1) return null;
-  const target = targets[0];
-  const entities = new Set([target]);
-  let hasUnrelatedWrite = false;
-  let hasUnknownLookup = false;
-  for (const [kind, e] of op.steps) {
-    if (kind === "rule-params") continue;
-    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
-    const entity = knownStepEntity(e);
-    if (!entity) {
-      // A non-id lookup step names no entity until the tx runs. Seed 31299
-      // mixes such a step (`profile[lookup('handle', 'h4')]...`) into this
-      // shape, so accept it without masking its target: every later read
-      // still compares that entity strictly, while the id-lookup / direct-id
-      // writes the exception records stay masked.
-      if (Array.isArray(e)) {
-        hasUnknownLookup = true;
-        continue;
-      }
-      return null;
-    }
-    entities.add(entity);
-    if (entity !== target) hasUnrelatedWrite = true;
-  }
-  return hasUnrelatedWrite || hasUnknownLookup ? { target, entities: [...entities] } : null;
-}
 const EXCEPTIONS = [
   {
     // attr_pat.clj:308-317 coerced-type-comparison-value!: for a `date`
@@ -1709,7 +1762,7 @@ const EXCEPTIONS = [
     // the seed can mask reads of just those entities (nightly seed 32063).
     name: MIXED_LOOKUP_ROLLBACK_EXCEPTION,
     matches: (op) => mixedLookupCreateDelete(op) !== null,
-    record: (op) => mixedLookupCreateDelete(op)?.entities ?? [],
+    record: (op, slot) => [...(mixedLookupCreateDelete(op)?.entities ?? []), ...resolvedLookupTargets(slot)],
     legacy: { type: "validation-failed", status: 400 },
     rust: { tx: "ok" },
     legacyMessage: "Validation failed for lookup: Could not find the entity for this lookup",
@@ -1743,6 +1796,13 @@ const EXCEPTIONS = [
 const exceptionHits = {};
 const exceptionSlots = {};
 const rolledBackEntities = new Set();
+// A mixed lookup rollback tx's non-id lookup targets, kept only where both
+// servers resolved the same lookup to the same entity before the tx.
+function resolvedLookupTargets(slot) {
+  const l = legacy.lookupTargets[slot] ?? [];
+  const r = rust.lookupTargets[slot] ?? [];
+  return l.filter((e, k) => e !== null && e === r[k]);
+}
 const matchesReply = (entry, expected) =>
   expected.tx === "ok" ? entry?.tx === "ok" && !entry.error : canon(entry?.error) === canon(expected);
 const allowedByException = (l, r) => {
@@ -1762,7 +1822,7 @@ const allowedByException = (l, r) => {
   if (ex) {
     exceptionHits[ex.name] = (exceptionHits[ex.name] ?? 0) + 1;
     (exceptionSlots[ex.name] ??= []).push(l.i);
-    if (ex.record) for (const e of ex.record(op)) rolledBackEntities.add(canon(e));
+    if (ex.record) for (const e of ex.record(op, l.i)) rolledBackEntities.add(canon(e));
   }
   return ex;
 };
@@ -2333,6 +2393,32 @@ for (const [slot, label] of [
     console.error(
       `${label} CONTROL FAILED at slot ${slot}: legacy=${JSON.stringify(l)}, ` +
         `rust=${JSON.stringify(r)}, covered by exception=${covered}`,
+    );
+    mismatches++;
+  }
+}
+// The fixed mixed lookup rollback regression (nightly seed 32446): its tx
+// must hit the mixed exception, the harness must have resolved the handle
+// lookup to the helper on both servers and masked it, and the read right
+// after must still show the defect itself (Rust committed the helper's bio
+// through the handle lookup, legacy rolled it back), or the regression no
+// longer exercises the masking.
+{
+  const readSlot = script.findIndex((op) => op.kind === "query" && op.mixedLookupHelper);
+  const txSlot = readSlot - 1;
+  const helper = script[readSlot]?.mixedLookupHelper;
+  const bioAttr = script[txSlot]?.steps?.find(([o]) => o === "deep-merge-triple")?.[2];
+  const hasBio = (entry) =>
+    (entry?.result?.triples ?? []).some(([e, a, v]) => e === helper && a === bioAttr && canon(v) === canon({ k1: [1, 2] }));
+  const l = legacy.queryResults[readSlot];
+  const r = rust.queryResults[readSlot];
+  const txHit = (exceptionSlots[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? []).includes(txSlot);
+  const resolved = resolvedLookupTargets(txSlot).includes(helper);
+  const masked = rolledBackEntities.has(canon(helper));
+  if (!txHit || !resolved || !masked || hasBio(l) || !hasBio(r)) {
+    console.error(
+      `MIXED LOOKUP RESOLUTION CASE FAILED at slot ${txSlot}: exception hit=${txHit}, resolved=${resolved}, ` +
+        `masked=${masked}, legacy=${JSON.stringify(l)}, rust=${JSON.stringify(r)}`,
     );
     mismatches++;
   }

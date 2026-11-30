@@ -535,8 +535,9 @@ jobs:
           # because its value_md5 encoding changes; 32139 caught the same
           # stale triple surviving repeated retracts and later deep-merges;
           # 32141 caught legacy's set-order choice among multiple invalid
-          # $in date values.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141"
+          # $in date values; 32446 caught a write through a non-id lookup in
+          # that mixed rollback shape being read later (run 46234366969).
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446"
           FUZZ_ROUNDS: "400"
           FUZZ_SEED_WINDOW: ${{ (github.event_name == 'schedule' || inputs.nightly) && '40' || '0' }}
           # 9 stays in the PR list: its nightly run (45620798435) caught
