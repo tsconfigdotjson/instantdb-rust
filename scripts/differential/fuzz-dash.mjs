@@ -283,6 +283,10 @@ function buildPlan() {
   // for every seed
   push({ kind: "pat", actor: "u0" });
   push({ kind: "pat", actor: "u1" });
+  // PAT_ON_REFRESH_TOKEN_ROUTE and NON_MAP_RULES regressions
+  push({ kind: "inviteSend", actor: "pat:u0", side: "app", target: "A1", email: "u2", role: "collaborator" });
+  push({ kind: "appGet", actor: "pat:u0", target: "X" });
+  push({ kind: "rulesPost", actor: "u0", target: "A2", code: "not-an-object" });
   for (const u of ["u0", "u1"]) push({ kind: "dash", actor: u });
   const fixedInvite = (kind, fk, who, r, by = "u0") => {
     push({ kind: "inviteSend", actor: by, side: kind, target: fk, email: who, role: r });
@@ -314,6 +318,13 @@ function buildPlan() {
   pendingAfterSend("org", "O1", "u4", "admin");
   push({ kind: "ageInvite", ref: { kind: "org", fk: "O1", email: "u4" } });
   push({ kind: "inviteAccept", actor: "u4", ref: { kind: "org", fk: "O1", email: "u4" } });
+  // an app-only member of an org app (A3 in the Startup org O1) sees the org
+  // as `app-member`, without its members / invites, and is refused by the
+  // org-gated routes as holding no member role
+  fixedInvite("app", "A3", "u4", "collaborator");
+  push({ kind: "orgGet", actor: "u4", target: "O1" });
+  push({ kind: "orgRename", actor: "u4", target: "O1", title: "renamed by app member" });
+  push({ kind: "inviteSend", actor: "u4", side: "org", target: "O1", email: "ghost", role: "collaborator" });
   for (const u of ["u0", "u1", "u2", "u3", "u4"]) push({ kind: "dash", actor: u });
 
   // --- random tail
@@ -940,6 +951,8 @@ function crossScope(action) {
 // is pinned to the exact action shape and to both servers' exact outcomes;
 // everything else in the outcome must still match.
 
+const isLegacyPatUuidCast = (l) =>
+  l?.status === 500 && l.type === "sql-exception" && l.message === "SQL Exception: unknown" && l.hint?.condition === "unknown";
 const EXCEPTIONS = [
   {
     // member_invites.clj:166-172 reject-by-id-and-foreign-key formats the
@@ -951,12 +964,50 @@ const EXCEPTIONS = [
     // runs on the same state. Only the invite's status may differ.
     name: "cross-scope-invite-revoke",
     matches: (action) => action.kind === "inviteRevoke" && crossScope(action),
-    legacy: { invite: { before: "pending", after: "revoked" }, restoredLegacyRevoke: true },
-    rust: { invite: { before: "pending", after: "pending" } },
+    legacy: (l) => subset({ invite: { before: "pending", after: "revoked" }, restoredLegacyRevoke: true }, l),
+    rust: (r) => subset({ invite: { before: "pending", after: "pending" } }, r) && !("restoredLegacyRevoke" in r),
     strip: (o) => {
       const { invite, restoredLegacyRevoke, ...rest } = o;
       return rest;
     },
+  },
+  {
+    // A personal access token on a route that authenticates with a
+    // dashboard refresh token (req->auth-user! / req->app-and-user! /
+    // req->org-and-user!), or on a superadmin-accepting route whose
+    // superadmin branch failed for another reason than an admin-token
+    // mismatch (req->app-accepting-superadmin-or-ref-token! then retries
+    // req->app-and-user!): coerce-bearer-token turns the `per_` string into a
+    // PersonalAccessToken record (util/token.clj:44-55) and
+    // get-by-refresh-token binds it to `?::uuid` (instant_user.clj:112-122),
+    // so legacy answers 500 `sql-exception` "SQL Exception: unknown". This
+    // server answers the refresh-token path's 401 record-not-found for
+    // instant-user, or, where the superadmin branch ran, that branch's own
+    // error (the app's record-not-found, the role check). The whole error
+    // envelope is the outcome, so only these exact two shapes are allowed.
+    name: "pat-on-refresh-token-route",
+    matches: (action) => typeof action.actor === "string" && action.actor.startsWith("pat:"),
+    legacy: isLegacyPatUuidCast,
+    rust: (r) =>
+      (r?.status === 401 && r.type === "record-not-found" && r.message === "Record not found: instant-user") ||
+      (r?.status === 400 && ["record-not-found", "permission-denied", "validation-failed"].includes(r.type)),
+  },
+  {
+    // POST /dash/apps/:id/rules with a `code` that is not a map: legacy's
+    // rule-validation-errors calls (dissoc rules "$rateLimits") on the
+    // string and the ClassCastException is a typeless 500
+    // (model/rule.clj:381-392). This server refuses it with the 400
+    // validation-failed legacy's own catch-all uses for a rule it cannot
+    // evaluate ("There was an unexpected error evaluating the rules",
+    // rule.clj:378-380). instant-cli always sends the object of
+    // instant.perms.ts.
+    name: "non-map-rules-code",
+    matches: (action) => action.kind === "rulesPost" && action.code !== undefined && (action.code === null || typeof action.code !== "object"),
+    legacy: (l) => l?.status === 500 && l.type === "unknown" && l.message === "Something went wrong. Sorry about this!",
+    rust: (r) =>
+      r?.status === 400 &&
+      r.type === "validation-failed" &&
+      canon(r.hint?.errors) === canon([{ message: "There was an unexpected error evaluating the rules", in: [] }]),
   },
 ];
 
@@ -989,7 +1040,7 @@ for (let i = 0; i < n; i++) {
   const action = plan.script[i];
   const p = `dashfuzz:${action?.name ?? `outcome-${i}`}`;
   if (canon(l) === canon(r)) continue;
-  const ex = EXCEPTIONS.find((x) => x.matches(action) && subset(x.legacy, l) && subset(x.rust, r));
+  const ex = EXCEPTIONS.find((x) => x.matches(action) && x.legacy(l) && x.rust(r));
   if (ex) {
     if (ex.strip && canon(ex.strip(l)) !== canon(ex.strip(r))) {
       mismatches++;

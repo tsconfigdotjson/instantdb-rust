@@ -172,6 +172,9 @@ jobs:
         run: node scripts/webhooks-test.mjs "$APP_ID" "$ADMIN_TOKEN"
       - name: "e2e: dashboard Google login (mock Google) + get-a-db"
         run: node scripts/dash-login-test.mjs
+      # fuzz-dash regressions: plan-gated members, listings, org visibility
+      - name: "e2e: dashboard teams, plans and org visibility"
+        run: node scripts/dash-teams-test.mjs
       - name: "e2e: multinode ws"
         run: node scripts/multinode-ws.mjs "$APP_ID"
       - name: "e2e: multinode storage"
