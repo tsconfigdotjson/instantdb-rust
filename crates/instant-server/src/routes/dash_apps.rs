@@ -172,84 +172,145 @@ pub(crate) async fn live_app_row(state: &AppState, app_id: Uuid) -> Result<Value
     }
 }
 
-/// The app rows of legacy `make-apps-q` (model/app.clj:193-271) for a user:
-/// `apps.*` plus the admin token, rules, members, invites and the caller's
-/// role. Plans and webhooks don't exist here (`pro` false, `webhooks` null).
-async fn apps_for_user(state: &AppState, user_id: Uuid) -> Result<Vec<Value>> {
-    let rows = sqlx::query(
-        "SELECT a.id, a.creator_id, a.org_id, a.title, a.created_at, a.status,
+/// legacy `make-apps-q` (model/app.clj:193-276): `apps.*` plus the admin
+/// token, rules + version, the org, the `pro` flag (the app's
+/// `subscription_id` row is Pro), the caller's role, members, invites,
+/// webhooks and the magic-code email template, for the app ids `ids_sql`
+/// selects. `$1` is the caller.
+fn apps_q(ids_sql: &str) -> String {
+    format!(
+        "WITH app_ids AS ({ids_sql}),
+         members AS (
+           SELECT m.app_id, json_agg(json_build_object('id', m.id, 'email', u.email, 'role', m.member_role)) AS members
+             FROM app_members m JOIN instant_users u ON u.id = m.user_id
+            GROUP BY m.app_id),
+         member_invites AS (
+           SELECT i.app_id, json_agg(json_build_object('id', i.id, 'email', i.invitee_email, 'role', i.invitee_role,
+                                                       'status', i.status, 'sent_at', i.sent_at,
+                                                       'expired', i.sent_at < now() - interval '3 days')) AS invites
+             FROM app_member_invites i
+            GROUP BY i.app_id),
+         app_webhooks AS (
+           SELECT w.app_id, json_agg(json_build_object(
+                    'id', w.id,
+                    'sink', w.sink,
+                    'namespaces', (SELECT array_agg(attrs.etype) FROM attrs
+                                    WHERE (attrs.app_id = w.app_id OR attrs.app_id = '{sys}'::uuid)
+                                      AND attrs.id = ANY(w.id_attr_ids)),
+                    'actions', w.actions,
+                    'status', w.status,
+                    'disabled_reason', w.disabled_reason,
+                    'created_at', w.created_at,
+                    'updated_at', w.updated_at)) AS webhooks
+             FROM webhooks w
+            GROUP BY w.app_id)
+         SELECT a.id, a.creator_id, a.org_id, a.title, a.created_at, a.status,
                 a.deletion_marked_at, a.subscription_id, a.magic_code_expiry_minutes,
                 a.connection_string,
                 at.token AS admin_token, r.code AS rules, r.version AS rules_version,
+                CASE WHEN o.id IS NULL THEN NULL ELSE json_build_object('id', o.id, 'title', o.title) END AS org,
+                coalesce(2 = sub.subscription_type_id, false) AS pro,
                 CASE WHEN a.creator_id = $1 THEN 'owner'
                      ELSE (SELECT m.member_role FROM app_members m WHERE m.app_id = a.id AND m.user_id = $1)
                 END AS user_app_role,
-                coalesce((SELECT json_agg(json_build_object('id', m.id, 'email', u.email, 'role', m.member_role))
-                   FROM app_members m JOIN instant_users u ON u.id = m.user_id
-                  WHERE m.app_id = a.id), '[]'::json) AS members,
-                coalesce((SELECT json_agg(json_build_object('id', i.id, 'email', i.invitee_email, 'role', i.invitee_role,
-                                                   'status', i.status, 'sent_at', i.sent_at,
-                                                   'expired', i.sent_at < now() - interval '3 days'))
-                   FROM app_member_invites i WHERE i.app_id = a.id), '[]'::json) AS invites
-           FROM apps a
-           LEFT JOIN app_admin_tokens at ON at.app_id = a.id
+                coalesce(m.members, '[]'::json) AS members,
+                coalesce(i.invites, '[]'::json) AS invites,
+                coalesce(w.webhooks, '[]'::json) AS webhooks,
+                CASE WHEN template.id IS NULL THEN NULL
+                     ELSE json_build_object('id', template.id, 'subject', template.subject, 'body', template.body,
+                                            'name', template.name, 'email', sender.email)
+                END AS magic_code_email_template
+           FROM app_ids
+           JOIN apps a ON a.id = app_ids.id
+           JOIN app_admin_tokens at ON at.app_id = a.id
            LEFT JOIN rules r ON r.app_id = a.id
-          WHERE a.deletion_marked_at IS NULL AND a.org_id IS NULL
-            AND (a.creator_id = $1
-                 OR EXISTS (SELECT 1 FROM app_members m WHERE m.app_id = a.id AND m.user_id = $1
-                             AND ($2 OR m.created_at < $3 OR m.member_role = 'owner'
-                                  -- all-for-user-q (app.clj:290-296) admits Pro (2) only
-                                  OR EXISTS (SELECT 1 FROM instant_subscriptions sub
-                                              WHERE sub.id = a.subscription_id
-                                                AND sub.subscription_type_id = 2))))
+           LEFT JOIN orgs o ON o.id = a.org_id
+           LEFT JOIN instant_subscriptions sub ON sub.id = a.subscription_id
+           LEFT JOIN members m ON m.app_id = a.id
+           LEFT JOIN member_invites i ON i.app_id = a.id
+           LEFT JOIN app_webhooks w ON w.app_id = a.id
+           LEFT JOIN app_email_templates template ON template.app_id = a.id AND template.email_type = 'magic-code'
+           LEFT JOIN app_email_senders sender ON template.sender_id = sender.id
           ORDER BY a.created_at, a.id",
+        sys = instant_core::system_catalog::SYSTEM_CATALOG_APP_ID,
     )
-    .bind(user_id)
-    .bind(state.cfg.paid_features_free)
-    .bind(free_teams_cutoff())
-    .fetch_all(&state.pool)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            let mut app = app_row_json(r);
-            if let Some(m) = app.as_object_mut() {
-                m.insert(
-                    "admin_token".into(),
-                    json!(r.get::<Option<Uuid>, _>("admin_token")),
-                );
-                m.insert(
-                    "rules".into(),
-                    r.get::<Option<Value>, _>("rules").unwrap_or(Value::Null),
-                );
-                m.insert(
-                    "rules_version".into(),
-                    json!(r.get::<Option<i32>, _>("rules_version")),
-                );
-                m.insert("org".into(), Value::Null);
-                m.insert("pro".into(), json!(false));
-                m.insert(
-                    "user_app_role".into(),
-                    json!(r.get::<Option<String>, _>("user_app_role")),
-                );
-                m.insert(
-                    "members".into(),
-                    r.get::<Option<Value>, _>("members").unwrap_or(json!([])),
-                );
-                m.insert(
-                    "invites".into(),
-                    r.get::<Option<Value>, _>("invites").unwrap_or(json!([])),
-                );
-                m.insert("webhooks".into(), json!([]));
-                // with-effective-status: no sunset stage here
-                m.insert(
-                    "effective_status".into(),
-                    json!(r.get::<String, _>("status")),
-                );
-            }
-            app
-        })
-        .collect())
+}
+
+fn apps_q_row(r: &sqlx::postgres::PgRow) -> Value {
+    let mut app = app_row_json(r);
+    if let Some(m) = app.as_object_mut() {
+        m.insert(
+            "admin_token".into(),
+            json!(r.get::<Option<Uuid>, _>("admin_token")),
+        );
+        m.insert(
+            "rules".into(),
+            r.get::<Option<Value>, _>("rules").unwrap_or(Value::Null),
+        );
+        m.insert(
+            "rules_version".into(),
+            json!(r.get::<Option<i32>, _>("rules_version")),
+        );
+        m.insert(
+            "org".into(),
+            r.get::<Option<Value>, _>("org").unwrap_or(Value::Null),
+        );
+        m.insert(
+            "pro".into(),
+            json!(r.get::<Option<bool>, _>("pro").unwrap_or(false)),
+        );
+        m.insert(
+            "user_app_role".into(),
+            json!(r.get::<Option<String>, _>("user_app_role")),
+        );
+        m.insert(
+            "members".into(),
+            r.get::<Option<Value>, _>("members").unwrap_or(json!([])),
+        );
+        m.insert(
+            "invites".into(),
+            r.get::<Option<Value>, _>("invites").unwrap_or(json!([])),
+        );
+        m.insert(
+            "webhooks".into(),
+            r.get::<Option<Value>, _>("webhooks").unwrap_or(json!([])),
+        );
+        m.insert(
+            "magic_code_email_template".into(),
+            r.get::<Option<Value>, _>("magic_code_email_template")
+                .unwrap_or(Value::Null),
+        );
+        // with-effective-status: no sunset stage here
+        m.insert(
+            "effective_status".into(),
+            json!(r.get::<String, _>("status")),
+        );
+    }
+    app
+}
+
+/// The app rows of legacy `all-for-user-q` (model/app.clj:278-296): the
+/// caller's live personal apps, and the personal apps they are a member of
+/// when paid features are free, the app's plan (its `subscription_id` row)
+/// is Pro, or the membership predates the free-teams cutoff.
+async fn apps_for_user(state: &AppState, user_id: Uuid) -> Result<Vec<Value>> {
+    let sql = apps_q(
+        "SELECT a.id FROM apps a
+          WHERE a.deletion_marked_at IS NULL AND a.org_id IS NULL AND a.creator_id = $1
+         UNION
+         SELECT a.id FROM apps a
+           JOIN app_members m ON m.user_id = $1 AND m.app_id = a.id
+           LEFT JOIN instant_subscriptions sub ON sub.id = a.subscription_id
+          WHERE a.deletion_marked_at IS NULL AND a.org_id IS NULL
+            AND ($2 OR 2 = sub.subscription_type_id OR m.created_at < $3)",
+    );
+    let rows = sqlx::query(&sql)
+        .bind(user_id)
+        .bind(state.cfg.paid_features_free)
+        .bind(free_teams_cutoff())
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(rows.iter().map(apps_q_row).collect())
 }
 
 /// GET /dash/me
@@ -282,30 +343,7 @@ pub async fn dash_get(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                 "created_at": ts_naive(r.get::<Option<chrono::NaiveDateTime>, _>("created_at")),
             })
         });
-        let invites: Vec<Value> = sqlx::query(
-            "SELECT i.id, i.app_id, a.title AS app_title, i.invitee_role, i.status, i.sent_at,
-                    u.email AS inviter_email
-               FROM app_member_invites i
-               JOIN apps a ON a.id = i.app_id
-               JOIN instant_users u ON u.id = i.inviter_id
-              WHERE i.invitee_email = $1 AND i.status = 'pending'",
-        )
-        .bind(&user.email)
-        .fetch_all(&state.pool)
-        .await?
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<Uuid, _>("id"),
-                "app_id": r.get::<Uuid, _>("app_id"),
-                "app_title": r.get::<String, _>("app_title"),
-                "invitee_role": r.get::<String, _>("invitee_role"),
-                "status": r.get::<String, _>("status"),
-                "sent_at": ts_naive(r.get::<Option<chrono::NaiveDateTime>, _>("sent_at")),
-                "inviter_email": r.get::<String, _>("inviter_email"),
-            })
-        })
-        .collect();
+        let invites = pending_invites_for(&state, &user.email).await?;
         Ok(json!({
             "apps": apps,
             "superuser": false,
@@ -317,12 +355,50 @@ pub async fn dash_get(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
                 "stage": "none",
                 "app-creation-allowed": true,
                 "billing-closed": false,
-                "paid-features-free": false,
+                "paid-features-free": state.cfg.paid_features_free,
             },
         }))
     }
     .await;
     json_or_err(r)
+}
+
+/// legacy `get-pending-for-invitee` (model/member_invites.clj:78-113): the
+/// caller's pending app and org invites still inside the 3-day window, on
+/// live apps, as `{type, id, invitee_role, foreign_key, title,
+/// inviter_email}` (the dashboard's invites screen).
+async fn pending_invites_for(state: &AppState, email: &str) -> Result<Vec<Value>> {
+    let rows = sqlx::query(
+        "SELECT 'app' AS type, i.id, i.invitee_role, a.id AS foreign_key, a.title, u.email AS inviter_email
+           FROM app_member_invites i
+           JOIN apps a ON a.id = i.app_id
+           JOIN instant_users u ON i.inviter_id = u.id
+          WHERE i.invitee_email = $1 AND i.status = 'pending' AND a.deletion_marked_at IS NULL
+            AND i.sent_at >= now() - interval '3 days'
+         UNION
+         SELECT 'org' AS type, i.id, i.invitee_role, o.id AS foreign_key, o.title, u.email AS inviter_email
+           FROM org_member_invites i
+           JOIN orgs o ON o.id = i.org_id
+           JOIN instant_users u ON i.inviter_id = u.id
+          WHERE i.invitee_email = $1 AND i.status = 'pending'
+            AND i.sent_at >= now() - interval '3 days'",
+    )
+    .bind(email)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            json!({
+                "type": r.get::<String, _>("type"),
+                "id": r.get::<Uuid, _>("id"),
+                "invitee_role": r.get::<String, _>("invitee_role"),
+                "foreign_key": r.get::<Uuid, _>("foreign_key"),
+                "title": r.get::<String, _>("title"),
+                "inviter_email": r.get::<String, _>("inviter_email"),
+            })
+        })
+        .collect())
 }
 
 /// Create an app with its admin token and return `apps.* + admin-token`
@@ -609,7 +685,9 @@ pub(crate) async fn app_role_for_user(
     // (2) or Startup (3) plan admits members whatever their join date
     let app_plan = plan_supports_members(
         sqlx::query_scalar::<_, Option<i32>>(
-            "SELECT subscription_type_id FROM instant_subscriptions
+            // subscription_type_id is a smallint (migration 16): read it
+            // as int, or every member route of an app with a plan 500s
+            "SELECT subscription_type_id::int FROM instant_subscriptions
               WHERE app_id = $1 ORDER BY created_at DESC LIMIT 1",
         )
         .bind(app_id)
@@ -620,7 +698,7 @@ pub(crate) async fn app_role_for_user(
     let org_plan = match org_id {
         Some(org_id) => plan_supports_members(
             sqlx::query_scalar::<_, Option<i32>>(
-                "SELECT s.subscription_type_id FROM orgs o
+                "SELECT s.subscription_type_id::int FROM orgs o
                    JOIN instant_subscriptions s ON s.id = o.subscription_id
                   WHERE o.id = $1",
             )
@@ -924,66 +1002,130 @@ pub async fn claim_post(
 // ---------------------------------------------------------------------------
 // orgs
 
-pub(crate) async fn orgs_for_user(state: &AppState, user_id: Uuid) -> Result<Vec<Value>> {
-    let rows = sqlx::query(
-        "SELECT o.id, o.title, o.created_at, o.updated_at, m.role
-           FROM orgs o JOIN org_members m ON m.org_id = o.id
-          WHERE m.user_id = $1
-          ORDER BY o.created_at, o.id",
-    )
-    .bind(user_id)
-    .fetch_all(&state.pool)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.get::<Uuid, _>("id"),
-                "title": r.get::<String, _>("title"),
-                "created_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("created_at")),
-                "updated_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("updated_at")),
-                "role": r.get::<String, _>("role"),
-                "paid": false,
-            })
-        })
-        .collect())
+fn org_list_row(r: &sqlx::postgres::PgRow) -> Value {
+    json!({
+        "id": r.get::<Uuid, _>("id"),
+        "title": r.get::<String, _>("title"),
+        "created_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("created_at")),
+        "updated_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("updated_at")),
+        "role": r.get::<String, _>("role"),
+        "paid": r.get::<Option<bool>, _>("paid").unwrap_or(false),
+    })
 }
 
-/// legacy `org-model/get-org-for-user!` + `assert-least-privilege!`
-/// (util/roles.clj:144-156 `org-with-role-for-user!`).
+/// The `app-membered` arm of legacy's org queries (model/org.clj:43-66,
+/// :190-215): orgs the caller reaches only through a membership of one of
+/// their live apps, counted when paid features are free, the membership
+/// predates the free-teams cutoff, the org is on Startup or the app on Pro.
+/// `$1` user, `$2` paid-features-free, `$3` the cutoff.
+const APP_MEMBERED_ORGS: &str = "
+    SELECT DISTINCT ON (o.id) o.id, o.title, o.created_at, o.updated_at, 'app-member' AS role,
+           coalesce(3 = org_s.subscription_type_id, false) AS paid
+      FROM orgs o
+      JOIN apps a ON a.org_id = o.id
+      JOIN app_members m ON m.app_id = a.id
+      LEFT JOIN instant_subscriptions org_s ON o.subscription_id = org_s.id
+      LEFT JOIN instant_subscriptions app_s ON app_s.app_id = a.id
+     WHERE m.user_id = $1 AND a.deletion_marked_at IS NULL
+       AND ($2 OR m.created_at < $3 OR org_s.subscription_type_id = 3 OR app_s.subscription_type_id = 2)";
+
+/// legacy `org-model/get-all-for-user` (model/org.clj:25-82): the orgs the
+/// caller is a member of (with their role and whether the org is on
+/// Startup), then the orgs they reach only through an app membership, with
+/// role `app-member`.
+pub(crate) async fn orgs_for_user(state: &AppState, user_id: Uuid) -> Result<Vec<Value>> {
+    let sql = format!(
+        "WITH membered AS (
+           SELECT o.id, o.title, o.created_at, o.updated_at, m.role,
+                  coalesce(3 = s.subscription_type_id, false) AS paid
+             FROM orgs o
+             JOIN org_members m ON m.org_id = o.id
+             LEFT JOIN instant_subscriptions s ON o.subscription_id = s.id
+            WHERE m.user_id = $1),
+         app_membered AS ({APP_MEMBERED_ORGS})
+         SELECT * FROM (
+           SELECT * FROM membered
+           UNION ALL
+           SELECT * FROM app_membered WHERE id NOT IN (SELECT id FROM membered)) x
+         ORDER BY created_at, id"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(user_id)
+        .bind(state.cfg.paid_features_free)
+        .bind(free_teams_cutoff())
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(rows.iter().map(org_list_row).collect())
+}
+
+/// legacy `org-model/get-org-for-user!` (model/org.clj:168-235): the org
+/// with the caller's role, or `app-member` when they reach it only through
+/// an app membership; record-not-found otherwise.
+pub(crate) async fn org_for_user(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Value> {
+    let sql = format!(
+        "SELECT * FROM (
+           SELECT o.id, o.title, o.created_at, o.updated_at, m.role,
+                  coalesce(3 = s.subscription_type_id, false) AS paid, 0 AS arm
+             FROM orgs o
+             JOIN org_members m ON o.id = m.org_id
+             LEFT JOIN instant_subscriptions s ON o.subscription_id = s.id
+            WHERE m.user_id = $1 AND o.id = $4
+           UNION ALL
+           SELECT *, 1 AS arm FROM ({APP_MEMBERED_ORGS} AND o.id = $4) am) x
+         ORDER BY arm LIMIT 1"
+    );
+    let row = sqlx::query(&sql)
+        .bind(user_id)
+        .bind(state.cfg.paid_features_free)
+        .bind(free_teams_cutoff())
+        .bind(org_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| {
+            record_not_found(
+                "org",
+                json!({"args": [{"user-id": user_id, "org-id": org_id}]}),
+            )
+        })?;
+    Ok(org_list_row(&row))
+}
+
+/// legacy `org-with-role-for-user!` (dash/routes.clj:144-149): the org
+/// (`get-org-for-user!`) and `assert-least-privilege!` on the caller's role.
+/// An `app-member` role is not a member role, so it fails as invalid.
 pub(crate) async fn org_role_for_user(
     state: &AppState,
     org_id: Uuid,
     user_id: Uuid,
     least: DashRole,
 ) -> Result<Value> {
-    let row = sqlx::query(
-        "SELECT o.id, o.title, o.created_at, o.updated_at, m.role, m.created_at AS member_created_at
-           FROM orgs o JOIN org_members m ON m.org_id = o.id
-          WHERE o.id = $1 AND m.user_id = $2",
+    let org = org_for_user(state, org_id, user_id).await?;
+    let role = org
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    // the plan gate applies to app access through an org membership only
+    match DashRole::parse(&role) {
+        Some(r) => assert_least_privilege(least, Some(r))?,
+        None => return Err(invalid_member_role(&role)),
+    }
+    Ok(org)
+}
+
+/// legacy `assert-least-privilege!` (util/roles.clj:43-57) on a role that
+/// is set but not one of `member-roles`.
+pub(crate) fn invalid_member_role(role: &str) -> InstantError {
+    InstantError::new(
+        "validation-failed",
+        400,
+        "Validation failed for user-role: This is not a valid role",
+        Some(json!({
+            "data-type": "user-role",
+            "input": role,
+            "errors": [{"message": "This is not a valid role", "expected": ["collaborator", "admin", "owner"]}],
+        })),
     )
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| {
-        record_not_found(
-            "org",
-            json!({"args": [{"user-id": user_id, "org-id": org_id}]}),
-        )
-    })?;
-    let role: String = row.get("role");
-    // org-with-role-for-user! (util/roles.clj:144-156) checks the role only;
-    // the plan gate applies to app access through an org membership
-    assert_least_privilege(least, DashRole::parse(&role))?;
-    Ok(json!({
-        "id": row.get::<Uuid, _>("id"),
-        "title": row.get::<String, _>("title"),
-        "created_at": ts_tz(row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("created_at")),
-        "updated_at": ts_tz(row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("updated_at")),
-        "role": role,
-        "paid": false,
-    }))
 }
 
 /// POST /dash/orgs — legacy orgs-post (dash/routes.clj:1217-1221).
@@ -1033,12 +1175,23 @@ pub async fn org_get(
     let r = async {
         let user = dash_user(&state, &headers).await?;
         let org_id = path_uuid(&org_id, "org_id")?;
-        let org = org_role_for_user(&state, org_id, user.id, DashRole::Collaborator).await?;
+        // org-get relies on the queries filtering what the caller may see
+        // (dash/routes.clj:1230-1244): no role assertion, so an app-only
+        // member sees the org and the apps they reach, but no members or
+        // invites (members-for-org / invites-for-org join the caller's own
+        // org membership, model/org.clj:125-166)
+        let org = org_for_user(&state, org_id, user.id).await?;
         let apps = apps_for_org(&state, org_id, user.id, &org).await?;
         let members: Vec<Value> = sqlx::query(
-            "SELECT m.id, u.email, m.role FROM org_members m JOIN instant_users u ON u.id = m.user_id
-              WHERE m.org_id = $1 ORDER BY m.created_at, m.id",
+            "SELECT m.id, u.email, m.role
+               FROM org_members m
+               JOIN orgs o ON m.org_id = o.id
+               JOIN org_members m_user ON m_user.org_id = o.id
+               JOIN instant_users u ON m.user_id = u.id
+              WHERE m_user.user_id = $1 AND o.id = $2
+              ORDER BY m.created_at, m.id",
         )
+        .bind(user.id)
         .bind(org_id)
         .fetch_all(&state.pool)
         .await?
@@ -1052,26 +1205,29 @@ pub async fn org_get(
         })
         .collect();
         let invites: Vec<Value> = sqlx::query(
-            "SELECT id, invitee_email, invitee_role, status, sent_at FROM org_member_invites
-              WHERE org_id = $1",
+            "SELECT i.id, i.invitee_email, i.invitee_role, i.status, i.sent_at,
+                    i.sent_at < now() - interval '3 days' AS expired
+               FROM org_member_invites i
+               JOIN orgs o ON i.org_id = o.id
+               JOIN org_members m_user ON m_user.org_id = o.id
+              WHERE m_user.user_id = $1 AND o.id = $2",
         )
+        .bind(user.id)
         .bind(org_id)
         .fetch_all(&state.pool)
-        .await
-        .map(|rows| {
-            rows.iter()
-                .map(|r| {
-                    json!({
-                        "id": r.get::<Uuid, _>("id"),
-                        "email": r.get::<String, _>("invitee_email"),
-                        "role": r.get::<String, _>("invitee_role"),
-                        "status": r.get::<String, _>("status"),
-                        "sent_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("sent_at")),
-                    })
-                })
-                .collect()
+        .await?
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<Uuid, _>("id"),
+                "email": r.get::<String, _>("invitee_email"),
+                "role": r.get::<String, _>("invitee_role"),
+                "status": r.get::<String, _>("status"),
+                "sent_at": ts_tz(r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("sent_at")),
+                "expired": r.get::<Option<bool>, _>("expired"),
+            })
         })
-        .unwrap_or_default();
+        .collect();
         Ok(json!({"org": org, "apps": apps, "members": members, "invites": invites}))
     }
     .await;
@@ -1079,49 +1235,38 @@ pub async fn org_get(
 }
 
 /// The org's live apps in the dashboard app shape (legacy `apps-for-org`,
-/// model/org.clj:89-123 over `make-apps-q`).
+/// model/org.clj:89-123 over `make-apps-q`): every live app of the org for
+/// its members, and the apps the caller is a member of when the membership
+/// counts (paid features free, before the free-teams cutoff, a Startup org
+/// or a Pro app).
 pub(crate) async fn apps_for_org(
     state: &AppState,
     org_id: Uuid,
     user_id: Uuid,
-    org: &Value,
+    _org: &Value,
 ) -> Result<Vec<Value>> {
-    let user = user_id;
-    let apps: Vec<Value> = sqlx::query(
-        "SELECT a.id, a.creator_id, a.org_id, a.title, a.created_at, a.status,
-                a.deletion_marked_at, a.subscription_id, a.magic_code_expiry_minutes,
-                a.connection_string, at.token AS admin_token, r.code AS rules,
-                r.version AS rules_version,
-                (SELECT m.member_role FROM app_members m WHERE m.app_id = a.id AND m.user_id = $2) AS user_app_role
-           FROM apps a
-           LEFT JOIN app_admin_tokens at ON at.app_id = a.id
-           LEFT JOIN rules r ON r.app_id = a.id
-          WHERE a.org_id = $1 AND a.deletion_marked_at IS NULL
-          ORDER BY a.created_at, a.id",
-    )
-    .bind(org_id)
-    .bind(user)
-    .fetch_all(&state.pool)
-    .await?
-    .iter()
-    .map(|r| {
-        let mut app = app_row_json(r);
-        if let Some(m) = app.as_object_mut() {
-            m.insert("admin_token".into(), json!(r.get::<Option<Uuid>, _>("admin_token")));
-            m.insert("rules".into(), r.get::<Option<Value>, _>("rules").unwrap_or(Value::Null));
-            m.insert("rules_version".into(), json!(r.get::<Option<i32>, _>("rules_version")));
-            m.insert("org".into(), json!({"id": org["id"], "title": org["title"]}));
-            m.insert("pro".into(), json!(false));
-            m.insert("user_app_role".into(), json!(r.get::<Option<String>, _>("user_app_role")));
-            m.insert("members".into(), json!([]));
-            m.insert("invites".into(), json!([]));
-            m.insert("webhooks".into(), json!([]));
-            m.insert("effective_status".into(), json!(r.get::<String, _>("status")));
-        }
-        app
-    })
-    .collect();
-    Ok(apps)
+    let sql = apps_q(
+        "SELECT a.id FROM apps a
+           JOIN orgs o ON a.org_id = o.id
+           JOIN org_members m ON m.org_id = o.id
+          WHERE m.user_id = $1 AND o.id = $4 AND a.deletion_marked_at IS NULL
+         UNION
+         SELECT a.id FROM apps a
+           JOIN orgs o ON a.org_id = o.id
+           JOIN app_members m ON m.app_id = a.id
+           LEFT JOIN instant_subscriptions org_s ON o.subscription_id = org_s.id
+           LEFT JOIN instant_subscriptions app_s ON app_s.app_id = a.id
+          WHERE m.user_id = $1 AND o.id = $4 AND a.deletion_marked_at IS NULL
+            AND ($2 OR m.created_at < $3 OR org_s.subscription_type_id = 3 OR app_s.subscription_type_id = 2)",
+    );
+    let rows = sqlx::query(&sql)
+        .bind(user_id)
+        .bind(state.cfg.paid_features_free)
+        .bind(free_teams_cutoff())
+        .bind(org_id)
+        .fetch_all(&state.pool)
+        .await?;
+    Ok(rows.iter().map(apps_q_row).collect())
 }
 
 /// DELETE /dash/orgs/:org_id — legacy orgs-delete: owner only.

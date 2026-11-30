@@ -1003,6 +1003,8 @@ for (let i = 0; i < n; i++) {
   console.error(`DIVERGENCE ${p}`);
   console.error(`  action ${JSON.stringify(action)}`);
   console.error(`  at ${fd?.p || "(whole value)"}:\n    legacy ${JSON.stringify(fd?.a)?.slice(0, 1500)}\n    rust   ${JSON.stringify(fd?.b)?.slice(0, 1500)}`);
+  console.error(`  full legacy ${JSON.stringify(l)?.slice(0, 2500)}`);
+  console.error(`  full rust   ${JSON.stringify(r)?.slice(0, 2500)}`);
 }
 // the fixed prefix carries a regression for every exception: one that no
 // longer fires means the divergence (or the harness's detection of it) moved
