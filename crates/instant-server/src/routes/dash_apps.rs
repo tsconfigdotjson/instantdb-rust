@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::routes::dash::{
     coerce_non_blank_str, dash_authed_with_role, dash_user, param_malformed, param_missing,
-    parse_body, DashRole,
+    parse_body, DashRole, DashUser,
 };
 use crate::routes::runtime::json_or_err;
 use crate::routes::superadmin::Scope;
@@ -531,7 +531,7 @@ pub async fn apps_post(
     body: Bytes,
 ) -> Response {
     let r = async {
-        let user = dash_user(&state, &headers).await?;
+        let user = dash_user_accepting_superadmin(&state, &headers, Scope::AppsWrite).await?;
         let body = parse_body(&body)?;
         let title = body_str(&body, "title")?;
         let id = body_uuid(&body, "id")?;
@@ -562,6 +562,29 @@ pub async fn apps_post(
     }
     .await;
     json_or_err(r)
+}
+
+/// legacy `req->auth-user-accepting-superadmin-token!` (dash/routes.clj:
+/// 116-121): a bearer that coerces to a UUID is a dashboard refresh token,
+/// anything else (a `per_` personal or `pat_` platform access token) goes
+/// through `req->superadmin-user!` with the route's scope. Only
+/// `POST /dash/apps` takes it, so `instant-cli init` / platform's
+/// `createApp` work with a personal access token.
+async fn dash_user_accepting_superadmin(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+) -> Result<DashUser> {
+    let token = crate::routes::superadmin::bearer_string(headers)?;
+    if Uuid::parse_str(&token).is_ok() {
+        return dash_user(state, headers).await;
+    }
+    if token.starts_with("per_") || token.starts_with("pat_") || token.starts_with("eyJ") {
+        return crate::routes::superadmin::superadmin_user_for_token(state, &token, scope).await;
+    }
+    // neither: legacy's superadmin path reads the bearer again and refuses
+    // it like the refresh-token path does
+    dash_user(state, headers).await
 }
 
 /// GET /dash/apps/:app_id — legacy apps-get: the raw `apps` row.

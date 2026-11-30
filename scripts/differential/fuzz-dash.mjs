@@ -790,8 +790,13 @@ async function runOn(serverName, plan) {
       }
       case "schemaPlan": {
         const schema =
+          // a well-formed schema the planner refuses (cascade on a `many`
+          // side); malformed shapes are fuzz-schema-push's business
           action.variant === "bad"
-            ? { entities: { posts: { attrs: { title: { valueType: "nope", config: {} } } } }, links: "nope" }
+            ? {
+                entities: { posts: { attrs: {} } },
+                links: { postsRelated: { forward: { on: "posts", has: "many", label: "related", onDelete: "cascade" }, reverse: { on: "posts", has: "many", label: "relatedBy" } } },
+              }
             : action.variant === "same"
               ? { entities: {}, links: {} }
               : { entities: { posts: { attrs: { title: { valueType: "string", config: { unique: false, indexed: true } } } } }, links: {} };
