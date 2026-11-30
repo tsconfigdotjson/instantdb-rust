@@ -55,6 +55,12 @@ export function psql(url, sql) {
   execSync(`psql "${url}" -q -v ON_ERROR_STOP=1 -f -`, { input: sql });
 }
 
+// tab-separated rows of a read-only query
+export function psqlRows(url, sql) {
+  const out = execSync(`psql "${url}" -At -F '\t' -v ON_ERROR_STOP=1 -f -`, { input: sql, encoding: "utf8" });
+  return out.split("\n").filter(Boolean).map((l) => l.split("\t"));
+}
+
 // Latest committed tx a sync subscription still needs to receive. Committed
 // entries carry an `etypes` array (one transaction can touch several
 // namespaces) and the attr ids its steps actually changed. A transaction that
@@ -995,6 +1001,85 @@ export function legacyInferredTypesLag(legacy, rust) {
     return true;
   };
   return walk(legacy, rust, null) && lagging;
+}
+
+// A server's cached attr catalog against its own database, for the fields a
+// transaction acts on (identity, value type, cardinality, unique / indexed /
+// required, checked type, on-delete). inferred-types is left out: data writes
+// move it and legacyInferredTypesLag covers its lag.
+//
+// Legacy can serve a catalog older than its own committed attrs rows, and keep
+// serving it. Its WAL reader evicts the app's attr cache when it decodes an
+// attrs change (jdbc/wal.clj `produce` -> cache_evict.clj), before it delivers
+// the tx's ISN, and transact-ok waits for that ISN. But Postgres flushes (and
+// lets logical decoding send) a commit before the committing backend's
+// transaction becomes visible to other snapshots. A cache load that runs in
+// between (any request or refresh of the app: `attr-model/get-by-app-id`)
+// reads the pre-commit rows and caches them after the eviction already
+// happened. Nothing evicts that entry again until the app's attrs change
+// once more. Transactions read this cache (session.clj handle-transact!
+// `:attrs`), so for that whole time legacy enforces the previous flags. Main
+// push run 46432478425, fuzz-schema seed 42: after "required on now complete
+// namespace" committed, legacy's cache still had `sch.complete` not required,
+// `validate-required!` skipped `sch`, and "retract required (must fail)"
+// committed on legacy only. Rust drops its cache after COMMIT returns and a
+// load that started before that drop is never installed (service.rs
+// load_attrs), so it has no such window.
+export const ATTR_CATALOG_SQL = (appId) => `SELECT id, etype, label, coalesce(reverse_etype, ''), coalesce(reverse_label, ''),
+  value_type, cardinality, is_unique, is_indexed, coalesce(is_required, false),
+  coalesce(checked_data_type::text, ''), coalesce(on_delete::text, ''), coalesce(on_delete_reverse::text, '')
+  FROM attrs WHERE app_id = '${appId}' AND deletion_marked_at IS NULL ORDER BY id`;
+
+const CATALOG_FIELDS = ["etype", "label", "reverse-etype", "reverse-label", "value-type", "cardinality", "unique?", "index?", "required?", "checked-data-type", "on-delete", "on-delete-reverse"];
+
+// psql -At rows of ATTR_CATALOG_SQL -> { [attrId]: { field: string } }
+export function catalogFromDb(rows) {
+  const out = {};
+  for (const [id, ...vals] of rows) out[id] = Object.fromEntries(CATALOG_FIELDS.map((f, k) => [f, vals[k]]));
+  return out;
+}
+
+// init-ok / refresh-ok attrs (the server's cached catalog) -> the same shape;
+// system-catalog attrs are not the app's rows and are left out.
+export function catalogFromAttrs(attrs) {
+  const out = {};
+  const b = (v) => (v ? "t" : "f");
+  for (const a of attrs ?? []) {
+    if (a.catalog === "system") continue;
+    const [, etype, label] = a["forward-identity"] ?? [];
+    const [, revEtype, revLabel] = a["reverse-identity"] ?? [];
+    out[a.id] = {
+      etype,
+      label,
+      "reverse-etype": revEtype ?? "",
+      "reverse-label": revLabel ?? "",
+      "value-type": a["value-type"],
+      cardinality: a.cardinality,
+      "unique?": b(a["unique?"]),
+      "index?": b(a["index?"]),
+      "required?": b(a["required?"]),
+      "checked-data-type": a["checked-data-type"] ?? "",
+      "on-delete": a["on-delete"] ?? "",
+      "on-delete-reverse": a["on-delete-reverse"] ?? "",
+    };
+  }
+  return out;
+}
+
+// Every attr whose cached fields differ from the database, or that only one
+// of the two has: [{ id, field, cache, db }] (field null for a missing attr).
+export function attrCacheDrift(cache, db) {
+  const drift = [];
+  for (const id of [...new Set([...Object.keys(cache), ...Object.keys(db)])].sort()) {
+    const c = cache[id];
+    const d = db[id];
+    if (!c || !d) {
+      drift.push({ id, field: null, cache: c ? "present" : "missing", db: d ? "present" : "missing" });
+      continue;
+    }
+    for (const f of CATALOG_FIELDS) if (c[f] !== d[f]) drift.push({ id, field: f, cache: c[f], db: d[f] });
+  }
+  return drift;
 }
 
 // Does `entry` (compiled) allow this legacy/rust pair? The caller has already

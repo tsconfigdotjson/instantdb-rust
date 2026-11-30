@@ -69,6 +69,8 @@ echo "== differential cancelled-refresh self-test =="
 node cancelled-refresh.test.mjs
 echo "== differential legacy attr-cache lag self-test =="
 node attr-cache-lag.test.mjs
+echo "== differential attr-cache drift self-test =="
+node attr-cache-stale.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 

@@ -946,3 +946,84 @@ pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod attr_cache_tests {
+    use super::*;
+    use crate::test_support as ts;
+    use serde_json::json;
+
+    /// fuzz-schema seed 42 (main push run 46432478425). Legacy evicts its
+    /// attr cache when its WAL reader decodes an attrs change, and Postgres
+    /// lets logical decoding see a commit before it is visible to other
+    /// snapshots, so a catalog load in that gap re-caches the pre-commit rows
+    /// and nothing evicts them again: legacy kept `sch.complete` not required
+    /// and let "retract required (must fail)" commit. This server drops the
+    /// cache only after COMMIT returns, so a catalog loaded while an
+    /// update-attr commit is still in flight is never served once the
+    /// transact has returned.
+    #[tokio::test]
+    async fn a_catalog_loaded_during_an_attr_commit_is_not_served_after_it() {
+        let state = ts::bootstrapped_state().await;
+        let (app_id, items) = ts::items_app(&state).await;
+        let required = |attrs: &AttrMap| attrs.get(&items.rank).expect("items.rank").is_required;
+        assert!(!required(&load_attrs(&state, app_id).await.expect("load")));
+
+        // hold this app's attrs-row commits open: a deferred trigger runs at COMMIT
+        let func = format!("rust_test_slow_attr_commit_{}", app_id.simple());
+        sqlx::query(&format!(
+            "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(3); RETURN NULL; END $$"
+        ))
+        .execute(&state.pool)
+        .await
+        .expect("create slow-commit function");
+        sqlx::query(&format!(
+            "CREATE CONSTRAINT TRIGGER {func} AFTER UPDATE ON attrs
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (NEW.app_id = '{app_id}') EXECUTE FUNCTION {func}()"
+        ))
+        .execute(&state.pool)
+        .await
+        .expect("create slow-commit trigger");
+
+        let st = state.clone();
+        let rank = items.rank;
+        let flip = tokio::spawn(async move {
+            run_system_transact(
+                &st,
+                app_id,
+                &json!([["update-attr", {"id": rank, "required?": true}]]),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // the flip is waiting in COMMIT; another tx's notification drops the
+        // cache and a request reloads it: that load still reads the old row
+        invalidate_attrs(&state, app_id);
+        let during = load_attrs(&state, app_id)
+            .await
+            .expect("load during commit");
+        let flipped = flip.await.expect("join").map(|r| r.tx_id);
+        let after = load_attrs(&state, app_id).await.expect("load after commit");
+
+        sqlx::query(&format!("DROP TRIGGER {func} ON attrs"))
+            .execute(&state.pool)
+            .await
+            .expect("drop slow-commit trigger");
+        sqlx::query(&format!("DROP FUNCTION {func}()"))
+            .execute(&state.pool)
+            .await
+            .expect("drop slow-commit function");
+
+        flipped.expect("update-attr required");
+        assert!(
+            !required(&during),
+            "a load while the flip is uncommitted reads the old catalog"
+        );
+        assert!(
+            required(&after),
+            "the catalog cached during the commit must not outlive the transact"
+        );
+    }
+}
