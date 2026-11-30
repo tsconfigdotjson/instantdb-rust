@@ -47,7 +47,7 @@ async function call(method, p, { token, body } = {}) {
 const run = randomUUID().slice(0, 8);
 const users = {};
 for (const u of ["owner", "member", "orgMember", "appOnly", "invitee"]) {
-  users[u] = { id: randomUUID(), token: randomUUID(), email: `teams-${u}-${run}@example.com` };
+  users[u] = { id: randomUUID(), token: randomUUID(), email: `teams-${u.toLowerCase()}-${run}@example.com` };
   psql(`INSERT INTO instant_users (id, email) VALUES ('${users[u].id}', '${users[u].email}');
         INSERT INTO instant_user_refresh_tokens (id, user_id) VALUES ('${users[u].token}', '${users[u].id}');`);
 }
