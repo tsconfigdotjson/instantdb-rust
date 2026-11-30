@@ -29,12 +29,18 @@
 // allows them.
 //
 // Usage: node fuzz-schema.mjs <app-id-legacy> <app-id-rust> <admin-token> [seed] [rounds]
-// Env: LEGACY_URL, RUST_URL (defaults as in fuzz.mjs)
+// Env: LEGACY_URL, RUST_URL (defaults as in fuzz.mjs), LEGACY_DATABASE_URL,
+//      RUST_DATABASE_URL (each server's own database, read after schema
+//      transacts to check its attr cache; see attrCacheDrift in lib.mjs)
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ATTR_CATALOG_SQL,
+  attrCacheDrift,
   canon,
+  catalogFromAttrs,
+  catalogFromDb,
   connect,
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
@@ -43,6 +49,8 @@ import {
   makeIdFactory,
   normalize,
   projectAttrs,
+  psql,
+  psqlRows,
   settle,
   uuid,
 } from "./lib.mjs";
@@ -57,8 +65,16 @@ if (!appIdLegacy || !appIdRust || !adminToken)
   throw new Error("usage: node fuzz-schema.mjs <app-id-legacy> <app-id-rust> <admin-token> [seed] [rounds]");
 
 const SERVERS = {
-  legacy: { url: process.env.LEGACY_URL || "http://localhost:8891", appId: appIdLegacy },
-  rust: { url: process.env.RUST_URL || "http://localhost:8888", appId: appIdRust },
+  legacy: {
+    url: process.env.LEGACY_URL || "http://localhost:8891",
+    appId: appIdLegacy,
+    db: process.env.LEGACY_DATABASE_URL || "postgres://instant:instant@localhost:8890/instant",
+  },
+  rust: {
+    url: process.env.RUST_URL || "http://localhost:8888",
+    appId: appIdRust,
+    db: process.env.RUST_DATABASE_URL || "postgres://instant:instant@localhost:5432/instant",
+  },
 };
 const SESSIONS = ["ADMIN", "USER"];
 const CHECKPOINT_QUIET_MS = 2000;
@@ -577,6 +593,25 @@ const errView = (m) => ({
 
 let reregistered = 0;
 
+// After every transact with a schema step, the server's cached catalog (what
+// a fresh init-ok carries, the same per-app cache transactions read) has to
+// match its own attrs rows before the next op runs. Legacy can keep a
+// pre-commit catalog cached past its WAL eviction, indefinitely (see
+// attrCacheDrift in lib.mjs: main run 46432478425, seed 42, "retract required
+// (must fail)" committed on legacy only). When it does, the layer evicts it
+// the way legacy itself would on the next attrs change: a no-op UPDATE of one
+// of the app's attrs rows, which legacy's WAL reader decodes and evicts on
+// (cache_evict.clj "attrs"; the tx has no transactions row, so the
+// invalidator ignores it and no session is refreshed). Then it waits for the
+// cache to match. Rust has no such window, so a rust drift is a mismatch.
+const SCHEMA_STEPS = new Set(["add-attr", "update-attr", "delete-attr", "restore-attr"]);
+const isSchemaTx = (op) => op.kind === "tx" && op.steps.some(([kind]) => SCHEMA_STEPS.has(kind));
+const CACHE_SETTLE_MS = 5000;
+let legacyCacheEvicted = 0;
+const rustCacheDrift = [];
+const driftView = (drift) =>
+  drift.slice(0, 4).map((d) => `${d.id}${d.field ? ` ${d.field}` : ""} cache=${d.cache} db=${d.db}`).join("; ");
+
 async function runOn(serverName, plan) {
   const { url, appId } = SERVERS[serverName];
   const initMessage = (session) => {
@@ -760,6 +795,31 @@ async function runOn(serverName, plan) {
     return r.op === "remove-query-ok" ? { ok: true } : { error: errView(r) };
   };
 
+  const cachedCatalog = async () => {
+    const { conn, reply } = await open("ADMIN", ":attr-cache");
+    conn.close();
+    return catalogFromAttrs(reply.attrs);
+  };
+  const settleAttrCache = async (i, op) => {
+    const { db } = SERVERS[serverName];
+    const truth = catalogFromDb(psqlRows(db, ATTR_CATALOG_SQL(appId)));
+    let drift = attrCacheDrift(await cachedCatalog(), truth);
+    if (!drift.length) return;
+    if (serverName === "rust") {
+      rustCacheDrift.push({ i, label: op.label, drift });
+      return;
+    }
+    legacyCacheEvicted++;
+    console.log(`legacy attr cache was behind its database after tx ${i} (${op.label}): ${driftView(drift)}; evicting it with a no-op attrs update`);
+    psql(db, `UPDATE attrs SET is_required = is_required WHERE id = (SELECT id FROM attrs WHERE app_id = '${appId}' ORDER BY id LIMIT 1)`);
+    const deadline = Date.now() + CACHE_SETTLE_MS;
+    while (drift.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+      drift = attrCacheDrift(await cachedCatalog(), truth);
+    }
+    if (drift.length) throw new Error(`legacy attr cache still behind its database after tx ${i} (${op.label}) and an eviction: ${driftView(drift)}`);
+  };
+
   for (const [i, op] of plan.script.entries()) {
     if (op.kind === "tx") {
       const ceid = conns[op.session].send({ "client-event-id": uuid(), op: "transact", "tx-steps": op.steps });
@@ -768,6 +828,7 @@ async function runOn(serverName, plan) {
         20000,
       );
       outcomes.push({ i, kind: op.kind, session: op.session, label: op.label, ...(r.op === "transact-ok" ? { ok: true } : { error: errView(r) }) });
+      if (isSchemaTx(op)) await settleAttrCache(i, op);
     } else if (op.kind === "query") {
       const r = await oneShot(op.session, op.q);
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, label: op.label, ...(r.error ? { error: r.error } : { result: r.result }) });
@@ -1040,9 +1101,13 @@ for (const f of needed) {
 }
 console.log(`grammar floor: ${JSON.stringify(featureFloor)}`);
 console.log(`legacy: ${txOkLegacy}/${txTotal} transacts committed, ${dataLegacy} queries returned data; rust: ${txOkRust}/${txTotal}, ${dataRust}`);
+for (const { i, label, drift } of rustCacheDrift) {
+  mismatches++;
+  console.error(`mismatch at fuzzschema:attr-cache/${i} (${label}): rust's cached attr catalog differs from its database: ${driftView(drift)}`);
+}
 const stale = allowlist.reportStale();
 if (mismatches || stale || !floorOk) {
   console.error(`FUZZ-SCHEMA FAILED: ${mismatches} mismatches, ${stale} stale allowlist entries (seed ${seed})`);
   process.exit(1);
 }
-console.log(`FUZZ-SCHEMA PASSED: ${plan.script.length} ops, ${legacy.outcomes.filter((o) => o.kind === "checkpoint").length} checkpoints, ${allowed} allowed differences, ${multiConflict} multi-conflict unique values, ${inferredTypeRace} inferred-type refresh races, ${reregistered} legacy re-registered removed queries, ${staleLegacy} stale legacy snapshots (seed ${seed})`);
+console.log(`FUZZ-SCHEMA PASSED: ${plan.script.length} ops, ${legacy.outcomes.filter((o) => o.kind === "checkpoint").length} checkpoints, ${allowed} allowed differences, ${multiConflict} multi-conflict unique values, ${inferredTypeRace} inferred-type refresh races, ${reregistered} legacy re-registered removed queries, ${staleLegacy} stale legacy snapshots, ${legacyCacheEvicted} stale legacy attr caches evicted (seed ${seed})`);

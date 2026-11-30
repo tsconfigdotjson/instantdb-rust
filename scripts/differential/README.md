@@ -417,6 +417,23 @@ everything and checks coverage itself, as before.
   both sessions. Raw `update-attr` checked-type changes are no-ops in legacy
   and here (they go through indexing jobs instead), and the layer pins that
   instead of applying a type unchecked.
+  After every transact with a schema step, each server's cached catalog (a
+  fresh `init-ok`, the same per-app cache its transactions read) is compared
+  with its own `attrs` rows over psql (identity, value type, cardinality,
+  unique / indexed / required, checked type, on-delete; not inferred-types)
+  before the next op runs. Legacy can keep a pre-commit catalog cached
+  indefinitely: its WAL reader evicts when it decodes the attrs change, but
+  Postgres lets logical decoding see a commit before it is visible to other
+  snapshots, and a load in that gap re-caches the old rows. Main push run
+  46432478425, seed 42: `sch.complete` stayed not required in legacy's cache,
+  so "retract required (must fail)" committed on legacy only. When legacy's
+  cache drifts, the layer logs it, evicts it the way legacy's next attrs
+  change would (a no-op `UPDATE attrs` row, which the WAL reader evicts on
+  and the invalidator ignores) and waits until the cache matches (at most
+  5 s, else the seed fails). Counted as `stale legacy attr caches evicted`.
+  A drift on rust is a mismatch (`fuzzschema:attr-cache/<op>`). Helpers
+  `attrCacheDrift` / `catalogFromAttrs` / `catalogFromDb` in lib.mjs, pinned
+  by `attr-cache-stale.test.mjs`.
   `node fuzz-schema.mjs <app> <app> <token> [seed] [rounds]`; seeds 31-32 at
   200 rounds per PR plus the nightly regression seeds 33, 34, 36, 37, 41 and 42
   (`FUZZ_SCHEMA_SEEDS` / `FUZZ_SCHEMA_ROUNDS`), 12 seeds at 350 nightly,
