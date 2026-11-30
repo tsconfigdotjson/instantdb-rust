@@ -42,16 +42,19 @@ import { fileURLToPath } from "node:url";
 import {
   annotateSyncChanges,
   canon,
+  canonicalSyncChanges,
   connect,
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
+  foldSyncTx,
   loadAllowlist,
   makeIdFactory,
   normalize,
   psql,
   settle,
   sortFramesByKey,
+  syncIdOf,
   syncTargets,
 } from "./lib.mjs";
 
@@ -650,26 +653,6 @@ function orderOf(q) {
   return { etype, key: key || "serverCreatedAt", dir: dir === "desc" ? "desc" : "asc" };
 }
 
-function hasTriple(store, eid) {
-  return store.some((t) => t[0] === eid);
-}
-
-function applyChange(triples, change) {
-  const t = change.triple;
-  const key = canon(t);
-  if (change.action === "added") {
-    if (!triples.some((x) => canon(x) === key)) triples.push(t);
-  } else {
-    const i = triples.findIndex((x) => canon(x) === key);
-    if (i >= 0) triples.splice(i, 1);
-  }
-}
-
-function idOf(store) {
-  for (const t of store) if (t[1] && t[2] === t[0]) return t[3];
-  return undefined;
-}
-
 function valueFor(store, attrId) {
   const t = store.find((x) => x[1] === attrId);
   return t ? t[2] : undefined;
@@ -803,7 +786,7 @@ async function runOn(serverName, plan) {
         sub.entities.push({
           eid: triples[0]?.[0],
           triples,
-          serverCreatedAt: idOf(triples),
+          serverCreatedAt: syncIdOf(triples),
         });
       }
       sortEntities(sub);
@@ -817,24 +800,7 @@ async function runOn(serverName, plan) {
     for (const tx of m.txes) {
       if (sub.txId != null && sub.txId >= tx["tx-id"]) continue;
       sub.txId = tx["tx-id"];
-      const byEid = new Map();
-      for (const change of tx.changes) {
-        const eid = change.triple[0];
-        if (!byEid.has(eid)) byEid.set(eid, []);
-        byEid.get(eid).push(change);
-      }
-      for (const [eid, changes] of byEid) {
-        const idx = sub.entities.findIndex((e) => hasTriple(e.triples, eid));
-        if (idx >= 0) {
-          for (const c of changes) applyChange(sub.entities[idx].triples, c);
-          if (!hasTriple(sub.entities[idx].triples, eid)) sub.entities.splice(idx, 1);
-        } else {
-          const triples = [];
-          for (const c of changes) applyChange(triples, c);
-          if (!triples.length) continue;
-          sub.entities.push({ eid, triples, serverCreatedAt: idOf(triples) });
-        }
-      }
+      foldSyncTx(sub.entities, tx);
       sortEntities(sub);
     }
   };
@@ -877,23 +843,18 @@ async function runOn(serverName, plan) {
           // duplicate WAL frame from moving a stale update into a later fuzz op.
           const sub = models.get(m["subscription-id"]);
           if (!sub || !sub.active) continue;
-          const txes = (m.txes ?? [])
-            .filter((tx) => sub.txId == null || tx["tx-id"] > sub.txId)
-            .map((tx) => ({
-              ...tx,
-              // Postgres transition-table / WAL row order is not stable and
-              // SyncTable applies a tx's changes per entity/attr; canonicalize
-              // only the within-tx order (removed before added per attr).
-              changes: [...(tx.changes ?? [])].sort((a, b) => {
-                const ka = `${a.triple[0]}|${a.triple[1]}|${a.action === "removed" ? "0" : "1"}|${canon(a.triple)}`;
-                const kb = `${b.triple[0]}|${b.triple[1]}|${b.action === "removed" ? "0" : "1"}|${canon(b.triple)}`;
-                return ka < kb ? -1 : ka > kb ? 1 : 0;
-              }),
-            }));
+          const txes = (m.txes ?? []).filter((tx) => sub.txId == null || tx["tx-id"] > sub.txId);
           if (!txes.length) continue;
-          frame = { ...m, txes };
+          // Fold in server order, as SyncTable.ts does (foldSyncTx: a legacy
+          // combined WAL record chains several updates to one attr inside a
+          // single tx). Only the compared view canonicalizes the within-tx
+          // order, since Postgres transition-table / WAL row order across
+          // triples is not stable (removed before added per entity/attr).
+          foldFrame(role, { ...m, txes });
+          frame = { ...m, txes: txes.map((tx) => ({ ...tx, changes: canonicalSyncChanges(tx.changes) })) };
+        } else {
+          foldFrame(role, frame);
         }
-        foldFrame(role, frame);
         const sub = models.get(frame["subscription-id"]);
         views.push({ key: sub?.name ?? frame["subscription-id"], view: frameView(frame) });
       }

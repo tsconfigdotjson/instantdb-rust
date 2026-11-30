@@ -579,8 +579,10 @@ jobs:
           FUZZ_STORAGE_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '2' }}
           # sync tables: three cheap seeds per PR; the nightly drives every
           # supported order, reconnect/resync and the >100-tx batch path deeper.
-          # 302 caught the order-by validation messages; 308 caught frames for
-          # different subscriptions arriving in different orders.
+          # 302 caught the order-by validation messages, and (nightly) the
+          # harness folding a legacy combined-WAL burst tx in canonical rather
+          # than server order; 308 caught frames for different subscriptions
+          # arriving in different orders.
           FUZZ_SYNC_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '301 302 303 304 305 306 307 308 309 310' || '301 302 308' }}
           FUZZ_SYNC_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '120' || '60' }}
           # streams: two cheap seeds ride the replay leg at PR depth; the
