@@ -36,6 +36,7 @@ pub async fn bootstrapped_state() -> Arc<AppState> {
     let res = async {
         instant_core::system_catalog::ensure_system_catalog(&pool).await?;
         crate::service::ensure_server_tables(&pool).await?;
+        crate::storage::ensure_blob_table(&pool).await?;
         crate::webhooks::ensure_tables(&pool).await?;
         sqlx::query(SCRAMBLE_SQL).execute(&pool).await?;
         Ok::<_, instant_core::error::InstantError>(())
