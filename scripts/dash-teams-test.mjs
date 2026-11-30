@@ -154,6 +154,35 @@ const pat = await call("POST", "/dash/personal_access_tokens", { token: users.ow
 const created = await call("POST", "/dash/apps", { token: pat.body?.data?.token, body: { id: randomUUID(), title: "made with a PAT", admin_token: randomUUID() } });
 check("POST /dash/apps accepts a personal access token", created.status === 200 && created.body?.app?.creator_id === users.owner.id, created);
 
+// an org admin who is also an app collaborator is refused an owner-only
+// route with the app path's role (`(or app-role org-role)`), not the higher
+const om = await call("GET", `/dash/orgs/${org}`, { token: users.owner.token });
+const omId = (om.body?.members ?? []).find((m) => m.email === users.orgMember.email)?.id;
+r = await call("POST", `/dash/orgs/${org}/members/update`, { token: users.owner.token, body: { id: omId, role: "admin" } });
+check("promote the org member to org admin", r.status === 200, r);
+r = await call("POST", `/dash/apps/${orgApp}/invite/send`, { token: users.owner.token, body: { "invitee-email": users.orgMember.email, role: "collaborator" } });
+await accept("orgMember", inviteId("app_member_invites", "app_id", orgApp, "orgMember"));
+r = await call("POST", `/dash/apps/${orgApp}/rename`, { token: users.orgMember.token, body: { title: "nope" } });
+check("an owner-only route reports the app path's role", r.status === 400 && r.body?.type === "permission-denied" && r.body?.hint?.input === "collaborator", r);
+
+// malformed JSON is refused before routing, like ring-json's wrap-json-body
+const bad = await fetch(base + "/dash/apps", { method: "POST", headers: { Authorization: `Bearer ${users.owner.token}`, "content-type": "application/json" }, body: "{" });
+const badText = await bad.text();
+check("a malformed JSON body is a 400 text/plain", bad.status === 400 && badText === "Malformed JSON in request body." && /text\/plain/.test(bad.headers.get("content-type") ?? ""), { status: bad.status, badText });
+const badUnknownApp = await fetch(base + `/dash/apps/${randomUUID()}/invite/send`, { method: "POST", headers: { Authorization: `Bearer ${users.owner.token}`, "content-type": "application/json" }, body: '{"a":' });
+check("before the app is even looked up", badUnknownApp.status === 400 && (await badUnknownApp.text()) === "Malformed JSON in request body.", badUnknownApp.status);
+
+// an app's own admin token still reaches it once marked for deletion
+const doomedToken = randomUUID();
+const doomed = await call("POST", "/dash/apps", { token: users.owner.token, body: { id: randomUUID(), title: "doomed", admin_token: doomedToken } });
+const doomedId = doomed.body?.app?.id;
+r = await call("DELETE", `/dash/apps/${doomedId}`, { token: users.owner.token });
+check("delete the app", r.status === 200, r);
+r = await call("GET", `/dash/apps/${doomedId}`, { token: doomedToken });
+check("its admin token reads it with deletion_marked_at set", r.status === 200 && r.body?.app?.deletion_marked_at != null, r);
+r = await call("GET", `/dash/apps/${doomedId}`, { token: users.owner.token });
+check("its creator's refresh token no longer does", r.status === 400 && r.body?.type === "record-not-found", r);
+
 if (failures) {
   console.error(`DASH TEAMS TEST FAILED: ${failures} checks`);
   process.exit(1);

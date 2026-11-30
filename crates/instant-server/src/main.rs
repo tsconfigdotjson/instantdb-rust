@@ -3,6 +3,7 @@ mod email;
 mod hard_delete;
 mod indexing_jobs;
 mod invalidator;
+mod json_body;
 mod metrics;
 mod presence;
 mod rate_limit;
@@ -649,6 +650,13 @@ async fn main() -> anyhow::Result<()> {
         // keep them an order of magnitude below the storage-upload cap so a
         // single request can't buffer 100MB of JSON.
         .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
+        // legacy reads every JSON body before routing (ring-json
+        // wrap-json-body, core.clj:217-220): an unparseable one is a 400
+        // text/plain "Malformed JSON in request body." whatever the route.
+        // The raw-body storage uploads below are exempt there too.
+        .layer(axum::middleware::from_fn(|req, next| {
+            json_body::guard(req, next, JSON_BODY_LIMIT)
+        }))
         .merge(storage_uploads)
         // legacy core.clj:189-190: unmatched paths (and, since compojure
         // falls through, wrong methods) answer a JSON 404 the CLI can parse

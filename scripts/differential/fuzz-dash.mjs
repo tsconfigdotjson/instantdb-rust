@@ -993,7 +993,8 @@ const EXCEPTIONS = [
       (r?.status === 400 && ["record-not-found", "permission-denied", "validation-failed"].includes(r.type)),
   },
   {
-    // POST /dash/apps/:id/rules with a `code` that is not a map: legacy's
+    // POST /dash/apps/:id/rules (or POST /dash/apps' `rules`) with a `code`
+    // that is not a map: legacy's
     // rule-validation-errors calls (dissoc rules "$rateLimits") on the
     // string and the ClassCastException is a typeless 500
     // (model/rule.clj:381-392). This server refuses it with the 400
@@ -1002,7 +1003,10 @@ const EXCEPTIONS = [
     // rule.clj:378-380). instant-cli always sends the object of
     // instant.perms.ts.
     name: "non-map-rules-code",
-    matches: (action) => action.kind === "rulesPost" && action.code !== undefined && (action.code === null || typeof action.code !== "object"),
+    matches: (action) => {
+      const code = action.kind === "rulesPost" ? action.code : action.kind === "appCreate" ? action.rules : undefined;
+      return code !== undefined && (code === null || typeof code !== "object");
+    },
     legacy: (l) => l?.status === 500 && l.type === "unknown" && l.message === "Something went wrong. Sorry about this!",
     rust: (r) =>
       r?.status === 400 &&

@@ -122,6 +122,21 @@ impl DashUser {
 
 /// Legacy `app-model/get-by-id!`: `assert-record!` on the app with its
 /// lookup args in the hint.
+async fn admin_token_app(state: &AppState, app_id: Uuid) -> Result<AppRow> {
+    let row = sqlx::query("SELECT id, title, status FROM apps WHERE id = $1")
+        .bind(app_id)
+        .fetch_optional(&state.pool)
+        .await?;
+    match row {
+        Some(r) => Ok(AppRow {
+            id: r.get("id"),
+            title: r.get("title"),
+            status: r.get("status"),
+        }),
+        None => app_or_not_found(state, app_id).await,
+    }
+}
+
 pub(crate) async fn app_or_not_found(state: &AppState, app_id: Uuid) -> Result<AppRow> {
     service::get_app(state, app_id).await.map_err(|e| {
         if e.error_type == "record-not-found" {
@@ -240,7 +255,12 @@ pub(crate) async fn dash_authed_with_role(
                 Some(json!({"reason": "admin-token-mismatch"})),
             ));
         }
-        return app_or_not_found(state, admin_app).await;
+        // app-model/get-by-admin-token (model/app.clj:113-123) reads the
+        // apps row without the deletion filter: the app's own admin token
+        // still reaches an app marked for deletion during its grace period
+        // (the refresh-token and PAT paths go through get-by-id!, which
+        // filters it)
+        return admin_token_app(state, admin_app).await;
     }
 
     // dashboard user refresh token (creator or member of the app / its org)

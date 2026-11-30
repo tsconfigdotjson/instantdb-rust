@@ -602,7 +602,12 @@ pub async fn apps_get(
             Scope::AppsRead,
         )
         .await?;
-        let row = live_app_row(&state, app.id).await?;
+        // apps-get answers the app req->app-accepting-superadmin-or-ref-token!
+        // resolved; only its admin-token path can resolve one marked for
+        // deletion, and legacy returns that row as it is
+        let row = app_row(&state, app.id)
+            .await?
+            .ok_or_else(|| record_not_found("app", json!({"args": [{"id": app.id}]})))?;
         Ok(json!({"app": row}))
     }
     .await;
@@ -617,8 +622,10 @@ pub async fn apps_delete(
     headers: HeaderMap,
 ) -> Response {
     let r = async {
-        let user = dash_user(&state, &headers).await?;
+        // req->app-and-user! (util/http.clj:72-79): the app id param, then
+        // the dashboard user
         let app_id = path_uuid(&app_id, "app_id")?;
+        let user = dash_user(&state, &headers).await?;
         let row = live_app_row(&state, app_id).await?;
         let access = app_role_for_user(&state, &row, user.id).await?;
         assert_app_access(DashRole::Admin, access)?;
@@ -809,7 +816,10 @@ pub(crate) fn assert_app_access(least: DashRole, access: AppAccess) -> Result<Da
         return assert_least_privilege(least, None).map(|_| least);
     }
     if !good(access.app) && !good(access.org) {
-        return assert_least_privilege(least, access.any_role()).map(|_| least);
+        // `(or (:role app-member-role) (:role org-member-role))`: the app
+        // path's role is reported when there is one, not the higher of both
+        let role = access.app.map(|p| p.role).or(access.org.map(|p| p.role));
+        return assert_least_privilege(least, role).map(|_| least);
     }
     Err(insufficient_plan())
 }
