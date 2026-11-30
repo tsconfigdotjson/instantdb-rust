@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -408,12 +408,16 @@ pub struct AppState {
     pub query_cache: DashMap<QueryCacheKey, QueryCacheEntry>,
     /// live stream subscribers on this node: (app, stream) -> (session, subscribe event id)
     pub stream_subs: DashMap<(Uuid, Uuid), HashSet<(Uuid, String)>>,
-    /// subscribers still receiving their catch-up snapshot: live appends
-    /// that arrive meanwhile are parked here (keyed by (session, subscribe
-    /// event id)) and replayed after the snapshot, so the reader never sees
-    /// a frame ahead of what it has been told (Stream.ts:565-570 treats a
-    /// gap as a corrupted stream)
-    pub stream_catchup: DashMap<(Uuid, String), Vec<Value>>,
+    /// per live stream reader on this node, keyed by (session, subscribe
+    /// event id): live appends that arrive while its catch-up snapshot is
+    /// being read are parked and replayed after it (Stream.ts:565-570 treats
+    /// a gap as a corrupted stream), and afterwards it records how far the
+    /// reader has been sent, so a NOTIFY for an append the snapshot already
+    /// carried is dropped instead of re-sent (see `streams::StreamReader`)
+    pub stream_readers: DashMap<(Uuid, String), crate::streams::StreamReader>,
+    /// node-local count of completed stream appends: orders a zero-byte
+    /// append against a reader's catch-up snapshot, where byte offsets can't
+    pub stream_append_seq: AtomicU64,
     /// per-app token buckets (issue #1)
     pub limiters: crate::rate_limit::Limiters,
     /// per-app attr catalog cache (issue #11), invalidated on attrs_changed
@@ -464,7 +468,8 @@ impl AppState {
             room_snapshots: DashMap::new(),
             query_cache: DashMap::new(),
             stream_subs: DashMap::new(),
-            stream_catchup: DashMap::new(),
+            stream_readers: DashMap::new(),
+            stream_append_seq: AtomicU64::new(0),
             limiters: crate::rate_limit::Limiters::from_env(),
             attr_cache: DashMap::new(),
             attr_gen: DashMap::new(),

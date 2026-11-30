@@ -590,12 +590,17 @@ jobs:
           # arriving in different orders.
           FUZZ_SYNC_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '301 302 303 304 305 306 307 308 309 310' || '301 302 308' }}
           FUZZ_SYNC_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '120' || '60' }}
-          # streams: two cheap seeds ride the replay leg at PR depth; the
+          # streams: three cheap seeds ride the replay leg at PR depth, run
+          # together (each ~28s alone on run 46376769940, so the leg spends
+          # less wall time on them than the two serial seeds did); the
           # nightly runs eight and two at a time so the replay leg keeps its
-          # place on the critical path.
-          FUZZ_STREAMS_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '401 402 403 404 405 406 407 408' || '401 402' }}
+          # place on the critical path. 407 (nightly) caught a live append's
+          # NOTIFY landing after a new reader's catch-up snapshot already
+          # carried it, and the concurrent seeds keep that listener lag in
+          # play at PR depth.
+          FUZZ_STREAMS_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '401 402 403 404 405 406 407 408' || '401 402 407' }}
           FUZZ_STREAMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '60' || '30' }}
-          FUZZ_STREAMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '2' || '1' }}
+          FUZZ_STREAMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '2' || '3' }}
           # webhook event production: two cheap seeds per PR (one on each of
           # the first two seed legs via SHARD), one per seed leg nightly.
           FUZZ_WEBHOOKS_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '501 502 503 504 505 506 507' || '501 502' }}
