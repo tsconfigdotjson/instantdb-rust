@@ -497,6 +497,55 @@ struct ComputationWire<'a> {
     instaql_topic: bool,
 }
 
+/// Whether the attrs a session last received (`prev`, the hash of the wire
+/// attrs array) differ from the catalog's current ones. A session that never
+/// had its attrs tracked (`None`) is never "moved": it has no baseline.
+fn attrs_moved(prev: Option<u64>, now: u64) -> bool {
+    prev.is_some_and(|h| h != now)
+}
+
+/// How a refresh delivers attrs to one session.
+#[derive(Debug, PartialEq, Eq)]
+struct AttrsDelivery {
+    /// send a refresh-ok even when no computation changed
+    send_attrs: bool,
+    /// the refresh-ok carries `attrs`
+    include_attrs: bool,
+}
+
+/// Legacy handle-refresh! (session.clj:500-533), gated on the client's
+/// @instantdb/core version at init:
+///   - a skip-attrs client (core > 0.20.4) gets a refresh-ok when a
+///     computation changed or the attrs moved, and `attrs` only in the
+///     latter case;
+///   - any other client (<= 0.20.4, no / unparseable version, admin SSE
+///     sessions) gets `attrs` on every refresh-ok, and legacy sends one every
+///     time the session is refreshed. Every session's last delivered attrs are
+///     tracked here, so such a client gets the refresh-ok whenever its attrs
+///     moved (an attrs-row update without a schema change: a flag flip, a new
+///     inferred type) or the schema changed (legacy refreshes every session
+///     then), but not the empty, attrs-unchanged refresh-ok legacy sends for a
+///     merely stale query (docs/PARITY.md deliberate divergence).
+fn attrs_delivery(
+    skip_attrs: bool,
+    prev: Option<u64>,
+    now: u64,
+    schema_changed: bool,
+) -> AttrsDelivery {
+    let moved = attrs_moved(prev, now);
+    if skip_attrs {
+        AttrsDelivery {
+            send_attrs: moved,
+            include_attrs: moved,
+        }
+    } else {
+        AttrsDelivery {
+            send_attrs: moved || schema_changed,
+            include_attrs: true,
+        }
+    }
+}
+
 /// Snapshot of one session's registered queries taken under its lock.
 struct SessionPlan {
     session: Arc<Session>,
@@ -650,7 +699,7 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
     let attrs_hash = value_hash(&wire_attrs);
     let needs_attrs_only = plans
         .iter()
-        .any(|p| p.skip_attrs && p.prev_attrs_hash != Some(attrs_hash));
+        .any(|p| attrs_moved(p.prev_attrs_hash, attrs_hash));
     if stale_queries.is_empty() && !needs_attrs_only && !schema_changed {
         return;
     }
@@ -791,13 +840,15 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
             refresh_failed(&plan, &outcomes, &failures, latest, &processed_isn).await;
             continue;
         }
-        let attrs_changed_for_session = plan.prev_attrs_hash != Some(attrs_hash);
-        // legacy refreshes every session on a schema change
-        // (schema-changes-require-refreshing-sessions?) and a session without
-        // skip-attrs gets the refresh-ok even with nothing recomputed, so its
-        // attrs are current (session.clj:503-533)
-        let attrs_only = schema_changed && !plan.skip_attrs;
-        let send_attrs = (plan.skip_attrs && attrs_changed_for_session) || attrs_only;
+        let AttrsDelivery {
+            send_attrs,
+            include_attrs,
+        } = attrs_delivery(
+            plan.skip_attrs,
+            plan.prev_attrs_hash,
+            attrs_hash,
+            schema_changed,
+        );
         if outcomes.is_empty() && !send_attrs {
             continue;
         }
@@ -829,7 +880,7 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
             if changed.is_empty() && !send_attrs {
                 continue;
             }
-            if plan.skip_attrs {
+            if include_attrs && st.attrs_hash.is_some() {
                 st.attrs_hash = Some(attrs_hash);
             }
             // key set mirrors legacy recompute-instaql-query!
@@ -856,7 +907,7 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
                 processed_tx_id: latest,
                 processed_isn: &processed_isn,
                 computations: wire,
-                attrs: (!plan.skip_attrs || attrs_changed_for_session).then_some(&wire_attrs),
+                attrs: include_attrs.then_some(&wire_attrs),
                 trace_id: crate::state::new_trace_id(),
             };
             match serde_json::to_string(&msg) {
@@ -928,4 +979,61 @@ async fn refresh_failed(
     };
     METRICS.refresh_errors_sent_total.inc();
     plan.session.send(frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_attrs_clients_get_attrs_only_when_they_moved() {
+        // unchanged: no attrs-only frame, and a computation frame omits attrs
+        assert_eq!(
+            attrs_delivery(true, Some(1), 1, true),
+            AttrsDelivery {
+                send_attrs: false,
+                include_attrs: false
+            }
+        );
+        assert_eq!(
+            attrs_delivery(true, Some(1), 2, false),
+            AttrsDelivery {
+                send_attrs: true,
+                include_attrs: true
+            }
+        );
+    }
+
+    #[test]
+    fn other_clients_always_carry_attrs_and_get_attrs_only_changes() {
+        // an attrs-row update without a schema change (flag flip, inferred
+        // type): legacy's refresh-ok carries the new attrs to a <= 0.20.4
+        // client whose query was stale, even with no computation changed
+        assert_eq!(
+            attrs_delivery(false, Some(1), 2, false),
+            AttrsDelivery {
+                send_attrs: true,
+                include_attrs: true
+            }
+        );
+        // a schema change refreshes every session
+        assert_eq!(
+            attrs_delivery(false, Some(1), 1, true),
+            AttrsDelivery {
+                send_attrs: true,
+                include_attrs: true
+            }
+        );
+        // a merely stale query with unchanged attrs: no empty refresh-ok
+        // (deliberate divergence), but a computation frame still has attrs
+        assert_eq!(
+            attrs_delivery(false, Some(1), 1, false),
+            AttrsDelivery {
+                send_attrs: false,
+                include_attrs: true
+            }
+        );
+        // an untracked session never counts as moved
+        assert!(!attrs_moved(None, 1));
+    }
 }

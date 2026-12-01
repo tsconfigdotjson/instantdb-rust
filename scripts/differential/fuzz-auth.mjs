@@ -283,8 +283,19 @@ function buildPlan() {
       }
     }
   };
-  const init = ({ tokenLabel, literalToken, admin = false, query = false, anonymous = false, name }) =>
-    push({ kind: "init", tokenLabel, literalToken, admin, query, anonymous, ...(name ? { name } : {}) });
+  // `versions` replaces the default init versions map; `noVersions` sends none
+  const init = ({ tokenLabel, literalToken, admin = false, query = false, anonymous = false, name, versions, noVersions = false }) =>
+    push({
+      kind: "init",
+      tokenLabel,
+      literalToken,
+      admin,
+      query,
+      anonymous,
+      ...(name ? { name } : {}),
+      ...(versions !== undefined ? { versions } : {}),
+      ...(noVersions ? { noVersions } : {}),
+    });
 
   // ---- fixed prefix: every surface, security sequence and malformed shape
   adminRefresh({
@@ -430,6 +441,14 @@ function buildPlan() {
   adminRefresh({ email: freshEmail(), extraFields: { unknown: "x" } });
   init({ literalToken: "nope", name: "init-malformed-token" });
   init({ literalToken: uuid(), name: "init-unknown-token" });
+  // init `versions` shapes: legacy's get-supported-features ignores a missing
+  // map and an unparseable string (no features), but runs a non-string core
+  // version through re-matches and fails the init with an untyped 500
+  // (allowed-divergences.json `init-versions-non-string`)
+  init({ noVersions: true, query: true, name: "init-no-versions" });
+  init({ versions: { "@instantdb/core": "v1.0.66-beta.0" }, query: true, name: "init-versions-prerelease" });
+  init({ versions: "v1.0.66", name: "init-versions-not-a-map" });
+  init({ versions: { "@instantdb/core": 21 }, name: "init-versions-non-string" });
 
   // a fresh socket session still sees the generated view rule
   adminRefresh({ email: emails.U4, id: fixedIds.U4, assignUser: "U4", assignToken: "tU4" });
@@ -830,6 +849,8 @@ async function runOn(serverName, plan) {
         const c = connect(url, appId, `${serverName}:authfuzz:init:${action.name}`);
         await c.open;
         const msg = { "client-event-id": uuid(), op: "init", "app-id": appId, versions: { "@instantdb/core": "v0.21.0" } };
+        if (action.noVersions) delete msg.versions;
+        else if ("versions" in action) msg.versions = action.versions;
         if (action.tokenLabel) msg["refresh-token"] = tokenOf(action);
         else if (action.literalToken !== undefined) msg["refresh-token"] = action.literalToken;
         if (action.admin) msg["__admin-token"] = adminToken;

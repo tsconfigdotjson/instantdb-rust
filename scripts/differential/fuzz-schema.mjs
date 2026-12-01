@@ -20,7 +20,18 @@
 //     result the client computes from add-query-ok / refresh-ok) and the
 //     refresh errors it received;
 //   - the attrs a client sees in init-ok and in refresh-ok, folded and
-//     compared as the client's attr map.
+//     compared as the client's attr map;
+//   - which refresh-ok key sets each session received (with or without
+//     `attrs`), plus legacy's skip-attrs contract on both servers.
+//
+// Client versions: legacy gates refresh-ok `attrs` on the @instantdb/core
+// version the client sends in init (session.clj:102-115, :500-533): a client
+// above 0.20.4 gets `attrs` only when they changed, any other client (<= 0.20.4,
+// no versions, an unparseable or prerelease-tagged version) on every
+// refresh-ok. Each seed runs one session as a skip-attrs client and the other
+// as a full-attrs client (by seed parity), the exact version shape picked from
+// the seed (CLIENT_VERSIONS), so schema changes, flag flips and inferred-type
+// growth reach both kinds of client model and are compared.
 //
 // Admin and non-admin paths: schema mutations that legacy admin-gates
 // (update-attr / delete-attr / restore-attr) run on the admin session, and
@@ -78,6 +89,43 @@ const SERVERS = {
 };
 const SESSIONS = ["ADMIN", "USER"];
 const CHECKPOINT_QUIET_MS = 2000;
+
+// init `versions` shapes per legacy feature class (semver.clj: the whole
+// string must be `v?N.N.N` with an optional `-dev`, which sorts above the
+// release). `versions: undefined` sends no versions key at all.
+const CORE = "@instantdb/core";
+const CLIENT_VERSIONS = {
+  skipAttrs: [
+    { name: "core v0.21.0", versions: { [CORE]: "v0.21.0" } },
+    { name: "core v1.0.66", versions: { [CORE]: "v1.0.66" } },
+    { name: "core 0.20.5 (no v)", versions: { [CORE]: "0.20.5" } },
+    { name: "core v0.20.4-dev (dev sorts above the release)", versions: { [CORE]: "v0.20.4-dev" } },
+  ],
+  fullAttrs: [
+    { name: "no versions", versions: undefined },
+    { name: "empty versions", versions: {} },
+    { name: "core null", versions: { [CORE]: null } },
+    { name: "react only", versions: { "@instantdb/react": "v1.0.66" } },
+    { name: "versions as a string", versions: "v1.0.66" },
+    { name: "core v0.20.4", versions: { [CORE]: "v0.20.4" } },
+    { name: "core v0.17.5", versions: { [CORE]: "v0.17.5" } },
+    { name: "core prerelease tag v1.0.66-beta.0", versions: { [CORE]: "v1.0.66-beta.0" } },
+    { name: "core vv1.0.66", versions: { [CORE]: "vv1.0.66" } },
+    { name: "core 1.0.66.1", versions: { [CORE]: "1.0.66.1" } },
+  ],
+};
+// its own PRNG stream, so the op script is the same as before versions varied
+const CLIENTS = (() => {
+  const vrand = prng(seed * 104729 + 17);
+  const pickOf = (arr) => arr[Math.floor(vrand() * arr.length)];
+  const fullSession = seed % 2 === 0 ? "ADMIN" : "USER";
+  return Object.fromEntries(
+    SESSIONS.map((s) => {
+      const skipAttrs = s !== fullSession;
+      return [s, { skipAttrs, ...pickOf(skipAttrs ? CLIENT_VERSIONS.skipAttrs : CLIENT_VERSIONS.fullAttrs) }];
+    }),
+  );
+})();
 
 function prng(a) {
   return () => {
@@ -609,18 +657,15 @@ const isSchemaTx = (op) => op.kind === "tx" && op.steps.some(([kind]) => SCHEMA_
 const CACHE_SETTLE_MS = 5000;
 let legacyCacheEvicted = 0;
 const rustCacheDrift = [];
+const gateBreaches = [];
 const driftView = (drift) =>
   drift.slice(0, 4).map((d) => `${d.id}${d.field ? ` ${d.field}` : ""} cache=${d.cache} db=${d.db}`).join("; ");
 
 async function runOn(serverName, plan) {
   const { url, appId } = SERVERS[serverName];
   const initMessage = (session) => {
-    const msg = {
-      "client-event-id": uuid(),
-      op: "init",
-      "app-id": appId,
-      versions: { "@instantdb/core": "v0.21.0" },
-    };
+    const msg = { "client-event-id": uuid(), op: "init", "app-id": appId };
+    if (CLIENTS[session].versions !== undefined) msg.versions = CLIENTS[session].versions;
     if (session === "ADMIN") msg["__admin-token"] = adminToken;
     return msg;
   };
@@ -651,6 +696,20 @@ async function runOn(serverName, plan) {
   const subQ = Object.fromEntries(SESSIONS.map((s) => [s, new Map()]));
   const refreshErrors = Object.fromEntries(SESSIONS.map((s) => [s, []]));
   const cursors = Object.fromEntries(SESSIONS.map((s) => [s, conns[s].frames.length]));
+  // refresh-ok key sets each session received, and breaches of legacy's
+  // skip-attrs contract (session.clj:500-533), which holds on legacy by
+  // construction and has to hold on this server too:
+  //   - a full-attrs client's refresh-ok always carries `attrs`;
+  //   - a skip-attrs client only gets a refresh-ok without a changed
+  //     computation when its attrs moved, so such a frame carries `attrs`.
+  const refreshKeys = Object.fromEntries(SESSIONS.map((s) => [s, new Set()]));
+  // Deliberate divergence (docs/PARITY.md "refresh-ok with zero changed
+  // computations"): legacy sends a full-attrs client a refresh-ok every time
+  // one of its queries is stale, even when no result changed and the attrs
+  // are the ones the client holds; this server does not. Such a frame changes
+  // nothing in the client model (the folded state above), so it is only
+  // counted here, per server, and logged; it is never compared.
+  const emptyRefreshes = Object.fromEntries(SESSIONS.map((s) => [s, 0]));
 
   const fold = () => {
     for (const s of SESSIONS) {
@@ -661,6 +720,17 @@ async function runOn(serverName, plan) {
           const k = canon(normalize(m.q));
           if (subs[s].has(k)) subs[s].set(k, projectQueryResult(m.result, m.q));
         } else if (m.op === "refresh-ok") {
+          refreshKeys[s].add(Object.keys(m).sort().join(","));
+          const noComputation = (m.computations ?? []).length === 0;
+          if (!CLIENTS[s].skipAttrs && !("attrs" in m)) {
+            gateBreaches.push(`${serverName} ${s} (${CLIENTS[s].name}): refresh-ok without attrs for a full-attrs client`);
+          }
+          if (CLIENTS[s].skipAttrs && noComputation && !("attrs" in m)) {
+            gateBreaches.push(`${serverName} ${s} (${CLIENTS[s].name}): refresh-ok with no computation and no attrs for a skip-attrs client`);
+          }
+          if (!CLIENTS[s].skipAttrs && noComputation && m.attrs && canon(projectAttrs(m.attrs)) === canon(state[s].attrs)) {
+            emptyRefreshes[s]++;
+          }
           for (const comp of m.computations ?? []) {
             const k = canon(normalize(comp["instaql-query"]));
             if (subs[s].has(k)) subs[s].set(k, projectQueryResult(comp["instaql-result"], comp["instaql-query"]));
@@ -878,6 +948,16 @@ async function runOn(serverName, plan) {
   }
   await settle(Object.values(conns), CHECKPOINT_QUIET_MS);
   outcomes.push({ i: plan.script.length, kind: "final-state", state: snapshot() });
+  outcomes.push({
+    i: plan.script.length + 1,
+    kind: "refresh-ok-keys",
+    keys: Object.fromEntries(SESSIONS.map((s) => [s, [...refreshKeys[s]].sort()])),
+  });
+  console.log(
+    `[${serverName}] empty attrs-unchanged refresh-oks to full-attrs clients: ${JSON.stringify(
+      Object.fromEntries(SESSIONS.filter((s) => !CLIENTS[s].skipAttrs).map((s) => [s, emptyRefreshes[s]])),
+    )}`,
+  );
   const finalFresh = {};
   for (const s of SESSIONS) finalFresh[s] = await probeFresh(s);
   freshCheckpoints[plan.script.length] = finalFresh;
@@ -887,6 +967,7 @@ async function runOn(serverName, plan) {
 
 const plan = buildScript();
 console.log(`fuzz-schema: seed=${seed} rounds=${rounds} ops=${plan.script.length}`);
+console.log(`client versions: ${SESSIONS.map((s) => `${s} ${CLIENTS[s].skipAttrs ? "skip-attrs" : "full-attrs"} (${CLIENTS[s].name})`).join(", ")}`);
 console.log("running against legacy…");
 const legacy = await runOn("legacy", plan);
 console.log("running against rust…");
@@ -1105,6 +1186,8 @@ for (const { i, label, drift } of rustCacheDrift) {
   mismatches++;
   console.error(`mismatch at fuzzschema:attr-cache/${i} (${label}): rust's cached attr catalog differs from its database: ${driftView(drift)}`);
 }
+for (const b of gateBreaches.slice(0, 12)) console.error(`skip-attrs contract breach: ${b}`);
+mismatches += gateBreaches.length;
 const stale = allowlist.reportStale();
 if (mismatches || stale || !floorOk) {
   console.error(`FUZZ-SCHEMA FAILED: ${mismatches} mismatches, ${stale} stale allowlist entries (seed ${seed})`);
