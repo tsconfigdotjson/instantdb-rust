@@ -924,7 +924,7 @@ fn compile_cached(
     Ok(p)
 }
 
-fn json_to_cel(v: &Value) -> cel::Value {
+pub(crate) fn json_to_cel(v: &Value) -> cel::Value {
     match v {
         Value::Null => cel::Value::Null,
         Value::Bool(b) => cel::Value::Bool(*b),

@@ -720,8 +720,6 @@ impl<'c> Evaluator<'c> {
             }
         }
 
-        // a free identifier as the receiver is a namespace (`math`) or a
-        // root variable; either way the crate resolves it itself
         // a strict call: an error in any argument fails it at once, while
         // an unknown (a ref() still to fetch) is only the result when no
         // later argument errors (cel-java evaluates them in order)
@@ -736,6 +734,8 @@ impl<'c> Evaluator<'c> {
                 Err(f) => Err(f),
             }
         };
+        // a free identifier as the receiver is a root variable or, when it
+        // resolves to nothing, a namespace (`math`) the crate resolves itself
         let mut target = Target::None;
         if let Some(t) = &c.target {
             target = match &t.expr {
@@ -1732,9 +1732,31 @@ fn ident_usages(source: &str) -> HashSet<String> {
 /// shows as `code`, and whose offsets its error messages cite) is
 /// legacy's. Later binds of the same name win (`apply hash-map`).
 pub fn with_binds(expr: &str, binds: &[(String, String)]) -> String {
+    use std::sync::{OnceLock, RwLock};
     if binds.is_empty() {
         return expr.to_string();
     }
+    // every evaluation of a rule with binds asks for its program text, and
+    // building it parses the rule and each bind: cache it per rule
+    type Codes = HashMap<(String, Vec<(String, String)>), String>;
+    static CACHE: OnceLock<RwLock<Codes>> = OnceLock::new();
+    const MAX_ENTRIES: usize = 4096;
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (expr.to_string(), binds.to_vec());
+    if let Some(code) = cache.read().ok().and_then(|c| c.get(&key).cloned()) {
+        return code;
+    }
+    let code = with_binds_uncached(expr, binds);
+    if let Ok(mut c) = cache.write() {
+        if c.len() >= MAX_ENTRIES {
+            c.clear();
+        }
+        c.insert(key, code.clone());
+    }
+    code
+}
+
+fn with_binds_uncached(expr: &str, binds: &[(String, String)]) -> String {
     let bind_map: HashMap<&str, &str> = binds
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1811,7 +1833,8 @@ mod tests {
         crate::cel_ext::rewrite_timestamp_calls(&mut e);
         let mut ctx = Context::default();
         crate::cel_ext::register(&mut ctx);
-        let data = cel::to_value(data).unwrap();
+        // the conversion rules see (JSON integers are ints)
+        let data = crate::perms::json_to_cel(&data);
         let ev = Evaluator::new(&ctx, vec![("data", data)]);
         ev.evaluate(&e)
     }
