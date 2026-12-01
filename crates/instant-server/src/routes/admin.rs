@@ -240,6 +240,7 @@ async fn authed_with(
             rule_params: None,
             ip: request.ip.clone(),
             origin: request.origin.clone(),
+            show_cel_errors: false,
         },
     };
 
@@ -596,6 +597,8 @@ fn perms_check_auth_ctx(
     if let Some(origin) = non_blank("origin-override") {
         auth.request.origin = Some(origin);
     }
+    // the sandbox shows the CEL message of a rule that fails to evaluate
+    auth.request.show_cel_errors = true;
     auth
 }
 
@@ -2100,6 +2103,7 @@ async fn client_storage_ctx(
             rule_params: None,
             ip: request.ip,
             origin: request.origin,
+            show_cel_errors: false,
         },
     ))
 }
@@ -2427,7 +2431,25 @@ async fn query_perms_check_impl(
                     }
                 }
             }
-            let data = instant_core::perms::fetch_entity_map(
+            // field rules of the attrs the entity's rows carry, keyed by
+            // label (legacy join-rows->etype-maps, instaql.clj:1823-1857)
+            let mut labels: Vec<&str> = e
+                .triples
+                .iter()
+                .filter_map(|t| attrs.get(&t.a))
+                .filter(|a| a.etype == form.etype)
+                .map(|a| a.label.as_str())
+                .collect();
+            labels.sort_unstable();
+            labels.dedup();
+            let field_programs: Vec<(&str, instant_core::perms::Program)> = labels
+                .into_iter()
+                .filter_map(|label| rules.field_program(&form.etype, label).map(|p| (label, p)))
+                .collect();
+            let programs: Vec<&instant_core::perms::Program> = std::iter::once(&program)
+                .chain(field_programs.iter().map(|(_, p)| p))
+                .collect();
+            let mut data = instant_core::perms::fetch_entity_map(
                 &mut conn,
                 ctx.app_id,
                 &attrs,
@@ -2436,18 +2458,25 @@ async fn query_perms_check_impl(
             )
             .await?
             .unwrap_or_else(|| instant_core::perms::base_entity_map(&attrs, &form.etype, e.eid));
-            let auth_val = instant_core::perms::build_auth_value(
+            instant_core::perms::attach_program_refs(
                 &mut conn,
                 ctx.app_id,
                 &attrs,
-                &auth_ctx,
-                &[&program],
+                &form.etype,
+                e.eid,
+                &programs,
+                &mut data,
+            )
+            .await?;
+            let auth_val = instant_core::perms::build_auth_value(
+                &mut conn, ctx.app_id, &attrs, &auth_ctx, &programs,
             )
             .await?;
             let rule_params = q.get("$$ruleParams").cloned().unwrap_or(json!({}));
+            let data = Value::Object(data);
             let ok = instant_core::perms::eval_program(
                 &program,
-                &Value::Object(data),
+                &data,
                 None,
                 &auth_val,
                 &rule_params,
@@ -2464,16 +2493,49 @@ async fn query_perms_check_impl(
                 "program": {
                     "etype": form.etype,
                     "action": "view",
-                    "code": program.expr,
+                    "code": program.code(),
                     "display-code": program.expr,
                 },
                 "check": ok,
             }));
+            // a field rule that fails to evaluate fails the whole check like
+            // the view rule does
+            for (label, field_program) in &field_programs {
+                let ok = instant_core::perms::eval_program(
+                    field_program,
+                    &data,
+                    None,
+                    &auth_val,
+                    &rule_params,
+                    &env,
+                )
+                .await?;
+                check_results.push(json!({
+                    "id": e.eid,
+                    "entity": form.etype,
+                    "label": label,
+                    "record": record,
+                    "program": {
+                        "etype": form.etype,
+                        "action": "view",
+                        "code": field_program.code(),
+                        "display-code": field_program.expr,
+                    },
+                    "check": ok,
+                }));
+            }
         }
     }
 
-    // the actual filtered result
-    let result = service::run_query(state, ctx.app_id, &attrs, &ctx.perms, q).await?;
+    // the actual filtered result, under the same request overrides and with
+    // the sandbox's CEL messages (legacy binds both around the whole query)
+    let perms = PermsCtx {
+        ip: auth_ctx.request.ip.clone(),
+        origin: auth_ctx.request.origin.clone(),
+        show_cel_errors: true,
+        ..ctx.perms.clone()
+    };
+    let result = service::run_query(state, ctx.app_id, &attrs, &perms, q).await?;
     let tree = object_tree(&result, &attrs, q, inference);
     Ok(json!({
         "check-results": check_results,

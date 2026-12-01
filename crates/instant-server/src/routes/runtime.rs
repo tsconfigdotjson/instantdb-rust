@@ -612,6 +612,7 @@ async fn framework_query_impl(
         rule_params: None,
         ip: request.ip,
         origin: request.origin,
+        show_cel_errors: false,
     };
     let result = service::run_query(state, app_id, &attrs, &perms, q).await?;
     let (wire, _, _) = crate::ws::format_query_result(&result, &attrs, q, false, false);

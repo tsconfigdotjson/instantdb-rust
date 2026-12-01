@@ -43,7 +43,10 @@ seed is seconds of work and a perms leg's single PR seed leaves it shorter
 than the seed legs. The dashboard route fuzz seeds (`dashfuzz`) ride the
 dash leg (three PR seeds, twelve nightly, three at a time with
 `FUZZ_DASH_JOBS`): a seed is a few hundred HTTP round trips on its own users,
-apps and orgs. The other
+apps and orgs. The CEL runtime-error seeds (`celerrors`, ~30s at PR depth)
+ride the storagefuzz leg whole (`LAYER_SHARDS celerrors:1/1` overrides that
+leg's 1/2): one PR seed, eight nightly four at a time
+(`FUZZ_CELERRORS_JOBS`), and the storagefuzz leg is the shortest. The other
 seven legs
 each carry one schema-evolution seed (~2 minutes at PR depth; the nightly's 12
 seeds spread over the same 7 shards, two at a time with `FUZZ_SCHEMA_JOBS`)
@@ -834,6 +837,35 @@ everything and checks coverage itself, as before.
   the fixed prefix of every seed. `node fuzz-dash.mjs <app> <app> <token>
   [seed] [rounds]`; seeds 701-703 at 80 rounds per PR (`FUZZ_DASH_SEEDS` /
   `FUZZ_DASH_ROUNDS`), 701-712 at 200 nightly on the dash leg.
+- `cel-errors.mjs` — seeded **CEL runtime errors in permission rules**
+  (layer `celerrors`): every rule gets its own namespace and seeded entity,
+  and is exercised as a guest (and as a signed-in user for `auth` rules) over
+  the socket (add-query / transact), impersonated `/admin/query` /
+  `/admin/transact`, and the perms-check sandbox routes
+  (`/admin/query_perms_check`, `/admin/transact_perms_check`, which show the
+  CEL message instead of "You may have a typo"). Compared per transport: the
+  whole error envelope (status, type, message, `hint.rule`,
+  `hint.error.type` / `message` / `hint`) or the success outcome (visible
+  entities and fields, transact-ok, the sandbox's check results as a set).
+  The fixed probes cover every cel-java `CelErrorCode` a rule can raise
+  (`DIVIDE_BY_ZERO`, `NUMERIC_OVERFLOW`, `ATTRIBUTE_NOT_FOUND`,
+  `INDEX_OUT_OF_BOUNDS`, `OVERLOAD_NOT_FOUND`, `BAD_FORMAT`,
+  `INVALID_ARGUMENT`, `INTERNAL_ERROR`) and their messages, null-safe
+  `data` / `auth` / `ruleParams` / `newData` keys (dynamic ones too), error
+  absorption in `&&` / `||` / ternaries / `all` / `exists` / `exists_one` /
+  `map` / `filter`, lazy `bind`s, `ref()` paths with no attribute (a
+  `record-not-found` request error, outranking other errors like legacy's
+  unknowns), and view / create / update / delete / field rules. Each seed
+  adds generated rules nesting error atoms in those combinators and binds.
+  Deliberate divergences are pinned `EXCEPTIONS` in the script (an unhit one
+  fails the run): legacy's 500 on `size()` / index / iteration / equality
+  of a list or map read from `data` (its `CelList` / `CelMap` wrappers lack
+  `size()` / `keySet()`), the RE2-vs-regex-crate dialect (`a**`), and the
+  unimplemented time-zone accessors. `node cel-errors.mjs <app> <app>
+  <token> [seed] [count]`; seed 801 with 40 generated rules per PR
+  (`FUZZ_CELERRORS_SEEDS` / `FUZZ_CELERRORS_ROUNDS`), 801-808 with 80
+  nightly; `ONLY=<regex>` narrows to matching probe names, `DUMP=1` prints
+  every outcome.
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):
   seeded bursts of unawaited transacts and add-queries of order/limit pages
   (a transact then a subscription to the page it changes, as an infinite
