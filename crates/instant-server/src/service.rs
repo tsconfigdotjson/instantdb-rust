@@ -152,6 +152,8 @@ pub struct PermsCtx {
     /// the ws upgrade's or HTTP request's headers
     pub ip: Option<String>,
     pub origin: Option<String>,
+    /// legacy `show-cel-errors?`: set on the perms-check sandbox routes
+    pub show_cel_errors: bool,
 }
 
 impl PermsCtx {
@@ -161,6 +163,7 @@ impl PermsCtx {
             ip: self.ip.clone(),
             origin: self.origin.clone(),
             pool: Some(state.pool.clone()),
+            show_cel_errors: self.show_cel_errors,
         }
     }
 

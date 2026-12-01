@@ -349,9 +349,12 @@ jobs:
             # route fuzz seeds (dashfuzz) are HTTP round trips against the
             # same routes dash.mjs replays, so they ride this leg too.
             layer_shards: storagefuzz:2/2
+          # the CEL runtime-error seeds (celerrors, ~30s at PR depth) ride
+          # the shortest leg whole (layer_shards 1/1 overrides its 1/2)
           - leg: storagefuzz
-            layers: storagefuzz
+            layers: storagefuzz celerrors
             shard: 1/2
+            layer_shards: celerrors:1/1
           # A perms seed is mostly waiting for its streams to settle, so the
           # four PR seeds get one leg each (the nightly's 16 seeds run four
           # at a time, one wave per leg) instead of stacking two perms seeds
@@ -624,6 +627,12 @@ jobs:
           FUZZ_DASH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '701 702 703 704 705 706 707 708 709 710 711 712' || '701 702 703' }}
           FUZZ_DASH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '200' || '80' }}
           FUZZ_DASH_JOBS: "3"
+          # CEL runtime errors in rules (cel-errors.mjs): the fixed probes
+          # plus 40 generated rules per seed, one seed per PR (~30s); the
+          # nightly adds seven more seeds at 80 rules, four at a time
+          FUZZ_CELERRORS_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '801 802 803 804 805 806 807 808' || '801' }}
+          FUZZ_CELERRORS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '40' }}
+          FUZZ_CELERRORS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '1' }}
           FUZZ_RACE_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '1 2 3 4 5 6 7 8 9 10' || '1 2 3' }}
           RACE_URL: http://localhost:8885
         run: KEEP=1 ./scripts/differential/run.sh

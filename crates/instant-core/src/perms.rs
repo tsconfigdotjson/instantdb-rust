@@ -213,6 +213,13 @@ impl Program {
     pub fn is_false(&self) -> bool {
         self.expr.trim() == "false"
     }
+    /// The program legacy compiles: the expression wrapped in the binds it
+    /// reads (`cel.bind(...)`, legacy `with-binds`), shown as the perms-check
+    /// `code` while `display-code` is the expression as written.
+    pub fn code(&self) -> String {
+        crate::cel_eval::with_binds(&self.expr, &self.binds)
+    }
+
     fn all_sources(&self) -> Vec<&str> {
         let mut v = vec![self.expr.as_str()];
         for (_, b) in &self.binds {
@@ -246,6 +253,10 @@ pub struct RequestCtx {
     /// back stay spent (legacy buckets are in-memory and never roll back).
     /// None skips consumption (unit tests).
     pub pool: Option<sqlx::PgPool>,
+    /// legacy `show-cel-errors?`: the perms-check sandbox routes echo the
+    /// CEL message in `permission-evaluation-failed` instead of "You may
+    /// have a typo" (admin/routes.clj:240, :355; util/exception.clj:299-323)
+    pub show_cel_errors: bool,
 }
 
 impl RequestCtx {
@@ -262,6 +273,7 @@ impl RequestCtx {
             ip,
             origin: origin.map(|s| s.to_string()),
             pool: None,
+            show_cel_errors: false,
         }
     }
 
@@ -391,6 +403,51 @@ fn extract_ref_paths(sources: &[&str], receiver: &str) -> Vec<String> {
     out
 }
 
+/// Key of the marker a ref prefetch stores in place of the value of a path
+/// legacy cannot build a query for: the `ref()` call that reaches it fails
+/// the request with that error (see [`ref_path_error`]).
+pub const REF_ERROR_KEY: &str = "__instant_ref_error__";
+
+/// Legacy `->ref-attr-pat` / `->value-attr-pat` (attr_pat.clj:97-130,
+/// :374-389): every label of a `ref()` path must name an attribute of the
+/// etype the walk is on, else the fetch throws `record-not-found` (`attr`,
+/// args `[etype label]`). That exception escapes CEL evaluation, so it is
+/// the request's error, not a `permission-evaluation-failed`.
+pub fn ref_path_error(attrs: &AttrMap, etype: &str, path: &str) -> Option<InstantError> {
+    let segs: Vec<&str> = path.split('.').collect();
+    let mut current = etype.to_string();
+    for (i, seg) in segs.iter().enumerate() {
+        let fwd = attrs.by_fwd_name(&current, seg);
+        let rev = attrs.by_rev_name(&current, seg);
+        let Some(attr) = fwd.or(rev) else {
+            return Some(InstantError::new(
+                "record-not-found",
+                400,
+                "Record not found: attr",
+                Some(json!({"args": [current, seg], "record-type": "attr"})),
+            ));
+        };
+        if i + 1 == segs.len() || attr.value_type != ValueType::Ref {
+            return None;
+        }
+        current = if fwd.is_some() {
+            attr.reverse_etype.clone().unwrap_or_default()
+        } else {
+            attr.etype.clone()
+        };
+    }
+    None
+}
+
+fn ref_error_marker(err: &InstantError) -> Value {
+    json!({REF_ERROR_KEY: {
+        "type": err.error_type,
+        "status": err.status,
+        "message": err.message,
+        "hint": err.hint,
+    }})
+}
+
 /// Resolve a data.ref path from an entity: walk link segments, collect the
 /// terminal attr's values as a list. Like legacy's `get-ref-many` datalog
 /// join, the result keeps one value per path (join row), including repeated
@@ -408,6 +465,13 @@ async fn resolve_ref_path(
     path: &str,
     mut topics: Option<&mut LookupTopics>,
 ) -> Result<Value> {
+    if let Some(err) = ref_path_error(attrs, etype, path) {
+        // a later attr change can make the path resolvable
+        if let Some(t) = topics.as_deref_mut() {
+            t.catch_all = true;
+        }
+        return Ok(ref_error_marker(&err));
+    }
     let segs: Vec<&str> = path.split('.').collect();
     // legacy build-query (cel.clj:88-117) anchors the walk on the root
     // entity's `id` triple and reads a terminal `id` as a triple too, so an
@@ -647,6 +711,13 @@ async fn resolve_ref_path_batch(
         Ok(())
     }
 
+    if let Some(err) = ref_path_error(attrs, etype, path) {
+        if let Some(t) = topics.as_deref_mut() {
+            t.catch_all = true;
+        }
+        let marker = ref_error_marker(&err);
+        return Ok(roots.iter().map(|r| (*r, marker.clone())).collect());
+    }
     let segs: Vec<&str> = path.split('.').collect();
     let mut current: HashMap<Uuid, Vec<Uuid>> = roots.iter().map(|r| (*r, vec![*r])).collect();
     with_id_triples(
@@ -883,101 +954,6 @@ fn json_to_cel(v: &Value) -> cel::Value {
     }
 }
 
-/// Collect every map key a compiled CEL expression can statically mention:
-/// select fields (`x.foo`, `has(x.foo)`) and string literals (covering
-/// `x['k']` and `'k' in x`).
-///
-/// Legacy's CelMap answers null for any missing key and its `containsKey`
-/// always returns true, while the cel crate errors on
-/// missing keys. Pre-inserting the collected keys as null into the rule-scope
-/// maps (see [`null_safe_augment`]) reproduces the legacy semantics for every
-/// key a rule can reference. Keys computed at runtime (`x[someVar]`) can't be
-/// known statically; those still error and deny, like any CEL error.
-fn collect_static_keys(expr: &cel::IdedExpr, out: &mut HashSet<String>) {
-    use cel::common::ast::{EntryExpr, Expr, LiteralValue};
-    match &expr.expr {
-        Expr::Unspecified | Expr::Ident(_) => {}
-        Expr::Literal(v) => {
-            if let LiteralValue::String(s) = v {
-                out.insert(s.inner().to_string());
-            }
-        }
-        Expr::Call(c) => {
-            if let Some(t) = &c.target {
-                collect_static_keys(t, out);
-            }
-            for a in &c.args {
-                collect_static_keys(a, out);
-            }
-        }
-        Expr::Comprehension(c) => {
-            for e in [
-                &c.iter_range,
-                &c.accu_init,
-                &c.loop_cond,
-                &c.loop_step,
-                &c.result,
-            ] {
-                collect_static_keys(e, out);
-            }
-        }
-        Expr::List(l) => {
-            for e in &l.elements {
-                collect_static_keys(e, out);
-            }
-        }
-        Expr::Map(m) => {
-            for e in &m.entries {
-                if let EntryExpr::MapEntry(me) = &e.expr {
-                    collect_static_keys(&me.key, out);
-                    collect_static_keys(&me.value, out);
-                }
-            }
-        }
-        Expr::Select(s) => {
-            out.insert(s.field.clone());
-            collect_static_keys(&s.operand, out);
-        }
-        Expr::Struct(st) => {
-            for e in &st.entries {
-                match &e.expr {
-                    EntryExpr::StructField(f) => collect_static_keys(&f.value, out),
-                    EntryExpr::MapEntry(me) => {
-                        collect_static_keys(&me.key, out);
-                        collect_static_keys(&me.value, out);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Insert `keys` as null into every nested object of `v` (skipping the
-/// internal "_refs" maps, which are keyed by ref paths and consulted by the
-/// `ref` custom function).
-fn null_safe_augment(v: &mut Value, keys: &HashSet<String>) {
-    match v {
-        Value::Object(m) => {
-            for k in keys {
-                if !m.contains_key(k.as_str()) {
-                    m.insert(k.clone(), Value::Null);
-                }
-            }
-            for (k, child) in m.iter_mut() {
-                if k != "_refs" {
-                    null_safe_augment(child, keys);
-                }
-            }
-        }
-        Value::Array(a) => {
-            for child in a {
-                null_safe_augment(child, keys);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Evaluate one program with the given bindings. `data`/`auth` objects carry
 /// prefetched ref results under "_refs". Consumes any `rateLimit` tokens the
 /// rule charged (see [`eval_program_pure`]).
@@ -1045,32 +1021,6 @@ pub fn permission_evaluation_failed(program: &Program, cause: &str, code: &str) 
             "error": {"type": code, "message": message, "hint": cause},
         })),
     )
-}
-
-/// The cel-java `CelErrorCode` name legacy puts in `hint.error.type`
-/// (`(keyword (.name (.getErrorCode e)))`), approximated from the cel crate's
-/// evaluation error: conversion failures are BAD_FORMAT, missing keys
-/// ATTRIBUTE_NOT_FOUND, division by zero DIVIDE_BY_ZERO, bad indexes
-/// INDEX_OUT_OF_BOUNDS, everything else INTERNAL.
-fn cel_error_code(e: &cel::ExecutionError) -> &'static str {
-    let text = format!("{e:?}").to_ascii_lowercase();
-    if text.contains("nosuchkey") || text.contains("undeclaredreference") {
-        "ATTRIBUTE_NOT_FOUND"
-    } else if text.contains("divide") || text.contains("division") || text.contains("modulo") {
-        "DIVIDE_BY_ZERO"
-    } else if text.contains("index") && text.contains("bound") {
-        "INDEX_OUT_OF_BOUNDS"
-    } else if text.contains("overflow") {
-        "OVERFLOW"
-    } else if text.contains("functionerror")
-        || text.contains("invalidargument")
-        || text.contains("parse")
-        || text.contains("convert")
-    {
-        "BAD_FORMAT"
-    } else {
-        "INTERNAL"
-    }
 }
 
 /// A `rateLimit.<name>.limit(key[, tokens])` call recorded during evaluation.
@@ -1569,7 +1519,13 @@ fn cel_to_json(v: &cel::Value) -> Value {
         cel::Value::Map(m) => {
             let mut out = Map::new();
             for (k, v) in m.map.iter() {
-                out.insert(format!("{k:?}"), cel_to_json(v));
+                let key = match k {
+                    cel::objects::Key::String(s) => s.to_string(),
+                    cel::objects::Key::Int(i) => i.to_string(),
+                    cel::objects::Key::Uint(u) => u.to_string(),
+                    cel::objects::Key::Bool(b) => b.to_string(),
+                };
+                out.insert(key, cel_to_json(v));
             }
             Value::Object(out)
         }
@@ -1622,32 +1578,30 @@ pub fn eval_program_pure(
         return Err(e);
     }
 
-    // legacy CelMap null-safety: pre-insert every statically-mentioned key
-    let mut static_keys = HashSet::new();
-    collect_static_keys(compiled.expression(), &mut static_keys);
-    for (_, p) in &compiled_binds {
-        if let Some(p) = p {
-            collect_static_keys(p.expression(), &mut static_keys);
-        }
-    }
-    let mut data = data.clone();
-    null_safe_augment(&mut data, &static_keys);
-    // legacy: a nil user binds an empty map, so `auth.id == null` holds
-    let mut auth = match auth {
+    // legacy `with-binds` (model/rule.clj:137-173): the binds the rule reads
+    // wrap it as lazy `cel.bind`s, and that text is the program legacy runs
+    let code = crate::cel_eval::with_binds(&program.expr, &program.binds);
+    let compiled = if program.binds.is_empty() {
+        compiled
+    } else {
+        compile_cached(&code).map_err(|e| {
+            InstantError::permission_denied(json!([]), format!("Invalid permission rule: {e}"))
+        })?
+    };
+
+    // legacy: a nil user binds an empty map, so `auth.id == null` holds. The
+    // bound maps answer null for missing keys (legacy CelMap); the evaluator
+    // recognises them by identity (cel_eval::LENIENT_ROOTS)
+    let auth = match auth {
         Value::Null => Value::Object(Map::new()),
         v => v.clone(),
     };
-    null_safe_augment(&mut auth, &static_keys);
-    let mut rule_params = rule_params.clone();
-    null_safe_augment(&mut rule_params, &static_keys);
-    let mut new_data = new_data.cloned();
-    if let Some(nd) = new_data.as_mut() {
-        null_safe_augment(nd, &static_keys);
-    }
-    let mut linked_data = linked_data.cloned();
-    if let Some(ld) = linked_data.as_mut() {
-        null_safe_augment(ld, &static_keys);
-    }
+    let data = json_to_cel(data);
+    let auth = json_to_cel(&auth);
+    let rule_params = json_to_cel(rule_params);
+    let new_data = new_data.map(json_to_cel);
+    let linked_data = linked_data.map(json_to_cel);
+    let actions = actions.map(json_to_cel);
 
     let calls: std::sync::Arc<std::sync::Mutex<Vec<RateLimitCall>>> = Default::default();
     let mut ctx = cel::Context::default();
@@ -1664,6 +1618,19 @@ pub fn eval_program_pure(
                 if let Some(cel::Value::Map(refs)) = m.map.get(&refs_key) {
                     let path_key = cel::objects::Key::String(std::sync::Arc::new(path.to_string()));
                     if let Some(v) = refs.map.get(&path_key) {
+                        let marker_key = cel::objects::Key::String(std::sync::Arc::new(
+                            REF_ERROR_KEY.to_string(),
+                        ));
+                        if let cel::Value::Map(m) = v {
+                            if let Some(err) = m.map.get(&marker_key) {
+                                let err =
+                                    serde_json::to_string(&cel_to_json(err)).unwrap_or_default();
+                                return Err(cel::ExecutionError::function_error(
+                                    "ref",
+                                    format!("{}{err}", crate::cel_eval::PASSTHROUGH_PREFIX),
+                                ));
+                            }
+                        }
                         return Ok(v.clone());
                     }
                 }
@@ -1724,20 +1691,17 @@ pub fn eval_program_pure(
             },
         );
     }
-    ctx.add_variable_from_value("data", json_to_cel(&data));
-    ctx.add_variable_from_value("auth", json_to_cel(&auth));
-    ctx.add_variable_from_value("ruleParams", json_to_cel(&rule_params));
-    match &new_data {
-        Some(nd) => ctx.add_variable_from_value("newData", json_to_cel(nd)),
-        None => ctx.add_variable_from_value("newData", json_to_cel(&data)),
-    }
+    ctx.add_variable_from_value("data", data.clone());
+    ctx.add_variable_from_value("auth", auth.clone());
+    ctx.add_variable_from_value("ruleParams", rule_params.clone());
+    ctx.add_variable_from_value("newData", new_data.clone().unwrap_or_else(|| data.clone()));
     if let Some(ld) = &linked_data {
-        ctx.add_variable_from_value("linkedData", json_to_cel(ld));
+        ctx.add_variable_from_value("linkedData", ld.clone());
     }
     // `actions` is bound for link checks only (cel.clj:556-580):
     // {"data": "create"|"update", "linkedData": "create"|"update"}
-    if let Some(a) = actions {
-        ctx.add_variable_from_value("actions", json_to_cel(a));
+    if let Some(a) = &actions {
+        ctx.add_variable_from_value("actions", a.clone());
     }
     ctx.add_variable_from_value("request", request_binding(env));
     ctx.add_variable_from_value("rateLimit", rate_limit_binding(env));
@@ -1748,69 +1712,64 @@ pub fn eval_program_pure(
         // repeated / always-set fields
         _ => true,
     };
-    let fold = |p: &cel::Program| {
-        let mut e = p.expression().clone();
-        fold_request_has(&mut e, &present);
-        crate::cel_ext::rewrite(&mut e);
-        e
-    };
+    let mut main = compiled.expression().clone();
+    fold_request_has(&mut main, &present);
+    crate::cel_ext::rewrite_timestamp_calls(&mut main);
 
-    // binds: evaluate in order, retrying to tolerate forward references
-    let mut pending: Vec<(String, cel::IdedExpr)> = vec![];
-    let mut unresolved: Vec<String> = vec![];
-    for (name, p) in &compiled_binds {
-        match p {
-            Some(p) => pending.push((name.clone(), fold(p))),
-            None => unresolved.push(name.clone()),
-        }
-    }
-    let mut rounds = 0;
-    while !pending.is_empty() && rounds < 5 {
-        rounds += 1;
-        let mut next = vec![];
-        for (name, e) in pending {
-            match cel::Value::resolve(&e, &ctx) {
-                Ok(v) => {
-                    ctx.add_variable_from_value(name.as_str(), v);
-                }
-                Err(_) => next.push((name, e)),
-            }
-        }
-        pending = next;
-    }
-    // unresolved binds evaluate to null so has()-style checks stay sane
-    unresolved.extend(pending.into_iter().map(|(name, _)| name));
-    for name in &unresolved {
-        ctx.add_variable_from_value(name.as_str(), cel::Value::Null);
-    }
-
-    let main = fold(&compiled);
     // legacy `assert-permitted!` (util/exception.clj:291-297) tests the CEL
     // result with Clojure truthiness: only false/null deny. An evaluation
     // error is `permission-evaluation-failed` (exception.clj:299-323), not a
     // silent deny, so a typo in a rule surfaces instead of hiding data.
-    let verdict = match cel::Value::resolve(&main, &ctx) {
+    let new_data_root = new_data.unwrap_or_else(|| data.clone());
+    let lenient: Vec<(&'static str, cel::Value)> = [
+        ("data", Some(data)),
+        ("auth", Some(auth)),
+        ("ruleParams", Some(rule_params)),
+        // view / delete compilers don't declare it; creates bind the entity
+        ("newData", Some(new_data_root)),
+        ("linkedData", linked_data),
+        ("actions", actions),
+    ]
+    .into_iter()
+    .filter_map(|(name, v)| v.map(|v| (name, v)))
+    .collect();
+    let evaluator = crate::cel_eval::Evaluator::new(&ctx, lenient);
+    let verdict = match evaluator.evaluate(&main) {
         Ok(cel::Value::Bool(b)) => b,
         Ok(cel::Value::Null) => false,
         Ok(_) => true,
-        Err(e) => {
-            // legacy shows the CEL message only with `show-cel-errors?`
-            // (plain admin HTTP calls, which never evaluate rules); every
-            // session that reaches here sees "You may have a typo"
-            tracing::debug!(rule = ?program.rule, error = %e, "permission rule evaluation failed");
+        Err(failure) => {
+            if let Some(err) = &failure.passthrough {
+                return Err(InstantError::new(
+                    err.get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("record-not-found"),
+                    err.get("status").and_then(Value::as_u64).unwrap_or(400) as u16,
+                    err.get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    err.get("hint").cloned().filter(|h| !h.is_null()),
+                ));
+            }
+            let cel_message = failure.cel_message(&code);
+            tracing::debug!(rule = ?program.rule, error = %cel_message, "permission rule evaluation failed");
             if std::env::var_os("INSTANT_TRACE_REFRESH").is_some() {
                 tracing::info!(
                     target: "refresh_trace",
-                    rule = ?program.rule, error = %e,
-                    data = %data, auth = %auth,
+                    rule = ?program.rule, error = %cel_message,
+                    code = failure.code,
                     "permission rule evaluation failed"
                 );
             }
-            return Err(permission_evaluation_failed(
-                program,
-                "You may have a typo",
-                cel_error_code(&e),
-            ));
+            // legacy shows the CEL message only with `show-cel-errors?` (the
+            // perms-check sandbox routes, admin/routes.clj:240, :355); every
+            // other session sees "You may have a typo"
+            let cause = if env.request.show_cel_errors {
+                cel_message.as_str()
+            } else {
+                "You may have a typo"
+            };
+            return Err(permission_evaluation_failed(program, cause, failure.code));
         }
     };
     let calls = std::mem::take(&mut *calls.lock().unwrap());
@@ -2112,6 +2071,23 @@ async fn attach_refs(
     }
     map.insert("_refs".to_string(), Value::Object(refs));
     Ok(())
+}
+
+/// Prefetch the `data.ref(...)` paths `programs` read into `map` (an entity
+/// map of `etype` / `eid`), for callers that evaluate rules outside the query
+/// and transaction pipelines (the perms-check sandbox).
+pub async fn attach_program_refs(
+    conn: &mut PgConnection,
+    app_id: Uuid,
+    attrs: &AttrMap,
+    etype: &str,
+    eid: Uuid,
+    programs: &[&Program],
+    map: &mut Map<String, Value>,
+) -> Result<()> {
+    let sources: Vec<&str> = programs.iter().flat_map(|p| p.all_sources()).collect();
+    let paths = extract_ref_paths(&sources, "data");
+    attach_refs(conn, app_id, attrs, etype, eid, &paths, map, None).await
 }
 
 /// Build the `auth` value (with auth.ref prefetch, paths start with "$user.").
@@ -3607,6 +3583,21 @@ pub async fn permissioned_transact_checked(
         }
         Value::Object(rp)
     };
+    // the check-result bindings show legacy's `rule-params` as given: nil
+    // when neither the tx nor the entity's steps carried any
+    let rule_params_shown = |rp: &Value, eids: &[(Uuid, &str)]| -> Value {
+        let given = global_rule_params
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+            || eids
+                .iter()
+                .any(|(e, t)| report.rule_params.contains_key(&(*e, t.to_string())));
+        if given {
+            rp.clone()
+        } else {
+            Value::Null
+        }
+    };
 
     // ---- evaluate ----
     for check in checks {
@@ -3761,7 +3752,7 @@ pub async fn permissioned_transact_checked(
                     "new-data": binding_value(&new_data),
                     "linked-data": binding_value(&linked),
                     "linked-etype": linked_etype,
-                    "rule-params": rp,
+                    "rule-params": rule_params_shown(&rp, &[(*eid, etype.as_str()), (*linked_eid, linked_etype.as_str())]),
                 });
                 if let Some(a) = &actions {
                     bindings["actions"] = a.clone();
@@ -3777,7 +3768,7 @@ pub async fn permissioned_transact_checked(
                     "program": {
                         "etype": etype,
                         "action": action,
-                        "code": program.expr,
+                        "code": program.code(),
                         "display-code": program.expr,
                     },
                 }));
@@ -3797,7 +3788,7 @@ pub async fn permissioned_transact_checked(
         let rp = rule_params_for(eid, &etype);
         let mut bindings = json!({
             "data": binding_value(&data),
-            "rule-params": rp,
+            "rule-params": rule_params_shown(&rp, &[(eid, etype.as_str())]),
         });
         match action {
             "create" => {
@@ -3823,7 +3814,7 @@ pub async fn permissioned_transact_checked(
                 "program": {
                     "etype": etype,
                     "action": action,
-                    "code": program.expr,
+                    "code": program.code(),
                     "display-code": program.expr,
                 },
             }));
@@ -3857,7 +3848,7 @@ pub async fn permissioned_transact_checked(
             "program": {
                 "etype": etype,
                 "action": action,
-                "code": program.expr,
+                "code": program.code(),
                 "display-code": program.expr,
             },
         }));
@@ -3897,7 +3888,7 @@ pub async fn permissioned_transact_checked(
             "program": {
                 "etype": "attrs",
                 "action": "create",
-                "code": program.expr,
+                "code": program.code(),
                 "display-code": program.expr,
             },
         }));
@@ -4011,6 +4002,148 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_type, "permission-evaluation-failed");
+    }
+
+    /// The `permission-evaluation-failed` a rule produces, evaluated against
+    /// `{s: "abc", n: 3}` (with `binds`, and the sandbox's CEL messages when
+    /// `show_cel_errors`).
+    fn eval_failure(expr: &str, binds: &[(&str, &str)], show_cel_errors: bool) -> InstantError {
+        let program = Program {
+            expr: expr.to_string(),
+            binds: binds
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            rule: Some(("t".to_string(), "view".to_string())),
+            path: vec![],
+        };
+        let rules = Rules { code: json!({}) };
+        let request = RequestCtx {
+            show_cel_errors,
+            ..RequestCtx::default()
+        };
+        let env = EvalEnv::new(Uuid::nil(), &rules, &request);
+        eval_program_pure(
+            &program,
+            &json!({"s": "abc", "n": 3}),
+            None,
+            &Value::Null,
+            &json!({}),
+            None,
+            None,
+            &env,
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn evaluation_errors_carry_legacy_cel_error_codes() {
+        // the cel-java CelErrorCode legacy puts in hint.error.type, for each
+        // runtime failure class (differential layer celerrors)
+        for (expr, code) in [
+            ("data.n / 0 == 1", "DIVIDE_BY_ZERO"),
+            ("data.n % 0 == 1", "DIVIDE_BY_ZERO"),
+            ("9223372036854775807 + data.n > 0", "NUMERIC_OVERFLOW"),
+            ("-(-9223372036854775807 - 1) > 0", "NUMERIC_OVERFLOW"),
+            ("uint(-1) == 1u", "NUMERIC_OVERFLOW"),
+            ("int(1e19) == 1", "NUMERIC_OVERFLOW"),
+            ("{'a': 1}.b == 1", "ATTRIBUTE_NOT_FOUND"),
+            ("data.s.x == 1", "ATTRIBUTE_NOT_FOUND"),
+            ("[1, 2][5] == 1", "INDEX_OUT_OF_BOUNDS"),
+            ("data.s + 1 == 1", "OVERLOAD_NOT_FOUND"),
+            ("size(data.missing) == 1", "OVERLOAD_NOT_FOUND"),
+            ("data.n < 3.5", "OVERLOAD_NOT_FOUND"),
+            ("int('x') == 1", "BAD_FORMAT"),
+            ("bool('maybe')", "BAD_FORMAT"),
+            ("duration('1') > duration('1s')", "BAD_FORMAT"),
+            ("data.s ? true : false", "INVALID_ARGUMENT"),
+            ("data.s.matches('[')", "INVALID_ARGUMENT"),
+            ("data.s.charAt(10) == 'x'", "INTERNAL_ERROR"),
+        ] {
+            let err = eval_failure(expr, &[], false);
+            assert_eq!(err.error_type, "permission-evaluation-failed", "{expr}");
+            let hint = err.hint.unwrap();
+            assert_eq!(hint["error"]["type"], json!(code), "{expr}");
+            assert_eq!(
+                hint["error"]["hint"],
+                json!("You may have a typo"),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_sessions_see_the_cel_message() {
+        let err = eval_failure("data.n / 0 == 1", &[], true);
+        assert_eq!(
+            err.message,
+            "Could not evaluate permission rule for `t.view`. evaluation error at <input>:7: / by zero. Debug this in the sandbox and then update your permission rules."
+        );
+        // offsets are into legacy's bind-wrapped program text
+        let err = eval_failure("b1 == 1", &[("b1", "data.n / 0")], true);
+        assert_eq!(
+            err.hint.unwrap()["error"]["hint"],
+            json!("evaluation error at <input>:20: / by zero")
+        );
+    }
+
+    #[test]
+    fn errors_absorb_and_binds_are_lazy_like_cel_java() {
+        assert!(eval(
+            "data.n / 0 == 1 || true",
+            json!({"n": 3}),
+            Value::Null,
+            json!({})
+        ));
+        assert!(!eval(
+            "data.n / 0 == 1 && false",
+            json!({"n": 3}),
+            Value::Null,
+            json!({})
+        ));
+        assert!(eval(
+            "[0, 1].exists(x, 1 / x > 0)",
+            json!({}),
+            Value::Null,
+            json!({})
+        ));
+        assert!(eval(
+            "data['x' + 'y'] == null",
+            json!({}),
+            Value::Null,
+            json!({})
+        ));
+        assert!(eval(
+            "ruleParams[data.k] == null",
+            json!({"k": "zz"}),
+            Value::Null,
+            json!({})
+        ));
+        // an erroring bind only fails a rule that reads it
+        let program = Program {
+            expr: "false && b1 == 1".to_string(),
+            binds: vec![("b1".to_string(), "data.n / 0".to_string())],
+            rule: None,
+            path: vec![],
+        };
+        let rules = Rules { code: json!({}) };
+        let request = RequestCtx::default();
+        let env = EvalEnv::new(Uuid::nil(), &rules, &request);
+        let (ok, _) = eval_program_pure(
+            &program,
+            &json!({"n": 3}),
+            None,
+            &Value::Null,
+            &json!({}),
+            None,
+            None,
+            &env,
+        )
+        .unwrap();
+        assert!(!ok);
+        let err = eval_failure("b1 == 1", &[("b1", "data.n / 0")], false);
+        assert_eq!(err.hint.unwrap()["error"]["type"], json!("DIVIDE_BY_ZERO"));
+        assert_eq!(program.code(), "cel.bind(b1, data.n / 0, false && b1 == 1)");
     }
 
     #[test]

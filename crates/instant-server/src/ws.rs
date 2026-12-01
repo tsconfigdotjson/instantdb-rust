@@ -517,6 +517,7 @@ async fn session_ctx(
             rule_params: None,
             ip: st.ip.clone(),
             origin: st.origin.clone(),
+            show_cel_errors: false,
         },
     ))
 }

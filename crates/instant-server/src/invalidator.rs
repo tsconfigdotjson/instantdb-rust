@@ -644,6 +644,7 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
             rule_params: None,
             ip: st.ip.clone(),
             origin: st.origin.clone(),
+            show_cel_errors: false,
         };
         let mut stale = vec![];
         let rechecked = recheck.get(&session.id);
