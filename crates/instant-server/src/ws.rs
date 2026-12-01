@@ -309,32 +309,90 @@ pub(crate) async fn handle_message(state: &Arc<AppState>, session: &Arc<Session>
 
 type HandlerResult = std::result::Result<(), InstantError>;
 
-/// Parsed @instantdb/core version from the init `versions` map.
-fn core_version(versions: Option<&Value>) -> Option<(u64, u64, u64)> {
-    let v = versions?.get("@instantdb/core")?.as_str()?;
-    let v = v.trim_start_matches('v');
-    let parts: Vec<u64> = v.split('.').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() < 3 {
-        return None;
+/// A client library version as legacy instant.util.semver parses it
+/// (semver.clj): `^v?(\d+)\.(\d+)\.(\d+)(-dev)?$` over the whole string.
+/// Each number goes through `parse-long`, which yields nil past the i64 range;
+/// nil sorts below every number and equals nil (`clojure.core/compare`), which
+/// is `Option`'s order. A `-dev` build sorts *above* the release with the same
+/// numbers (compare-dev), so `v0.20.4-dev` passes the `> v0.20.4` gate. Any
+/// other suffix (a published prerelease tag such as `v1.0.66-beta.0`, see
+/// client/scripts/publish_packages.clj) does not parse, and the client gets no
+/// version-gated features, exactly like on legacy. The derived order compares
+/// major, minor, patch, then dev, like compare-major / -minor / -patch / -dev.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ClientVersion {
+    major: Option<i64>,
+    minor: Option<i64>,
+    patch: Option<i64>,
+    dev: bool,
+}
+
+impl ClientVersion {
+    const fn release(major: i64, minor: i64, patch: i64) -> Self {
+        ClientVersion {
+            major: Some(major),
+            minor: Some(minor),
+            patch: Some(patch),
+            dev: false,
+        }
     }
-    Some((parts[0], parts[1], parts[2]))
+
+    fn parse(v: &str) -> Option<Self> {
+        let v = v.strip_prefix('v').unwrap_or(v);
+        let (v, dev) = match v.strip_suffix("-dev") {
+            Some(rest) => (rest, true),
+            None => (v, false),
+        };
+        // `\d+` (ASCII digits, Java's default class), then parse-long
+        let num = |p: &str| -> Option<Option<i64>> {
+            (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse().ok())
+        };
+        let mut parts = v.split('.');
+        let (major, minor, patch) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(ClientVersion {
+            major: num(major)?,
+            minor: num(minor)?,
+            patch: num(patch)?,
+            dev,
+        })
+    }
+}
+
+/// legacy patch-presence-min-version (session.clj:93)
+const PATCH_PRESENCE_MIN: ClientVersion = ClientVersion::release(0, 17, 5);
+/// legacy refresh-skip-attrs-min-version (session.clj:96)
+const SKIP_ATTRS_MIN: ClientVersion = ClientVersion::release(0, 20, 4);
+/// legacy batch-messages-min-version (session.clj:99)
+const BATCH_MESSAGES_MIN: ClientVersion = ClientVersion::release(0, 22, 75);
+
+/// Parsed @instantdb/core version from the init `versions` map (legacy
+/// get-supported-features, session.clj:102-115). A missing map, key or
+/// unparseable string means no features. Legacy runs a non-string value
+/// (number, boolean, array, map) through `re-matches` and the init fails with
+/// an untyped 500; here it is just unparseable (docs/PARITY.md deliberate
+/// divergence, differential fuzz-auth `init-versions-non-string`).
+fn core_version(versions: Option<&Value>) -> Option<ClientVersion> {
+    ClientVersion::parse(versions?.get("@instantdb/core")?.as_str()?)
 }
 
 /// patch-presence is accepted by @instantdb/core > 0.17.5.
 fn supports_patch_presence(versions: Option<&Value>) -> bool {
-    core_version(versions).is_some_and(|v| v > (0, 17, 5))
+    core_version(versions).is_some_and(|v| v > PATCH_PRESENCE_MIN)
 }
 
 /// refresh-ok may omit unchanged attrs for @instantdb/core > 0.20.4
 /// (legacy refresh-skip-attrs-min-version, session.clj:96).
 fn supports_skip_attrs(versions: Option<&Value>) -> bool {
-    core_version(versions).is_some_and(|v| v > (0, 20, 4))
+    core_version(versions).is_some_and(|v| v > SKIP_ATTRS_MIN)
 }
 
 /// JSON-array frames are accepted by @instantdb/core > 0.22.75
 /// (legacy batch-messages-min-version, session.clj:99).
 fn supports_batch_messages(versions: Option<&Value>) -> bool {
-    core_version(versions).is_some_and(|v| v > (0, 22, 75))
+    core_version(versions).is_some_and(|v| v > BATCH_MESSAGES_MIN)
 }
 
 async fn handle_init(state: &Arc<AppState>, session: &Arc<Session>, msg: &Value) -> HandlerResult {
@@ -395,9 +453,10 @@ async fn handle_init(state: &Arc<AppState>, session: &Arc<Session>, msg: &Value)
         st.versions = msg.get("versions").cloned();
         st.supports_patch_presence = supports_patch_presence(msg.get("versions"));
         st.supports_skip_attrs = supports_skip_attrs(msg.get("versions"));
-        if st.supports_skip_attrs {
-            st.attrs_hash = Some(crate::state::value_hash(&wire_attrs));
-        }
+        // the attrs this client holds, for every client: skip-attrs ones get
+        // `attrs` only when they moved, the others get a refresh-ok when they
+        // moved even with no computation changed (invalidator attrs_delivery)
+        st.attrs_hash = Some(crate::state::value_hash(&wire_attrs));
     }
     session.batch_messages.store(
         supports_batch_messages(msg.get("versions")),
@@ -889,6 +948,78 @@ mod tests {
         assert!(!supports_skip_attrs(Some(
             &json!({"@instantdb/react": "v9.9.9"})
         )));
+    }
+
+    #[test]
+    fn client_versions_parse_like_legacy_semver() {
+        let all = |v: Value| {
+            (
+                supports_patch_presence(Some(&v)),
+                supports_skip_attrs(Some(&v)),
+                supports_batch_messages(Some(&v)),
+            )
+        };
+        // the leading `v` is optional
+        assert_eq!(all(versions("0.21.0")), (true, true, false));
+        assert_eq!(all(versions("v1.0.66")), (true, true, true));
+        // a -dev build sorts above the release with the same numbers
+        assert_eq!(all(versions("v0.20.4-dev")), (true, true, false));
+        assert_eq!(all(versions("0.17.5-dev")), (true, false, false));
+        assert_eq!(all(versions("v0.22.75-dev")), (true, true, true));
+        // anything else is unparseable: no features, like legacy (these used
+        // to parse leniently, e.g. a prerelease tag as 1.0.0)
+        for v in [
+            "v1.0.66-beta.0",
+            "1.0.66-rc.1",
+            "vv1.0.0",
+            "1.0.66.1",
+            "1.0",
+            "1..0.66",
+            "+1.0.66",
+            " 1.0.66",
+            "1.0.66 ",
+            "1.0.66\n",
+            "V1.0.66",
+            "1.0.66-DEV",
+            "",
+        ] {
+            assert_eq!(all(versions(v)), (false, false, false), "{v:?}");
+        }
+        // non-string values (legacy: an untyped 500 at init) and other shapes
+        for v in [
+            json!({"@instantdb/core": 21}),
+            json!({"@instantdb/core": true}),
+            json!({"@instantdb/core": ["v1.0.0"]}),
+            json!({"@instantdb/core": null}),
+            json!({}),
+            json!("v1.0.66"),
+            json!(["v1.0.66"]),
+        ] {
+            assert_eq!(all(v.clone()), (false, false, false), "{v}");
+        }
+        assert!(!supports_skip_attrs(None));
+        // parse-long past the i64 range is nil, which sorts below any number
+        assert_eq!(
+            ClientVersion::parse("0.99999999999999999999.0"),
+            Some(ClientVersion {
+                major: Some(0),
+                minor: None,
+                patch: Some(0),
+                dev: false
+            })
+        );
+        assert_eq!(
+            all(versions("0.99999999999999999999.0")),
+            (false, false, false)
+        );
+        assert_eq!(
+            all(versions("99999999999999999999.0.0")),
+            (false, false, false)
+        );
+        assert_eq!(
+            all(versions("1.99999999999999999999.0")),
+            (true, true, true)
+        );
     }
 
     #[test]

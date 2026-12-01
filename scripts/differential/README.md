@@ -434,6 +434,25 @@ everything and checks coverage itself, as before.
   A drift on rust is a mismatch (`fuzzschema:attr-cache/<op>`). Helpers
   `attrCacheDrift` / `catalogFromAttrs` / `catalogFromDb` in lib.mjs, pinned
   by `attr-cache-stale.test.mjs`.
+  Client versions: legacy gates what a refresh-ok carries on the
+  `@instantdb/core` version sent in `init` (session.clj:102-115, :500-533).
+  Every seed runs one session as a skip-attrs client (core > 0.20.4: `attrs`
+  only when they changed) and the other as a full-attrs client (`attrs` on
+  every refresh-ok), by seed parity, with the exact init shape picked from the
+  seed on its own PRNG stream (`CLIENT_VERSIONS`: `v0.21.0`, `v1.0.66`,
+  `0.20.5`, `v0.20.4-dev` against no `versions` key, `{}`, a null / react-only
+  / string map, `v0.20.4`, `v0.17.5`, a `v1.0.66-beta.0` prerelease tag,
+  `vv1.0.66`, `1.0.66.1`; legacy's semver accepts only `v?N.N.N` with an
+  optional `-dev`, which sorts above the release). So every flag flip,
+  inferred-type growth and schema change reaches both client models, whose
+  folded attrs are compared at each checkpoint. On top, the set of refresh-ok
+  key sets each session received is compared (with / without `attrs`), and
+  both servers must keep legacy's contract: a full-attrs client's refresh-ok
+  always carries `attrs`, and a skip-attrs client's refresh-ok without a
+  changed computation carries them (any breach fails the seed). The one
+  deliberate divergence, legacy's empty attrs-unchanged refresh-ok to a
+  full-attrs client whenever one of its queries is stale, changes nothing in
+  the client model; it is counted per server and logged, never compared.
   `node fuzz-schema.mjs <app> <app> <token> [seed] [rounds]`; seeds 31-32 at
   200 rounds per PR plus the nightly regression seeds 33, 34, 36, 37, 41 and 42
   (`FUZZ_SCHEMA_SEEDS` / `FUZZ_SCHEMA_ROUNDS`), 12 seeds at 350 nightly,
@@ -686,7 +705,11 @@ everything and checks coverage itself, as before.
   normalized response body (user fields, token presence, `created`, guest
   flags, extra fields), socket init auth identity / admin flag, and the
   folded `$users` result under the view rule. Only server-chosen ids, tokens,
-  codes and timestamps are normalized; fixed ids stay raw.
+  codes and timestamps are normalized; fixed ids stay raw. The prefix also
+  inits with no `versions`, a prerelease-tagged core version, a non-map
+  `versions` and a non-string core version; legacy fails the last one with an
+  untyped 500 (`init-versions-non-string` in allowed-divergences.json, this
+  server answers init-ok with no version-gated features).
   `node fuzz-auth.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-503 at
   30 rounds per PR (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`), 10 seeds at 80
   nightly through `run_seeded_layer` on the replay leg.

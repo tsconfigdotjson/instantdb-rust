@@ -210,7 +210,8 @@ pub struct SessionState {
     pub supports_patch_presence: bool,
     /// client accepts refresh-ok without attrs when unchanged (core > 0.20.4)
     pub supports_skip_attrs: bool,
-    /// hash of the last attrs array sent, for skip-attrs change detection
+    /// hash of the last attrs array the client received (init-ok or a
+    /// refresh-ok carrying attrs), for attrs-changed detection (all clients)
     pub attrs_hash: Option<u64>,
     /// set for SSE-transport sessions; validates /runtime/sse pushes
     pub sse_token: Option<Uuid>,

@@ -1133,6 +1133,30 @@
     "citation": "LEGACY/server/src/instant/model/app-user-refresh-token.clj:9-12; LEGACY/server/src/instant/util/http.clj:209-218; LEGACY/client/packages/core/src/Connection.ts init/error path"
   },
   {
+    "path": "^authfuzz:init-versions-non-string$",
+    "differs": [
+      "^\\.(status|type|message|hint|keys|authKeys|admin|app|user)$"
+    ],
+    "legacy": {
+      "kind": "init",
+      "status": 500,
+      "type": null,
+      "message": "Yikes, something broke on our end! Sorry about that."
+    },
+    "rust": {
+      "kind": "init",
+      "authKeys": {
+        "$type": "array"
+      },
+      "admin": false,
+      "status": {
+        "$absent": true
+      }
+    },
+    "reason": "A non-string @instantdb/core version in the init `versions` map (here the number 21) reaches legacy's semver/parse, whose re-matches throws a ClassCastException before the session is initialized, so init fails with an untyped 500. This server treats it like any other unparseable version: init-ok with no version-gated features (full attrs on every refresh-ok, full refresh-presence, no array frames). Every shipped client sends its version as a string (Reactor.js:316); a malformed client value must not crash the init. Differential fuzz-auth pins the exact action; docs/PARITY.md records the hardening.",
+    "citation": "LEGACY/server/src/instant/util/semver.clj:6-11; LEGACY/server/src/instant/reactive/session.clj:102-115, :174; LEGACY/client/packages/core/src/Reactor.js:316"
+  },
+  {
     "path": "^schemapush:.*/apply$",
     "differs": [
       "^\\.transaction\\.results$"

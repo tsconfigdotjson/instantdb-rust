@@ -247,7 +247,9 @@ pub async fn admin_stream(
 /// auth from the admin / impersonation headers, `inference?` and `versions`
 /// from the body. Legacy never derives feature flags for these sessions
 /// (`:session/features` stays unset), so refresh-ok always carries attrs and
-/// frames are never batched.
+/// frames are never batched. Like admin-init!'s `:session/attrs-hash`, the
+/// attrs at open are the baseline an attrs-only refresh-ok is measured
+/// against (invalidator attrs_delivery).
 async fn open_admin_session(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -256,6 +258,11 @@ async fn open_admin_session(
 ) -> Result<(Arc<Session>, mpsc::UnboundedReceiver<Outgoing>)> {
     let ctx = crate::routes::admin::authed(state, headers, params).await?;
     let inference = crate::routes::admin::bool_param(body, "inference?");
+    let attrs_hash = crate::state::value_hash(
+        &crate::service::load_attrs(state, ctx.app_id)
+            .await?
+            .to_wire_visible(),
+    );
     let session_id = Uuid::new_v4();
     let sse_token = Uuid::new_v4();
     let (tx, rx) = mpsc::unbounded_channel::<Outgoing>();
@@ -267,6 +274,7 @@ async fn open_admin_session(
         st.user = ctx.perms.user_id.map(|id| SessionUser { id, email: None });
         st.versions = body.get("versions").cloned();
         st.inference = inference;
+        st.attrs_hash = Some(attrs_hash);
         st.sse_token = Some(sse_token);
         st.ip = ctx.perms.ip.clone();
         st.origin = ctx.perms.origin.clone();
