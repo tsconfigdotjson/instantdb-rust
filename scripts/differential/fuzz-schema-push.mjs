@@ -721,10 +721,10 @@ async function settleJobs(name, groupId) {
 
 // Values that more than one entity holds for an attr, as canonical JSON, read
 // through /admin/query on one server (links: targets with several sources).
-// A nested link query only returns targets that are entities of the reverse
-// namespace, so a link to a bare id (admin `link` writes the source's id
-// triple, never the target's: admin/model.clj expand-link) is missing here;
-// holders() below counts those.
+// A link to a bare id (admin `link` writes the source's id triple, never the
+// target's: admin/model.clj expand-link) comes back from the nested query as
+// `{}` on both servers (probe fixed/dup-link), with no id to tell such targets
+// apart, so they are left out here and holders() below counts them.
 async function duplicateValues(name, attrSym) {
   const a = (lastPullBy[name]?.attrs ?? []).find((x) => `attr:${attrKey(x)}` === attrSym);
   if (!a) return null;
@@ -734,7 +734,7 @@ async function duplicateValues(name, attrSym) {
   if (res.status !== 200) return null;
   const counts = new Map();
   for (const row of res.body?.[fe] ?? []) {
-    const vals = isRef ? [].concat(row[fl] ?? []).map((t) => t?.id ?? t) : [row[fl]];
+    const vals = isRef ? [].concat(row[fl] ?? []).map((t) => t?.id) : [row[fl]];
     for (const v of vals) {
       if (v === undefined || v === null) continue;
       const key = canon(v);
