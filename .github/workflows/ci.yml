@@ -615,11 +615,18 @@ jobs:
           FUZZ_AUTH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '30' }}
           FUZZ_AUTH_JOBS: "1"
           # server-side schema planner (push/plan + push/apply): a seed is
-          # ~3s of harness work at 20 rounds (run 45965397810), so three PR
-          # seeds at 30 rounds ride perms-1/2/3 and the nightly's twelve run
-          # three at a time per perms leg at 100 rounds.
-          FUZZ_SCHEMAPUSH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '601 602 603 604 605 606 607 608 609 610 611 612' || '601 602 603 607' }}
+          # ~3s of harness work at 20 rounds (run 45965397810), so four PR
+          # seeds at 30 rounds ride perms-1..4 and the nightly's twelve run
+          # three at a time per perms leg at 100 rounds. 610 (nightly run
+          # 46749339799, a link made unique over duplicated targets at round
+          # 65) rides perms-1 at 70 rounds (~6s) via
+          # FUZZ_SCHEMAPUSH_SEED_ROUNDS. A seed's rounds follow server state
+          # (job timing, pulled schemas), so it does not replay that round;
+          # the fixed/dup-link probe covers the shape on every seed.
+          FUZZ_SCHEMAPUSH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '601 602 603 604 605 606 607 608 609 610 611 612' || '601 602 603 607 610' }}
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
+          # (PR depth only; `cond && '' || x` would yield x, '' being falsy)
+          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:70' || '' }}
           FUZZ_SCHEMAPUSH_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
           # dashboard / platform route fuzz (fuzz-dash.mjs): three seeds per
           # PR, twelve nightly at a longer script, three at a time on the

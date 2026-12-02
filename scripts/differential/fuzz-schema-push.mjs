@@ -721,6 +721,10 @@ async function settleJobs(name, groupId) {
 
 // Values that more than one entity holds for an attr, as canonical JSON, read
 // through /admin/query on one server (links: targets with several sources).
+// A link to a bare id (admin `link` writes the source's id triple, never the
+// target's: admin/model.clj expand-link) comes back from the nested query as
+// `{}` on both servers (probe fixed/dup-link), with no id to tell such targets
+// apart, so they are left out here and holders() below counts them.
 async function duplicateValues(name, attrSym) {
   const a = (lastPullBy[name]?.attrs ?? []).find((x) => `attr:${attrKey(x)}` === attrSym);
   if (!a) return null;
@@ -730,7 +734,7 @@ async function duplicateValues(name, attrSym) {
   if (res.status !== 200) return null;
   const counts = new Map();
   for (const row of res.body?.[fe] ?? []) {
-    const vals = isRef ? [].concat(row[fl] ?? []).map((t) => t?.id ?? t) : [row[fl]];
+    const vals = isRef ? [].concat(row[fl] ?? []).map((t) => t?.id) : [row[fl]];
     for (const v of vals) {
       if (v === undefined || v === null) continue;
       const key = canon(v);
@@ -740,27 +744,62 @@ async function duplicateValues(name, attrSym) {
   return [...counts].filter(([, c]) => c > 1).map(([key]) => key).sort();
 }
 
+// How many source entities link to `id` through a ref attr on one server: a
+// where on the link label matches the stored ref value itself
+// (attr_pat.clj ->value-attr-pat coerces it to a uuid), so it also counts a
+// target that is no entity of the reverse namespace. null when not a link or
+// the query fails.
+async function holders(name, attrSym, id) {
+  const a = (lastPullBy[name]?.attrs ?? []).find((x) => `attr:${attrKey(x)}` === attrSym);
+  if (!a || a["value-type"] !== "ref" || typeof id !== "string") return null;
+  const [, fe, fl] = a["forward-identity"];
+  const res = await call(name, "POST", `/admin/query?app_id=:app`, { query: { [fe]: { $: { where: { [fl]: id } } } } });
+  if (res.status !== 200) return null;
+  return (res.body?.[fe] ?? []).length;
+}
+
 // A unique rewrite (an update-attr making an attr / link unique) fails on
-// whichever duplicate its UPDATE meets first, which follows each database's
-// physical row order. When the two servers name different values for the same
-// attr, both must be values that really are duplicated there, and the
-// duplicates must be the same on both; then the value is compared as
-// <duplicated value>. Any other difference still fails.
+// whichever duplicate its UPDATE meets first: legacy's attr/update-multi!
+// rewrites the triples' av flag in one UPDATE ... FROM with no order (an
+// UPDATE has none), so the av_index violation Postgres reports names the
+// first row, in that statement's scan order (heap order), whose value an
+// earlier-updated row already holds. That follows each database's physical
+// row layout, not anything a client did. When the two servers name different
+// values for the same attr, the duplicates the client can see must be the
+// same on both, and each named value must really be duplicated on BOTH
+// servers (listed by duplicateValues, or for a link held by two or more
+// sources); then the value is compared as <duplicated value>. Any other
+// difference (status, type, record type, attr id, etype, label, the message
+// around the value, a value that is not a duplicate) still fails.
 async function sameDuplicate(views) {
   const { legacy: l, rust: r } = views;
   if (l?.type !== "record-not-unique" || r?.type !== "record-not-unique") return false;
   if (l.hint?.["record-type"] !== "triple" || l.hint?.["attr-id"] !== r.hint?.["attr-id"]) return false;
   if (l.hint?.value === r.hint?.value) return false;
+  const decline = (why) => {
+    console.log(`  record-not-unique values differ (legacy ${l.hint?.value}, rust ${r.hint?.value}); not normalized: ${why}`);
+    return false;
+  };
   const parse = (v) => {
     try {
-      return canon(JSON.parse(v));
+      return JSON.parse(v);
     } catch {
-      return null;
+      return undefined;
     }
   };
-  const [dl, dr] = [await duplicateValues("legacy", l.hint["attr-id"]), await duplicateValues("rust", r.hint["attr-id"])];
-  if (!dl || !dr || canon(dl) !== canon(dr)) return false;
-  if (!dl.includes(parse(l.hint.value)) || !dr.includes(parse(r.hint.value))) return false;
+  const attr = l.hint["attr-id"];
+  const [dl, dr] = [await duplicateValues("legacy", attr), await duplicateValues("rust", attr)];
+  if (!dl || !dr) return decline("duplicate values could not be read");
+  if (canon(dl) !== canon(dr)) return decline(`visible duplicates differ: legacy ${canon(dl)}, rust ${canon(dr)}`);
+  const values = [parse(l.hint.value), parse(r.hint.value)];
+  for (const v of values) {
+    if (v === undefined) return decline(`unparseable value`);
+    for (const n of NAMES) {
+      if ((n === "legacy" ? dl : dr).includes(canon(v))) continue;
+      const held = await holders(n, attr, v);
+      if (!(held > 1)) return decline(`${canon(v)} is not a duplicate on ${n} (holders: ${held})`);
+    }
+  }
   for (const v of [l, r]) {
     const cut = v.message.lastIndexOf(" = ");
     v.message = (cut >= 0 ? v.message.slice(0, cut) : v.message) + " = <duplicated value>";
@@ -1044,7 +1083,57 @@ async function fixedPrefix() {
 
 // the very last probe: an unknown `has` is stored by legacy and refused here,
 // after which the two schemas differ, so nothing is compared afterwards
+// A link made unique while two targets each have two sources, one of them a
+// bare id that is no entity of the reverse namespace (what the random rounds
+// build: seed 610 round 65, run 46749339799). Both servers refuse the push
+// with record-not-unique; which duplicate they name follows each database's
+// row order (sameDuplicate), and the holders that check reads must see the
+// bare-id target on both servers, or that normalization has nothing to stand
+// on.
+async function uniqueLinkProbe() {
+  // only these two namespaces: the planner leaves whatever a schema omits
+  // alone, so the probe does not depend on what the rounds left behind
+  const d = {
+    entities: {
+      dupSrc: { attrs: { n: attrDef("number", { required: false }) }, links: {} },
+      dupDst: { attrs: { n: attrDef("number", { required: false }) }, links: {} },
+    },
+    links: { dupSrcTargets: { forward: { on: "dupSrc", has: "many", label: "targets" }, reverse: { on: "dupDst", has: "many", label: "sources" } } },
+    rooms: {},
+  };
+  await push("fixed/dup-link/add", "dash", "apply", { schema: d, check_types: true, supports_background_updates: false });
+  const s = [mk(), mk(), mk(), mk()];
+  const [real, bare] = [mk(), mk()];
+  await writeData("fixed/dup-link/data", [
+    ["update", "dupDst", real, { n: 0 }],
+    ...s.map((id, i) => ["update", "dupSrc", id, { n: i }]),
+    ["link", "dupSrc", s[0], { targets: bare }],
+    ["link", "dupSrc", s[1], { targets: real }],
+    ["link", "dupSrc", s[2], { targets: bare }],
+    ["link", "dupSrc", s[3], { targets: real }],
+  ]);
+  await pullBoth("fixed/pull-dup-link-data");
+  const held = {};
+  for (const n of NAMES) held[n] = { real: await holders(n, "attr:dupSrc.targets", real), bare: await holders(n, "attr:dupSrc.targets", bare) };
+  compare("fixed/dup-link/holders", held);
+  if (held.legacy.bare !== 2 || held.legacy.real !== 2) throw new Error(`fixed/dup-link: holders() saw ${JSON.stringify(held.legacy)} on legacy, expected 2 sources per target`);
+  // what a client reads of those links (the nested query duplicateValues
+  // reads): a bare-id target is compared like any other
+  const nested = {};
+  for (const n of NAMES) {
+    const res = await call(n, "POST", `/admin/query?app_id=:app`, { query: { dupSrc: { targets: {} } } });
+    const rows = (res.body?.dupSrc ?? []).map((r) => ({ ...r, targets: sortCanon([].concat(r.targets ?? [])) }));
+    nested[n] = res.status === 200 ? { status: 200, rows: sortCanon(rows), duplicates: await duplicateValues(n, "attr:dupSrc.targets") } : errView(n, res);
+  }
+  console.log(`fixed/dup-link: real ${real}, bare ${bare}; nested-query duplicates ${canon(nested.legacy.duplicates)}`);
+  compare("fixed/dup-link/nested", nested);
+  d.links.dupSrcTargets.reverse.has = "one";
+  await push("fixed/dup-link/unique", "dash", "plan", { schema: d, check_types: true, supports_background_updates: true });
+  await push("fixed/dup-link/unique", "dash", "apply", { schema: d, check_types: true, supports_background_updates: true });
+}
+
 async function fixedSuffix() {
+  await uniqueLinkProbe();
   const pulled = await pullBoth("fixed/pull-final");
   const d = pulledToDefs(pulled.schema);
   d.links.postsReviewer = { forward: { on: "posts", has: "few", label: "reviewer" }, reverse: { on: "$users", has: "many", label: "reviewed" } };
