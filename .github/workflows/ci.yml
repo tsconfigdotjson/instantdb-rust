@@ -625,7 +625,8 @@ jobs:
           # the fixed/dup-link probe covers the shape on every seed.
           FUZZ_SCHEMAPUSH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '601 602 603 604 605 606 607 608 609 610 611 612' || '601 602 603 607 610' }}
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
-          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '' || '610:70' }}
+          # (PR depth only; `cond && '' || x` would yield x, '' being falsy)
+          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:70' || '' }}
           FUZZ_SCHEMAPUSH_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
           # dashboard / platform route fuzz (fuzz-dash.mjs): three seeds per
           # PR, twelve nightly at a longer script, three at a time on the
