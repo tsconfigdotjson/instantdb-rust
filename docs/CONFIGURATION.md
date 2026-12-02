@@ -86,6 +86,30 @@ These only matter if you run the self-hosted Instant dashboard or use
 | `INSTANT_HARD_DELETE_GRACE_HOURS` / `_SWEEP_SECS` | `48` / `3600` | deleted apps and attributes can be restored for this long; then the sweeper purges their data |
 | `INSTANT_STORAGE_SWEEP_GRACE_HOURS` / `_SWEEP_SECS` | `768` / `3600` | how long `$files` deletions (including a hard-deleted app's files) stay in `app_files_to_sweep` for the backup window before the storage sweeper removes their S3 objects, and how often it runs. Legacy's grace is 32 days |
 
+## OAuth clients (per app)
+
+Per-client settings live in the OAuth client's `meta` object (dashboard, or
+`POST /dash/apps/:app_id/oauth_clients/:id` with `{"meta": {...}}`, which
+deep-merges).
+
+| meta key | default | |
+|---|---|---|
+| `allowUnverifiedEmail` | `false` | trust the provider's `email` claim without `email_verified: true`. Off, the redirect login refuses a user without a verified email (`?error=Missing user info`, as the original server does) and `signInWithIdToken` signs them in without an email. On, both keep the email; the redirect login only for an id_token whose `iss` is exactly the discovery document's `issuer`, and never for a multi-tenant Microsoft Entra authority. For providers that never send `email_verified`, such as Microsoft Entra ID |
+
+Only turn `allowUnverifiedEmail` on for a provider whose users can't choose
+their own email. For Microsoft Entra ID that means a **single-tenant**
+discovery endpoint (`https://login.microsoftonline.com/<tenant-id>/v2.0/.well-known/openid-configuration`),
+never `common`, `organizations` or `consumers`: through a multi-tenant
+authority anyone's tenant (or anyone's personal account) can carry any email
+and sign in as its owner ("nOAuth"). The redirect login ignores the flag for
+those authorities (the `{tenantid}` issuer template, a `common` /
+`organizations` / `consumers` endpoint, or the personal-account tenant
+`9188040d-6c67-4c5b-b112-36a304b66dad`). `signInWithIdToken` has no such
+guard: `common` and `organizations` tokens already fail its `iss` check, but a
+`consumers` client with the flag on would trust personal accounts' emails, so
+keep the endpoint single-tenant. Users are matched by email, so a trusted
+unverified email signs into the existing account that has it.
+
 ## Testing only
 
 Never set these in production.
