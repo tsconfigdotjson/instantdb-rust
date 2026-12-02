@@ -207,6 +207,16 @@ done
 # *_JOBS knob caps how many seeds of that layer run concurrently (default 1:
 # unchanged serial behaviour). Their logs are buffered and printed in seed
 # order so a failure stays readable.
+# seed_rounds <seed> <rounds> "<seed>:<rounds> ...": the rounds for one seed,
+# so a PR run can take a nightly regression seed just past the round that
+# found it while the layer's other seeds keep the PR depth
+seed_rounds() {
+  local seed="$1" rounds="$2" spec
+  for spec in $3; do
+    if [ "${spec%%:*}" = "$seed" ]; then rounds="${spec#*:}"; fi
+  done
+  echo "$rounds"
+}
 seeded_seed() {
   local layer="$1" seed="$2" app token
   app=$(python3 -c "import uuid; print(uuid.uuid4())")
@@ -221,7 +231,7 @@ seeded_seed() {
     streamfuzz) node fuzz-streams.mjs "$app" "$app" "$token" "$seed" "${FUZZ_STREAMS_ROUNDS:-30}" ;;
     webhookfuzz) node fuzz-webhooks.mjs "$app" "$app" "$token" "$seed" "${FUZZ_WEBHOOKS_ROUNDS:-18}" ;;
     authfuzz) node fuzz-auth.mjs "$app" "$app" "$token" "$seed" "${FUZZ_AUTH_ROUNDS:-40}" ;;
-    schemapush) node fuzz-schema-push.mjs "$app" "$app" "$token" "$seed" "${FUZZ_SCHEMAPUSH_ROUNDS:-30}" ;;
+    schemapush) node fuzz-schema-push.mjs "$app" "$app" "$token" "$seed" "$(seed_rounds "$seed" "${FUZZ_SCHEMAPUSH_ROUNDS:-30}" "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}")" ;;
     dashfuzz) node fuzz-dash.mjs "$app" "$app" "$token" "$seed" "${FUZZ_DASH_ROUNDS:-80}" ;;
     celerrors) node cel-errors.mjs "$app" "$app" "$token" "$seed" "${FUZZ_CELERRORS_ROUNDS:-40}" ;;
     *) echo "unknown seeded layer: $layer"; return 1 ;;
