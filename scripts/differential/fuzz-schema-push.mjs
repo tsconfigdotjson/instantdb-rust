@@ -1117,6 +1117,16 @@ async function uniqueLinkProbe() {
   for (const n of NAMES) held[n] = { real: await holders(n, "attr:dupSrc.targets", real), bare: await holders(n, "attr:dupSrc.targets", bare) };
   compare("fixed/dup-link/holders", held);
   if (held.legacy.bare !== 2 || held.legacy.real !== 2) throw new Error(`fixed/dup-link: holders() saw ${JSON.stringify(held.legacy)} on legacy, expected 2 sources per target`);
+  // what a client reads of those links (the nested query duplicateValues
+  // reads): a bare-id target is compared like any other
+  const nested = {};
+  for (const n of NAMES) {
+    const res = await call(n, "POST", `/admin/query?app_id=:app`, { query: { dupSrc: { targets: {} } } });
+    const rows = (res.body?.dupSrc ?? []).map((r) => ({ ...r, targets: sortCanon([].concat(r.targets ?? [])) }));
+    nested[n] = res.status === 200 ? { status: 200, rows: sortCanon(rows), duplicates: await duplicateValues(n, "attr:dupSrc.targets") } : errView(n, res);
+  }
+  console.log(`fixed/dup-link: real ${real}, bare ${bare}; nested-query duplicates ${canon(nested.legacy.duplicates)}`);
+  compare("fixed/dup-link/nested", nested);
   d.links.dupSrcTargets.reverse.has = "one";
   await push("fixed/dup-link/unique", "dash", "plan", { schema: d, check_types: true, supports_background_updates: true });
   await push("fixed/dup-link/unique", "dash", "apply", { schema: d, check_types: true, supports_background_updates: true });
