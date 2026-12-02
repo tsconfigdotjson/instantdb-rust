@@ -843,6 +843,7 @@ async fn exchange_code(
         return Err(oauth_err(format!("Provider error: {err}")));
     }
     let id_token = body.get("id_token").and_then(|v| v.as_str());
+    let from_id_token = id_token.is_some();
     let claims = match id_token {
         Some(jwt) => decode_jwt_payload(jwt)?,
         None => {
@@ -860,24 +861,132 @@ async fn exchange_code(
                 .map_err(|e| oauth_err(format!("userinfo failed: {e}")))?
         }
     };
-    let email_verified = claims
-        .get("email_verified")
-        .map(|v| v == &json!(true) || v == &json!("true"))
-        .unwrap_or(false);
-    let email = if email_verified {
-        claims.get("email").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    redirect_user_info(
+        allows_unverified_email(client),
+        DiscoveryIssuer {
+            endpoint: client.discovery_endpoint.as_deref(),
+            issuer: disc.get("issuer").and_then(|v| v.as_str()),
+        },
+        &claims,
+        from_id_token,
+    )
+}
+
+/// The redirect flow's user info from the code exchange's claims (an
+/// id_token payload, or the userinfo response when there's no id_token).
+/// Legacy `(if (and email sub) ... "Missing user info")` (auth/oauth.clj:
+/// 192-199): nobody signs in through the redirect flow without an email it
+/// trusts, and the callback sends the user back with
+/// `?error=Missing user info`.
+fn redirect_user_info(
+    allow_unverified_flag: bool,
+    disc: DiscoveryIssuer<'_>,
+    claims: &Value,
+    from_id_token: bool,
+) -> Result<Value> {
+    let allow_unverified =
+        redirect_allows_unverified_email(allow_unverified_flag, disc, claims, from_id_token);
+    let email = trusted_email(claims, allow_unverified);
     let sub = claims
         .get("sub")
-        .cloned()
-        .ok_or_else(|| oauth_err("The id_token had no subject."))?;
+        .filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
+        .cloned();
+    let (true, Some(sub)) = (email.is_string(), sub) else {
+        return Err(oauth_err("Missing user info"));
+    };
     Ok(json!({
         "email": email,
         "sub": sub,
         "imageURL": claims.get("picture").cloned().unwrap_or(Value::Null),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Which provider email to trust (shared by the redirect and id_token flows)
+
+/// The OAuth client's opt-in `meta.allowUnverifiedEmail` (default off). Only
+/// a JSON `true` turns it on.
+fn allows_unverified_email(client: &OAuthClient) -> bool {
+    client
+        .meta
+        .get("allowUnverifiedEmail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// The provider asserting `email_verified`: JSON `true`, or the string
+/// `"true"` some providers send (and Entra's custom-claim workaround emits).
+/// Anything else, including the string `"false"`, is unverified.
+fn email_verified_claim(claims: &Value) -> bool {
+    matches!(claims.get("email_verified"), Some(v) if v == &json!(true) || v == &json!("true"))
+}
+
+/// The one rule both flows use: the claims' `email` when the provider
+/// verified it, or when the caller allows unverified emails (in which case
+/// `email_verified` is not consulted at all, an explicit `false` included).
+fn trusted_email(claims: &Value, allow_unverified: bool) -> Value {
+    if allow_unverified || email_verified_claim(claims) {
+        claims.get("email").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
+/// The tenant every personal Microsoft account signs in under: the
+/// `/consumers/` discovery document names it as a concrete issuer.
+const ENTRA_CONSUMERS_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+/// A multi-tenant Microsoft Entra authority, judged from a discovery
+/// endpoint URL or an issuer: the `{tenantid}` placeholder (what `/common/`
+/// and `/organizations/` advertise as their issuer), a `common`,
+/// `organizations` or `consumers` tenant segment, or the personal-account
+/// tenant `/consumers/` advertises. Any tenant's users (or anyone with a
+/// personal account) can sign in through one, and set the `email` they
+/// present, so an unverified email from it proves nothing ("nOAuth").
+fn is_multi_tenant_entra(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    if lower.contains("{tenantid}") || lower.contains("%7btenantid%7d") {
+        return true;
+    }
+    let tenant = url::Url::parse(&lower).ok().and_then(|u| {
+        u.path_segments()
+            .and_then(|mut s| s.next())
+            .map(str::to_string)
+    });
+    matches!(
+        tenant.as_deref(),
+        Some("common" | "organizations" | "consumers" | ENTRA_CONSUMERS_TENANT)
+    )
+}
+
+/// The client's discovery endpoint and the issuer its document names.
+#[derive(Clone, Copy)]
+struct DiscoveryIssuer<'a> {
+    endpoint: Option<&'a str>,
+    issuer: Option<&'a str>,
+}
+
+/// Whether the redirect flow may apply `allowUnverifiedEmail`. Its id_token
+/// comes straight from the token endpoint and is only decoded (like legacy),
+/// so on top of the flag it must come from an id_token whose `iss` is
+/// exactly the discovery issuer, and neither that issuer nor the discovery
+/// endpoint may be a multi-tenant Entra authority. With the flag off nothing
+/// here runs, so the default stays legacy's.
+fn redirect_allows_unverified_email(
+    flag: bool,
+    disc: DiscoveryIssuer<'_>,
+    claims: &Value,
+    from_id_token: bool,
+) -> bool {
+    if !flag || !from_id_token {
+        return false;
+    }
+    let Some(issuer) = disc.issuer.filter(|i| !i.is_empty()) else {
+        return false;
+    };
+    !is_multi_tenant_entra(issuer)
+        && !disc.endpoint.is_some_and(is_multi_tenant_entra)
+        && claims.get("iss").and_then(|v| v.as_str()) == Some(issuer)
 }
 
 fn decode_jwt_payload(jwt: &str) -> Result<Value> {
@@ -1270,20 +1379,10 @@ async fn id_token_impl(state: &AppState, headers: &HeaderMap, body: &Value) -> R
         .ok_or_else(|| {
             InstantError::validation_failed("id_token", "The id_token had no subject.", json!([]))
         })?;
-    let allow_unverified = client
-        .meta
-        .get("allowUnverifiedEmail")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let email_verified = claims
-        .get("email_verified")
-        .map(|v| v == &json!(true) || v == &json!("true"))
-        .unwrap_or(false);
-    let email = if email_verified || allow_unverified {
-        claims.get("email").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    // the signature, `iss` (above) and audience are verified here, so the
+    // flag applies as is; legacy honours it only for secret-less clients
+    // (runtime/routes.clj:677-681), see docs/PARITY.md
+    let email = trusted_email(&claims, allows_unverified_email(&client));
     let user_info = json!({
         "email": email,
         "sub": sub,
@@ -1582,6 +1681,289 @@ pub async fn well_known(
 mod tests {
     use super::session_cookie;
     use uuid::Uuid;
+
+    /// Which provider email each flow trusts (issue #143). The redirect flow
+    /// keeps legacy's "Missing user info" by default and only applies
+    /// `allowUnverifiedEmail` to a single-tenant id_token whose `iss` is the
+    /// discovery issuer; the id_token flow's rule is unchanged.
+    mod trusted_email {
+        use super::super::{is_multi_tenant_entra, trusted_email, DiscoveryIssuer};
+        use serde_json::{json, Value};
+
+        const TENANT: &str =
+            "https://login.microsoftonline.com/3f2c0a51-7d1e-4b8a-9c66-0e4d2b7a1f90/v2.0";
+        const EMAIL: &str = "Ada.Lovelace@contoso.example";
+
+        /// The redirect flow for a client whose discovery endpoint sits under
+        /// `issuer` (Entra's layout: `<authority>/.well-known/...`).
+        fn redirect_user_info(
+            flag: bool,
+            issuer: Option<&str>,
+            claims: &Value,
+            from_id_token: bool,
+        ) -> instant_core::error::Result<Value> {
+            let endpoint = issuer.map(|i| format!("{i}/.well-known/openid-configuration"));
+            super::super::redirect_user_info(
+                flag,
+                DiscoveryIssuer {
+                    endpoint: endpoint.as_deref(),
+                    issuer,
+                },
+                claims,
+                from_id_token,
+            )
+        }
+
+        /// An Entra-shaped id_token payload: never an `email_verified` claim.
+        fn entra(iss: &str) -> Value {
+            json!({"iss": iss, "sub": "entra-sub", "email": EMAIL, "tid": "9188040d"})
+        }
+
+        fn with_verified(mut claims: Value, v: Value) -> Value {
+            claims["email_verified"] = v;
+            claims
+        }
+
+        fn missing_user_info(r: instant_core::error::Result<Value>) -> bool {
+            matches!(r, Err(e) if e.error_type == "oauth-error" && e.message == "Missing user info")
+        }
+
+        #[test]
+        fn flag_off_drops_unverified_email_with_legacys_error() {
+            // what the reporter's Entra tenant sends: no email_verified at all
+            assert!(missing_user_info(redirect_user_info(
+                false,
+                Some(TENANT),
+                &entra(TENANT),
+                true
+            )));
+            // an explicit false, or a string the provider didn't mean as true
+            for v in [json!(false), json!("false"), json!(1), json!(null)] {
+                let claims = with_verified(entra(TENANT), v.clone());
+                assert!(
+                    missing_user_info(redirect_user_info(false, Some(TENANT), &claims, true)),
+                    "{v}"
+                );
+            }
+            // the flag-off path never consults iss: a mismatch is irrelevant
+            // when the provider verified the email (legacy-identical default)
+            let verified = with_verified(entra("https://elsewhere.example"), json!(true));
+            let info = redirect_user_info(false, Some(TENANT), &verified, true).unwrap();
+            assert_eq!(info["email"], json!(EMAIL));
+        }
+
+        #[test]
+        fn verified_email_is_kept_and_string_true_counts() {
+            for v in [json!(true), json!("true")] {
+                let claims = with_verified(entra(TENANT), v.clone());
+                let info = redirect_user_info(false, Some(TENANT), &claims, true).unwrap();
+                assert_eq!(
+                    info,
+                    json!({"email": EMAIL, "sub": "entra-sub", "imageURL": null}),
+                    "{v}"
+                );
+                assert_eq!(trusted_email(&claims, false), json!(EMAIL), "{v}");
+            }
+        }
+
+        #[test]
+        fn missing_email_or_sub_is_missing_user_info() {
+            let no_email = json!({"iss": TENANT, "sub": "s", "email_verified": true});
+            assert!(missing_user_info(redirect_user_info(
+                false,
+                Some(TENANT),
+                &no_email,
+                true
+            )));
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(TENANT),
+                &no_email,
+                true
+            )));
+            let no_sub = json!({"iss": TENANT, "email": EMAIL, "email_verified": true});
+            assert!(missing_user_info(redirect_user_info(
+                false,
+                Some(TENANT),
+                &no_sub,
+                true
+            )));
+            let null_sub =
+                json!({"iss": TENANT, "sub": null, "email": EMAIL, "email_verified": true});
+            assert!(missing_user_info(redirect_user_info(
+                false,
+                Some(TENANT),
+                &null_sub,
+                true
+            )));
+        }
+
+        #[test]
+        fn flag_on_keeps_email_without_email_verified_for_a_single_tenant() {
+            let info = redirect_user_info(true, Some(TENANT), &entra(TENANT), true).unwrap();
+            assert_eq!(info["email"], json!(EMAIL));
+            assert_eq!(info["sub"], json!("entra-sub"));
+            // same semantics as the id_token flow: the flag skips the claim,
+            // an explicit false included
+            let explicit_false = with_verified(entra(TENANT), json!(false));
+            let info = redirect_user_info(true, Some(TENANT), &explicit_false, true).unwrap();
+            assert_eq!(info["email"], json!(EMAIL));
+        }
+
+        #[test]
+        fn flag_on_multi_tenant_entra_issuer_drops_email() {
+            for issuer in [
+                "https://login.microsoftonline.com/{tenantid}/v2.0",
+                "https://login.microsoftonline.com/{TenantID}/v2.0",
+                "https://sts.windows.net/{tenantid}/",
+                "https://login.microsoftonline.com/common/v2.0",
+                "https://login.microsoftonline.com/organizations/v2.0",
+                "https://login.microsoftonline.com/consumers/v2.0",
+                "https://login.microsoftonline.us/Common/v2.0",
+            ] {
+                assert!(is_multi_tenant_entra(issuer), "{issuer}");
+                // even a token claiming exactly that issuer
+                let r = redirect_user_info(true, Some(issuer), &entra(issuer), true);
+                assert!(missing_user_info(r), "{issuer}");
+            }
+            for issuer in [
+                TENANT,
+                "https://sts.windows.net/3f2c0a51-7d1e-4b8a-9c66-0e4d2b7a1f90/",
+                "https://accounts.google.com",
+                "https://auth.example.com/realms/common-staff",
+            ] {
+                assert!(!is_multi_tenant_entra(issuer), "{issuer}");
+            }
+        }
+
+        #[test]
+        fn flag_on_consumers_authority_drops_email() {
+            // `/consumers/` advertises the personal-account tenant as a
+            // concrete issuer, so the token's iss matches it exactly
+            let msa = "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0";
+            assert!(is_multi_tenant_entra(msa));
+            let consumers =
+                "https://login.microsoftonline.com/consumers/v2.0/.well-known/openid-configuration";
+            assert!(is_multi_tenant_entra(consumers));
+            let disc = DiscoveryIssuer {
+                endpoint: Some(consumers),
+                issuer: Some(msa),
+            };
+            let r = super::super::redirect_user_info(true, disc, &entra(msa), true);
+            assert!(missing_user_info(r));
+            // judged by the endpoint alone too: a `/common/` endpoint whose
+            // document names some concrete issuer
+            let disc = DiscoveryIssuer {
+                endpoint: Some(
+                    "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration",
+                ),
+                issuer: Some(TENANT),
+            };
+            let r = super::super::redirect_user_info(true, disc, &entra(TENANT), true);
+            assert!(missing_user_info(r));
+            // while a single-tenant endpoint and issuer pass
+            let disc = DiscoveryIssuer {
+                endpoint: Some(
+                    "https://login.microsoftonline.com/3f2c0a51-7d1e-4b8a-9c66-0e4d2b7a1f90/v2.0/.well-known/openid-configuration",
+                ),
+                issuer: Some(TENANT),
+            };
+            let info = super::super::redirect_user_info(true, disc, &entra(TENANT), true).unwrap();
+            assert_eq!(info["email"], json!(EMAIL));
+        }
+
+        #[test]
+        fn flag_on_requires_iss_to_be_the_discovery_issuer() {
+            // another tenant's token through a single-tenant client
+            let other =
+                "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000bad/v2.0";
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(TENANT),
+                &entra(other),
+                true
+            )));
+            // trailing-slash / case differences are mismatches (exact match)
+            let slash = format!("{TENANT}/");
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(TENANT),
+                &entra(&slash),
+                true
+            )));
+            // no iss, or no issuer in the discovery document
+            let mut no_iss = entra(TENANT);
+            no_iss.as_object_mut().unwrap().remove("iss");
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(TENANT),
+                &no_iss,
+                true
+            )));
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                None,
+                &entra(TENANT),
+                true
+            )));
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(""),
+                &entra(""),
+                true
+            )));
+            // userinfo responses (no id_token) carry no issuer to check
+            assert!(missing_user_info(redirect_user_info(
+                true,
+                Some(TENANT),
+                &entra(TENANT),
+                false
+            )));
+        }
+
+        #[test]
+        fn id_token_flow_rule_is_unchanged() {
+            // the inline rule `trusted_email` replaced in the id_token flow
+            let before = |claims: &Value, allow: bool| {
+                let verified = claims
+                    .get("email_verified")
+                    .map(|v| v == &json!(true) || v == &json!("true"))
+                    .unwrap_or(false);
+                if verified || allow {
+                    claims.get("email").cloned().unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            };
+            let verified_values = [
+                None,
+                Some(json!(true)),
+                Some(json!("true")),
+                Some(json!(false)),
+                Some(json!("false")),
+                Some(json!(null)),
+                Some(json!(1)),
+            ];
+            for v in verified_values {
+                for email in [Some(json!(EMAIL)), None] {
+                    let mut claims = json!({"iss": TENANT, "sub": "s"});
+                    if let Some(v) = &v {
+                        claims["email_verified"] = v.clone();
+                    }
+                    if let Some(e) = &email {
+                        claims["email"] = e.clone();
+                    }
+                    for allow in [false, true] {
+                        assert_eq!(
+                            trusted_email(&claims, allow),
+                            before(&claims, allow),
+                            "{claims} allow={allow}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     const COOKIE_UUID: &str = "11111111-1111-1111-1111-111111111111";
 

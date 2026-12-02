@@ -36,14 +36,19 @@ const assert = (cond, msg) => {
 };
 
 // --- mock OIDC provider ---
-const issued = { code: "mock-code-123", redirectUri: null };
+// `claims` overrides the code exchange's id_token payload (issue #143 cases)
+const issued = { code: "mock-code-123", redirectUri: null, claims: null };
+// a multi-tenant Entra-shaped discovery document: the issuer is the
+// `{tenantid}` template, so any tenant's token "matches" it
+const MT_DISCOVERY_PATH = "/common/v2.0/.well-known/openid-configuration";
+const MT_ISSUER = `http://localhost:${PROVIDER_PORT}/{tenantid}/v2.0`;
 const provider = http.createServer((req, res) => {
   const url = new URL(req.url, `http://localhost:${PROVIDER_PORT}`);
-  if (url.pathname === "/.well-known/openid-configuration") {
+  if (url.pathname === "/.well-known/openid-configuration" || url.pathname === MT_DISCOVERY_PATH) {
     res.setHeader("content-type", "application/json");
     res.end(
       JSON.stringify({
-        issuer: `http://localhost:${PROVIDER_PORT}`,
+        issuer: url.pathname === MT_DISCOVERY_PATH ? MT_ISSUER : `http://localhost:${PROVIDER_PORT}`,
         authorization_endpoint: `http://localhost:${PROVIDER_PORT}/authorize`,
         token_endpoint: `http://localhost:${PROVIDER_PORT}/token`,
         jwks_uri: `http://localhost:${PROVIDER_PORT}/jwks`,
@@ -67,14 +72,16 @@ const provider = http.createServer((req, res) => {
       }
       // unsigned id_token is fine: the code-exchange path only decodes the payload
       const payload = Buffer.from(
-        JSON.stringify({
-          iss: `http://localhost:${PROVIDER_PORT}`,
-          sub: "mock-sub-42",
-          email: "oauth-user@example.com",
-          email_verified: true,
-          picture: "https://example.com/pic.png",
-          aud: "mock-client-id",
-        }),
+        JSON.stringify(
+          issued.claims ?? {
+            iss: `http://localhost:${PROVIDER_PORT}`,
+            sub: "mock-sub-42",
+            email: "oauth-user@example.com",
+            email_verified: true,
+            picture: "https://example.com/pic.png",
+            aud: "mock-client-id",
+          },
+        ),
       ).toString("base64url");
       const idToken = `${Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")}.${payload}.sig`;
       res.setHeader("content-type", "application/json");
@@ -361,6 +368,113 @@ if (adminToken) {
   });
   const forgedBody = await cbForged.json();
   assert(cbForged.status === 400 && forgedBody.error === "Could not find OAuth request.", "a state of another app finds no request");
+}
+// --- issue #143: which provider email the redirect flow trusts. Legacy
+// (auth/oauth.clj:192-199) signs nobody in without a verified email:
+// `?error=Missing user info`. `meta.allowUnverifiedEmail` (opt-in) keeps the
+// email of a single-tenant id_token whose iss is the discovery issuer. ---
+if (adminToken) {
+  const dash = async (method, path, body) => {
+    const r = await fetch(`${SERVER}${path}`, {
+      method,
+      headers: { authorization: `Bearer ${adminToken}`, "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const authCfg = await dash("GET", `/dash/apps/${appId}/auth`);
+  const mock = authCfg.body.oauth_clients?.find((c) => c.client_name === "mock");
+  assert(mock?.id && mock?.provider_id, "the mock client and its provider are listed");
+  const setAllow = async (clientId, on) => {
+    const r = await dash("POST", `/dash/apps/${appId}/oauth_clients/${clientId}`, { meta: { allowUnverifiedEmail: on } });
+    assert(r.status === 200 && r.body.client?.meta?.allowUnverifiedEmail === on, `allowUnverifiedEmail=${on} on ${clientId}`);
+  };
+  const ISS = `http://localhost:${PROVIDER_PORT}`;
+  const EMAIL = "entra-user-143@contoso.example";
+  // Entra never sends email_verified
+  const entra = (extra = {}) => ({ iss: ISS, sub: "entra-sub-143", email: EMAIL, aud: "mock-client-id", tid: "t1", ...extra });
+  const loginWith = async (claims, clientName = "mock") => {
+    issued.claims = claims;
+    const s = await fetch(
+      `${SERVER}/runtime/oauth/start?app_id=${appId}&client_name=${clientName}&redirect_uri=${encodeURIComponent("http://localhost:5173/app")}`,
+      { redirect: "manual" },
+    );
+    assert(s.status === 302 || s.status === 307, `start redirects (${clientName})`);
+    const au = new URL(s.headers.get("location"));
+    issued.redirectUri = au.searchParams.get("redirect_uri");
+    const cb = await fetch(`${SERVER}/runtime/oauth/callback?state=${au.searchParams.get("state")}&code=${issued.code}`, {
+      redirect: "manual",
+      headers: { cookie: s.headers.get("set-cookie").split(";")[0] },
+    });
+    assert(cb.status === 302 || cb.status === 307, "callback redirects back to the app");
+    issued.claims = null;
+    return new URL(cb.headers.get("location"));
+  };
+  const refused = (back, what) => {
+    assert(
+      back.origin + back.pathname === "http://localhost:5173/app" &&
+        back.searchParams.get("error") === "Missing user info" &&
+        back.searchParams.get("_instant_oauth_redirect") === "true" &&
+        !back.searchParams.get("code"),
+      `${what}: back to the app with ?error=Missing user info`,
+    );
+  };
+  const signedIn = async (back, what) => {
+    const code = back.searchParams.get("code");
+    assert(code && !back.searchParams.get("error"), `${what}: callback hands out an app code`);
+    const r = await exchange(code);
+    assert(r.status === 200, `${what}: code exchange 200`);
+    return r.body;
+  };
+
+  // flag off (the default): legacy parity, no user is created
+  await setAllow(mock.id, false);
+  refused(await loginWith(entra()), "flag off, no email_verified");
+  refused(await loginWith(entra({ email_verified: false })), "flag off, email_verified false");
+  refused(await loginWith(entra({ email_verified: "false" })), "flag off, email_verified \"false\"");
+  refused(await loginWith({ iss: ISS, sub: "no-email-143", email_verified: true, aud: "mock-client-id" }), "verified but no email");
+  // the string "true" is the provider asserting verification
+  const strTrue = await signedIn(await loginWith(entra({ sub: "str-true-143", email: "str-true-143@contoso.example", email_verified: "true" })), "email_verified \"true\"");
+  assert(strTrue.user.email === "str-true-143@contoso.example", "email_verified \"true\" keeps the email");
+
+  // flag on: Entra's email is kept
+  await setAllow(mock.id, true);
+  const kept = await signedIn(await loginWith(entra()), "flag on, no email_verified");
+  assert(kept.user.email === EMAIL && kept.created === true, "flag on keeps the unverified email");
+  // same semantics as signInWithIdToken: an explicit false is skipped too
+  const keptFalse = await signedIn(await loginWith(entra({ email_verified: false })), "flag on, email_verified false");
+  assert(keptFalse.user.id === kept.user.id && keptFalse.created === false, "flag on + email_verified false links the same user");
+  // ...but only for a token whose iss is exactly the discovery issuer
+  refused(await loginWith(entra({ sub: "other-tenant-143", iss: "http://localhost:1/other-tenant" })), "flag on, iss mismatch");
+  refused(await loginWith(entra({ sub: "slash-143", iss: `${ISS}/` })), "flag on, iss with a trailing slash");
+  refused(await loginWith(entra({ sub: "no-iss-143", iss: undefined })), "flag on, no iss");
+
+  // flag on, multi-tenant Entra issuer ({tenantid}): never trusted, even
+  // when the token's iss is literally the template
+  const mt = await dash("POST", `/dash/apps/${appId}/oauth_clients`, {
+    provider_id: mock.provider_id,
+    client_name: "mock-mt",
+    client_id: "mock-client-id",
+    client_secret: "mock-secret",
+    discovery_endpoint: `http://localhost:${PROVIDER_PORT}${MT_DISCOVERY_PATH}`,
+    meta: { allowUnverifiedEmail: true },
+  });
+  assert(mt.status === 200 && mt.body.client?.id, "multi-tenant client created with allowUnverifiedEmail");
+  refused(await loginWith(entra({ sub: "mt-143", iss: MT_ISSUER }), "mock-mt"), "flag on, multi-tenant issuer");
+  refused(await loginWith(entra({ sub: "mt-143", iss: "http://localhost:9377/9188040d-real-tenant/v2.0" }), "mock-mt"), "flag on, multi-tenant client, a concrete tenant's iss");
+  const mtVerified = await signedIn(await loginWith(entra({ sub: "mt-verified-143", email: "mt-verified-143@contoso.example", email_verified: true, iss: MT_ISSUER }), "mock-mt"), "multi-tenant, verified email");
+  assert(mtVerified.user.email === "mt-verified-143@contoso.example", "a verified email still signs in through a multi-tenant client");
+  await dash("DELETE", `/dash/apps/${appId}/oauth_clients/${mt.body.client.id}`);
+
+  // signInWithIdToken is unchanged: no email_verified and the flag off
+  // signs the sub in without an email; the flag keeps it (every client)
+  await setAllow(mock.id, false);
+  const idNoEmail = await idTokenCall({ id_token: signJwt({ ...claimsFor("id-sub-143", "id-user-143@contoso.example"), email_verified: undefined }) });
+  assert(idNoEmail.status === 200 && idNoEmail.body.created === true && idNoEmail.body.user.email == null, "id_token flow, flag off: signed in without an email");
+  await setAllow(mock.id, true);
+  const idKept = await idTokenCall({ id_token: signJwt({ ...claimsFor("id-sub-143b", "id-user-143b@contoso.example"), email_verified: undefined }) });
+  assert(idKept.status === 200 && idKept.body.user.email === "id-user-143b@contoso.example", "id_token flow, flag on: email kept");
+  await setAllow(mock.id, false);
 }
 provider.close();
 console.log("OAUTH TEST PASSED");
