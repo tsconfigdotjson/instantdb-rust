@@ -2477,9 +2477,14 @@ async fn fetch_entities(
         ea_ids.push(a.id);
     }
 
+    // ordered so the result (and the refresh-suppression hash of it) does
+    // not depend on the plan: an entity's triples otherwise come back in
+    // whatever order the chosen scan yields, which changes when a cached
+    // statement switches to its generic plan (issue #146)
     let rows = sqlx::query(
         "SELECT entity_id, attr_id, value, created_at FROM triples
-         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3) AND ea",
+         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3) AND ea
+         ORDER BY entity_id, attr_id",
     )
     .bind(ctx.app_id)
     .bind(eids)
