@@ -2035,14 +2035,26 @@ async fn run_top_form(
     let limit = form.opts.effective_limit();
     let offset = form.opts.offset.unwrap_or(0);
 
-    let mut qb = QueryBuilder::new("SELECT idt.entity_id AS eid, ");
     // order value + t exprs
     let by_created = order.key == "serverCreatedAt";
+    let ent_col = if by_created {
+        "idt.entity_id"
+    } else {
+        "ord.entity_id"
+    };
+    let mut qb = QueryBuilder::new(format!("SELECT {ent_col} AS eid, "));
     if by_created {
         qb.push("idt.value AS order_v, idt.created_at AS order_t, idt.created_at AS sort_t, NULL::float8 AS sort_n, NULL::text AS sort_s, NULL::boolean AS sort_b, NULL::timestamptz AS sort_d");
     } else {
         let t = order_type.unwrap();
-        qb.push("ord.value AS order_v, coalesce(ord.created_at, idt.created_at) AS order_t, NULL::bigint AS sort_t, ");
+        // the id triple's created_at only when the order triple has none
+        // (COALESCE evaluates the subquery lazily; ea_index keeps it to one
+        // row)
+        qb.push("ord.value AS order_v, coalesce(ord.created_at, (SELECT i.created_at FROM triples i WHERE i.app_id = ");
+        qb.push_bind(ctx.app_id);
+        qb.push(" AND i.attr_id = ");
+        qb.push_bind(id_attr.id);
+        qb.push(" AND i.entity_id = ord.entity_id AND i.ea)) AS order_t, NULL::bigint AS sort_t, ");
         for st in [
             CheckedDataType::Number,
             CheckedDataType::String,
@@ -2071,27 +2083,16 @@ async fn run_top_form(
             }
         }
     }
-    qb.push(" FROM triples idt ");
-    if !by_created {
-        // an entity with no triple at all for the order attr is left out of
-        // an ordered query (verified against legacy in differential step 25:
-        // the row is neither first nor last, it is absent); explicit null
-        // triples, which the backfills write, still sort as nulls
-        qb.push("JOIN triples ord ON ord.app_id = ");
-        qb.push_bind(ctx.app_id);
-        qb.push(" AND ord.entity_id = idt.entity_id AND ord.attr_id = ");
-        qb.push_bind(order_attr.id);
-        qb.push(" AND ord.ea ");
-    }
-    qb.push("WHERE idt.app_id = ");
-    qb.push_bind(ctx.app_id);
-    qb.push(" AND idt.attr_id = ");
-    qb.push_bind(id_attr.id);
-    qb.push(" AND idt.ea");
+    push_match_base(
+        &mut qb,
+        ctx.app_id,
+        id_attr.id,
+        (!by_created).then_some(order_attr.id),
+    );
     let mut missing = false;
     if let Some(w) = &form.opts.where_conds {
         qb.push(" AND ");
-        match sql_ctx.push_cond(&mut qb, &form.etype, "idt.entity_id", w, 0) {
+        match sql_ctx.push_cond(&mut qb, &form.etype, ent_col, w, 0) {
             Ok(r) => r?,
             Err(MissingAttr) => missing = true,
         }
@@ -2130,7 +2131,8 @@ async fn run_top_form(
         // after = rows later in display order; before = rows earlier
         let forward = is_after;
         push_cursor_filter(
-            &mut qb, sort_col, by_created, order_type, cursor, order.dir, forward, inclusive,
+            &mut qb, sort_col, ent_col, by_created, order_type, cursor, order.dir, forward,
+            inclusive,
         )?;
     }
 
@@ -2149,7 +2151,7 @@ async fn run_top_form(
         (Dir::Desc, Dir::Asc) => "NULLS FIRST",
     };
     qb.push(format!(
-        " ORDER BY {sort_col} {dir_sql} {nulls}, idt.entity_id {dir_sql}"
+        " ORDER BY {sort_col} {dir_sql} {nulls}, {ent_col} {dir_sql}"
     ));
     if offset > 0 {
         qb.push(" OFFSET ");
@@ -2310,10 +2312,52 @@ async fn run_top_form(
     })
 }
 
+/// ` FROM .. WHERE ..` of a form's match query, before its where clause: the
+/// entities of the etype (those with an `id` triple), returning the column
+/// holding the entity id.
+///
+/// Ordered by an attr, the scan runs over that attr's triples (`ord`): an
+/// entity with no triple at all for the order attr is left out of an
+/// ordered query (verified against legacy in differential step 25: the row
+/// is neither first nor last, it is absent); explicit null triples, which
+/// the backfills write, still sort as nulls. The `id` triple is then a
+/// membership test (see [`open_member`]) rather than a join: a join's method
+/// comes from row estimates, and a generic plan's ~1-row estimates picked a
+/// nested loop rescanning the order attr for every entity (issue #146).
+fn push_match_base(
+    qb: &mut QueryBuilder<Postgres>,
+    app_id: Uuid,
+    id_attr: Uuid,
+    order_attr: Option<Uuid>,
+) -> &'static str {
+    let Some(order_attr) = order_attr else {
+        qb.push(" FROM triples idt WHERE idt.app_id = ");
+        qb.push_bind(app_id);
+        qb.push(" AND idt.attr_id = ");
+        qb.push_bind(id_attr);
+        qb.push(" AND idt.ea");
+        return "idt.entity_id";
+    };
+    qb.push(" FROM triples ord WHERE ord.app_id = ");
+    qb.push_bind(app_id);
+    qb.push(" AND ord.attr_id = ");
+    qb.push_bind(order_attr);
+    qb.push(" AND ord.ea AND ");
+    let tie = Tie::Member {
+        ent: "ord.entity_id",
+        col: "idt.entity_id",
+    };
+    open_member(qb, false, tie, "idt", app_id, id_attr);
+    qb.push("idt.ea");
+    close_tie(qb, tie);
+    "ord.entity_id"
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_cursor_filter(
     qb: &mut QueryBuilder<Postgres>,
     sort_col: &str,
+    ent_col: &str,
     by_created: bool,
     order_type: Option<CheckedDataType>,
     cursor: &Cursor,
@@ -2339,7 +2383,7 @@ fn push_cursor_filter(
         // forward+asc: (null AND e > ce) OR NOT NULL; backward+asc: (null AND e < ce)
         let null_first = display_dir == Dir::Asc;
         let beyond_nulls = forward == null_first;
-        qb.push(format!("({sort_col} IS NULL AND idt.entity_id {e_cmp} "));
+        qb.push(format!("({sort_col} IS NULL AND {ent_col} {e_cmp} "));
         qb.push_bind(cursor.e.unwrap_or_default());
         qb.push(")");
         if beyond_nulls {
@@ -2350,7 +2394,7 @@ fn push_cursor_filter(
         push_cursor_value(qb, by_created, order_type, cursor)?;
         qb.push(format!(") OR ({sort_col} = "));
         push_cursor_value(qb, by_created, order_type, cursor)?;
-        qb.push(format!(" AND idt.entity_id {e_cmp} "));
+        qb.push(format!(" AND {ent_col} {e_cmp} "));
         qb.push_bind(cursor.e.unwrap_or_default());
         qb.push(")");
         // moving backward from a non-null cursor never reaches nulls under
@@ -2400,22 +2444,16 @@ async fn cursor_row_exists(
         v: row.order_v.clone(),
         t: Some(row.order_t),
     };
-    let mut qb = QueryBuilder::new("SELECT 1 AS x FROM triples idt ");
-    if !by_created {
-        qb.push("JOIN triples ord ON ord.app_id = ");
-        qb.push_bind(ctx.app_id);
-        qb.push(" AND ord.entity_id = idt.entity_id AND ord.attr_id = ");
-        qb.push_bind(order_attr.id);
-        qb.push(" AND ord.ea ");
-    }
-    qb.push("WHERE idt.app_id = ");
-    qb.push_bind(ctx.app_id);
-    qb.push(" AND idt.attr_id = ");
-    qb.push_bind(id_attr.id);
-    qb.push(" AND idt.ea");
+    let mut qb = QueryBuilder::new("SELECT 1 AS x");
+    let ent_col = push_match_base(
+        &mut qb,
+        ctx.app_id,
+        id_attr.id,
+        (!by_created).then_some(order_attr.id),
+    );
     if let Some(w) = &form.opts.where_conds {
         qb.push(" AND ");
-        match sql_ctx.push_cond(&mut qb, &form.etype, "idt.entity_id", w, 0) {
+        match sql_ctx.push_cond(&mut qb, &form.etype, ent_col, w, 0) {
             Ok(r) => r?,
             Err(MissingAttr) => return Ok(false),
         }
@@ -2431,7 +2469,7 @@ async fn cursor_row_exists(
         }
     };
     push_cursor_filter(
-        &mut qb, sort_col, by_created, order_type, &cursor, order.dir, forward, false,
+        &mut qb, sort_col, ent_col, by_created, order_type, &cursor, order.dir, forward, false,
     )?;
     qb.push(" LIMIT 1");
     let row = qb.build().fetch_optional(&mut *conn).await?;

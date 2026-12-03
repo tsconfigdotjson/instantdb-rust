@@ -430,6 +430,26 @@ async fn where_filters_never_rescan_triples_per_row() {
             }),
         ),
         (
+            "ordered by an attr, no where",
+            json!({"items": {"$": {"order": {"num": "desc"}, "first": 3}}}),
+            Box::new(|res: &QueryResult| {
+                let want: Vec<Uuid> = [1999, 1998, 1997].iter().map(|i| s.items[*i]).collect();
+                assert_eq!(eids(res), want);
+                let pi = res.forms[0].page_info.as_ref().unwrap();
+                assert!(pi.has_next_page && !pi.has_previous_page);
+            }),
+        ),
+        (
+            "ordered by an attr, last page",
+            json!({"items": {"$": {"order": {"num": "desc"}, "last": 3}}}),
+            Box::new(|res: &QueryResult| {
+                let want: Vec<Uuid> = [2, 1, 0].iter().map(|i| s.items[*i]).collect();
+                assert_eq!(eids(res), want);
+                let pi = res.forms[0].page_info.as_ref().unwrap();
+                assert!(!pi.has_next_page && pi.has_previous_page);
+            }),
+        ),
+        (
             "child form where",
             json!({"owners": {"items": {"$": {"where": {"tag": "t-7"}}}}}),
             Box::new(|res: &QueryResult| {
