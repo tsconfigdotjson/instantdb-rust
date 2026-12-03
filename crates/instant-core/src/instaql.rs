@@ -2603,11 +2603,14 @@ fn attach_children<'a>(
             return Ok(());
         };
 
-        // Fetch link triples for all parents
+        // Fetch link triples for all parents, in a plan-independent order
+        // (link creation, then the primary key): the children, their rows
+        // and so the refresh-suppression hash follow it (issue #146)
         let rows = if forward {
             sqlx::query(
                 "SELECT entity_id, attr_id, value, created_at FROM triples
-                 WHERE app_id = $1 AND attr_id = $2 AND eav AND entity_id = ANY($3)",
+                 WHERE app_id = $1 AND attr_id = $2 AND eav AND entity_id = ANY($3)
+                 ORDER BY created_at, entity_id, value_md5",
             )
             .bind(ctx.app_id)
             .bind(link_attr.id)
@@ -2617,7 +2620,8 @@ fn attach_children<'a>(
         } else {
             sqlx::query(
                 "SELECT entity_id, attr_id, value, created_at FROM triples
-                 WHERE app_id = $1 AND attr_id = $2 AND vae AND json_uuid_to_uuid(value) = ANY($3)",
+                 WHERE app_id = $1 AND attr_id = $2 AND vae AND json_uuid_to_uuid(value) = ANY($3)
+                 ORDER BY created_at, entity_id, value_md5",
             )
             .bind(ctx.app_id)
             .bind(link_attr.id)
