@@ -1052,6 +1052,80 @@ fn push_typed_any(
     ));
 }
 
+/// How a where pattern's triple (`alias`) is tied to the SQL row it filters.
+#[derive(Clone, Copy)]
+enum Tie<'s> {
+    /// Some triple matching the pattern has `col` equal to the entity
+    /// expression `ent`: emitted by [`open_member`] as a membership test.
+    Member { ent: &'s str, col: &'s str },
+    /// The pattern is the row `alias` itself (chain_rows already selects the
+    /// candidate triples as `alias`): its conditions apply to that row.
+    Row,
+}
+
+/// Open "some triple `alias` of `attr_id` with `col = ent` satisfies the
+/// pattern" (negated: no such triple). The caller pushes the pattern's own
+/// conditions on `alias` (each preceded by nothing: this ends with `AND `)
+/// and then calls [`close_tie`].
+///
+/// The pattern used to be a correlated `EXISTS (SELECT 1 FROM triples alias
+/// WHERE ... AND col = ent AND ...)`. Postgres pulls such a sublink up into a
+/// semi/anti join and picks the join method from row estimates; with sqlx's
+/// cached statements a generic plan estimates ~1 row for every
+/// `(app_id, attr_id)` scan and picks a nested loop whose inner side rescans
+/// the attr's triples for each outer row, N×M work (issue #146). The
+/// membership test below cannot be pulled up (the `IS TRUE` wraps the
+/// sublink) and does not reference the outer query, so it is an
+/// uncorrelated SubPlan: its set is computed once per execution and probed
+/// through a hash table. Postgres hashes an uncorrelated `IN` whenever the
+/// set's *estimated* size fits in hash_mem; `unnest(ARRAY(...))` pins that
+/// estimate to a constant (10 rows) so the hashed form is chosen whatever
+/// the statistics say. No join is left for a misestimate to turn quadratic.
+///
+/// The two forms agree on every row, NOT included: when `ent` is NULL the
+/// `EXISTS` is false (`col = NULL` never holds) and `NULL IN (...)` is NULL
+/// or false, which `IS TRUE` makes false; otherwise both are true exactly
+/// when a triple satisfying the conditions has `col = ent` (`IN` is NULL
+/// rather than false when the set holds a NULL `col`, false again after
+/// `IS TRUE`). The pattern's conditions never reference the outer query
+/// (nested patterns are membership tests of their own), so moving them
+/// into an uncorrelated set changes nothing else.
+fn open_member(
+    qb: &mut QueryBuilder<Postgres>,
+    negate: bool,
+    tie: Tie,
+    alias: &str,
+    app_id: Uuid,
+    attr_id: Uuid,
+) {
+    if negate {
+        qb.push("NOT ");
+    }
+    match tie {
+        Tie::Member { ent, col } => {
+            qb.push(format!(
+                "((({ent}) IN (SELECT unnest(ARRAY(SELECT {col} FROM triples {alias} WHERE "
+            ));
+        }
+        Tie::Row => {
+            qb.push("(");
+        }
+    }
+    qb.push(format!("{alias}.app_id = "));
+    qb.push_bind(app_id);
+    qb.push(format!(" AND {alias}.attr_id = "));
+    qb.push_bind(attr_id);
+    qb.push(" AND ");
+}
+
+/// Close what [`open_member`] opened.
+fn close_tie(qb: &mut QueryBuilder<Postgres>, tie: Tie) {
+    match tie {
+        Tie::Member { .. } => qb.push(")))) IS TRUE)"),
+        Tie::Row => qb.push(")"),
+    };
+}
+
 impl<'a> SqlCtx<'a> {
     /// Push SQL boolean expression testing `cond` for the entity id expression
     /// `ent` (SQL text) of type `etype`.
@@ -1295,8 +1369,8 @@ impl<'a> SqlCtx<'a> {
         false
     }
 
-    /// Walk `path` from `ent` emitting nested EXISTS; the innermost emit
-    /// compares the final attr.
+    /// Walk `path` from `ent` emitting nested membership tests (see
+    /// [`open_member`]); the innermost emit compares the final attr.
     fn push_path(
         &self,
         qb: &mut QueryBuilder<Postgres>,
@@ -1319,14 +1393,18 @@ impl<'a> SqlCtx<'a> {
             // Final segment
             match step {
                 PathStep::Forward(attr) if attr.value_type == ValueType::Blob => {
-                    return Ok(self.push_blob_leaf(qb, attr, ent, emit, &alias));
+                    let tie = Tie::Member {
+                        ent,
+                        col: &format!("{alias}.entity_id"),
+                    };
+                    return Ok(self.push_blob_leaf(qb, attr, tie, emit, &alias));
                 }
                 // Link leaf: compare linked entity ids
                 step => return Ok(self.push_link_leaf(qb, &step, ent, emit, &alias)),
             }
         }
         // Traverse a link hop; the rest of the path applies to the next entity.
-        let (attr, next_ent_expr, anchor) = match &step {
+        let (attr, next_ent_expr, here, flag) = match &step {
             PathStep::Forward(a) => {
                 if a.value_type != ValueType::Ref {
                     return Ok(Err(verr(format!(
@@ -1337,34 +1415,26 @@ impl<'a> SqlCtx<'a> {
                 (
                     *a,
                     format!("json_uuid_to_uuid({alias}.value)"),
-                    format!("{alias}.entity_id = {ent} AND {alias}.eav"),
+                    format!("{alias}.entity_id"),
+                    "eav",
                 )
             }
             PathStep::Reverse(a) => (
                 *a,
                 format!("{alias}.entity_id"),
-                format!("json_uuid_to_uuid({alias}.value) = {ent} AND {alias}.vae"),
+                format!("json_uuid_to_uuid({alias}.value)"),
+                "vae",
             ),
         };
         let netype = next_etype(&step);
-        qb.push("EXISTS (SELECT 1 FROM triples ");
-        qb.push(alias.clone());
-        qb.push(" WHERE ");
-        qb.push(alias.clone());
-        qb.push(".app_id = ");
-        qb.push_bind(self.app_id);
-        qb.push(" AND ");
-        qb.push(alias.clone());
-        qb.push(".attr_id = ");
-        qb.push_bind(attr.id);
-        qb.push(" AND ");
-        qb.push(anchor);
-        qb.push(" AND ");
+        let tie = Tie::Member { ent, col: &here };
+        open_member(qb, false, tie, &alias, self.app_id, attr.id);
+        qb.push(format!("{alias}.{flag} AND "));
         match self.push_path(qb, &netype, &next_ent_expr, &path[1..], emit, depth + 1) {
             Ok(Ok(())) => {}
             other => return other,
         }
-        qb.push(")");
+        close_tie(qb, tie);
         Ok(Ok(()))
     }
 
@@ -1372,7 +1442,7 @@ impl<'a> SqlCtx<'a> {
         &self,
         qb: &mut QueryBuilder<Postgres>,
         attr: &Attr,
-        ent: &str,
+        tie: Tie,
         emit: &LeafEmit,
         alias: &str,
     ) -> Result<()> {
@@ -1401,24 +1471,16 @@ impl<'a> SqlCtx<'a> {
             }
         }
         let base = |qb: &mut QueryBuilder<Postgres>, negate: bool| {
-            if negate {
-                qb.push("NOT ");
+            open_member(qb, negate, tie, alias, self.app_id, attr.id);
+            // legacy best-index puts an indexed attr's value patterns on
+            // `ave` (attr_pat.clj best-index). Every triple of an attr that
+            // is indexed and not mid-(un)indexing carries the flag
+            // (Attr::flags, the indexing job), so it never changes the
+            // matches; it lets the planner use the ave indexes
+            // (ave_with_e_index, triples_*_type_idx) for the pattern's set.
+            if attr.indexed_for_query() {
+                qb.push(format!("{alias}.ave AND "));
             }
-            qb.push("EXISTS (SELECT 1 FROM triples ");
-            qb.push(alias.to_string());
-            qb.push(" WHERE ");
-            qb.push(alias.to_string());
-            qb.push(".app_id = ");
-            qb.push_bind(self.app_id);
-            qb.push(" AND ");
-            qb.push(alias.to_string());
-            qb.push(".attr_id = ");
-            qb.push_bind(attr.id);
-            qb.push(" AND ");
-            qb.push(alias.to_string());
-            qb.push(".entity_id = ");
-            qb.push(ent.to_string());
-            qb.push(" AND ");
         };
         match emit {
             // legacy binds a `$in` set as one array parameter (datalog.clj
@@ -1447,7 +1509,8 @@ impl<'a> SqlCtx<'a> {
                     qb.push_bind(raw_vals.iter().map(|v| v.to_string()).collect::<Vec<_>>());
                     qb.push("::jsonb[])");
                 }
-                qb.push("))");
+                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::Eq(vals) => {
@@ -1480,7 +1543,8 @@ impl<'a> SqlCtx<'a> {
                 if vals.is_empty() {
                     qb.push("FALSE");
                 }
-                qb.push("))");
+                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::NotRaw(v) => {
@@ -1502,12 +1566,13 @@ impl<'a> SqlCtx<'a> {
                         qb.push("::jsonb");
                     }
                 }
-                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::IsNull(is_null) => {
                 base(qb, *is_null);
-                qb.push(format!("{}.value != 'null'::jsonb)", alias));
+                qb.push(format!("{}.value != 'null'::jsonb", alias));
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::Cmp(op, v) => {
@@ -1526,10 +1591,11 @@ impl<'a> SqlCtx<'a> {
                 qb.push(format!("{}({}.value) {} ", extract_fn(t), alias, op));
                 push_typed_value(qb, t, &v);
                 qb.push(format!(
-                    " AND {}.checked_data_type = '{}'::checked_data_type)",
+                    " AND {}.checked_data_type = '{}'::checked_data_type",
                     alias,
                     t.as_str()
                 ));
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::Like(pattern, ci) => {
@@ -1564,9 +1630,10 @@ impl<'a> SqlCtx<'a> {
                 ));
                 qb.push_bind(pattern.to_string());
                 qb.push(format!(
-                    " AND {}.checked_data_type = 'string'::checked_data_type)",
+                    " AND {}.checked_data_type = 'string'::checked_data_type",
                     alias
                 ));
+                close_tie(qb, tie);
                 Ok(())
             }
         }
@@ -1622,34 +1689,24 @@ impl<'a> SqlCtx<'a> {
         emit: &LeafEmit,
         alias: &str,
     ) -> Result<()> {
-        let (attr, anchor, other_expr) = match step {
+        let (attr, here, flag, other_expr) = match step {
             PathStep::Forward(a) => (
                 *a,
-                format!("{alias}.entity_id = {ent} AND {alias}.eav"),
+                format!("{alias}.entity_id"),
+                "eav",
                 format!("json_uuid_to_uuid({alias}.value)"),
             ),
             PathStep::Reverse(a) => (
                 *a,
-                format!("json_uuid_to_uuid({alias}.value) = {ent} AND {alias}.vae"),
+                format!("json_uuid_to_uuid({alias}.value)"),
+                "vae",
                 format!("{alias}.entity_id"),
             ),
         };
+        let tie = Tie::Member { ent, col: &here };
         let base = |qb: &mut QueryBuilder<Postgres>, negate: bool| {
-            if negate {
-                qb.push("NOT ");
-            }
-            qb.push("EXISTS (SELECT 1 FROM triples ");
-            qb.push(alias.to_string());
-            qb.push(" WHERE ");
-            qb.push(alias.to_string());
-            qb.push(".app_id = ");
-            qb.push_bind(self.app_id);
-            qb.push(" AND ");
-            qb.push(alias.to_string());
-            qb.push(".attr_id = ");
-            qb.push_bind(attr.id);
-            qb.push(" AND ");
-            qb.push(anchor.clone());
+            open_member(qb, negate, tie, alias, self.app_id, attr.id);
+            qb.push(format!("{alias}.{flag}"));
         };
         match emit {
             LeafEmit::Eq(vals) => {
@@ -1671,7 +1728,8 @@ impl<'a> SqlCtx<'a> {
                 qb.push(other_expr);
                 qb.push(" = ANY(");
                 qb.push_bind(uuids);
-                qb.push("))");
+                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::NotRaw(v) => {
@@ -1690,12 +1748,12 @@ impl<'a> SqlCtx<'a> {
                 qb.push(other_expr);
                 qb.push(" != ");
                 qb.push_bind(u);
-                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::IsNull(is_null) => {
                 base(qb, *is_null);
-                qb.push(")");
+                close_tie(qb, tie);
                 Ok(())
             }
             LeafEmit::Cmp(op, v) => {
@@ -2737,19 +2795,25 @@ async fn idless_matches(
         qb.push(" AND a.attr_id = ");
         qb.push_bind(*attr_id);
     }
-    qb.push(
-        ") c WHERE c.eid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triples i WHERE i.app_id = ",
-    );
-    qb.push_bind(ctx.app_id);
-    qb.push(" AND i.attr_id = ");
-    qb.push_bind(id_attr.id);
-    qb.push(" AND i.entity_id = c.eid AND i.ea) AND ");
+    qb.push(") c WHERE c.eid IS NOT NULL AND ");
+    // no id triple: a membership test, not a NOT EXISTS anti join (see
+    // open_member, issue #146)
+    let id_tie = Tie::Member {
+        ent: "c.eid",
+        col: "i.entity_id",
+    };
+    open_member(&mut qb, true, id_tie, "i", ctx.app_id, id_attr.id);
+    qb.push("i.ea");
+    close_tie(&mut qb, id_tie);
+    qb.push(" AND ");
     if scalar_only {
-        qb.push("EXISTS (SELECT 1 FROM triples s WHERE s.app_id = ");
+        qb.push(
+            "((c.eid IN (SELECT unnest(ARRAY(SELECT s.entity_id FROM triples s WHERE s.app_id = ",
+        );
         qb.push_bind(ctx.app_id);
-        qb.push(" AND s.entity_id = c.eid AND s.attr_id = ANY(");
+        qb.push(" AND s.attr_id = ANY(");
         qb.push_bind(scalar_anchors);
-        qb.push(")) AND ");
+        qb.push("))))) IS TRUE) AND ");
     }
     match ctx.push_cond(&mut qb, etype, "c.eid", cond, 0) {
         Ok(r) => r?,
@@ -2965,15 +3029,10 @@ async fn chain_rows(
                     qb.push(" AND t.entity_id = ANY(");
                     qb.push_bind(currents);
                     qb.push(") AND ");
-                    // the comparison on this very row: pinned to it by its
-                    // primary key
-                    sql_ctx.push_blob_leaf(
-                        &mut qb,
-                        attr,
-                        "t.entity_id AND w1.value_md5 = t.value_md5",
-                        emit,
-                        "w1",
-                    )?;
+                    // the comparison on this very row (it used to be an
+                    // EXISTS pinned to the row by its primary key, a semi
+                    // join a misestimate can turn quadratic: issue #146)
+                    sql_ctx.push_blob_leaf(&mut qb, attr, Tie::Row, emit, "t")?;
                     for t in fetch_triples(conn, qb).await? {
                         found.push((t.e, t.e, t));
                     }
