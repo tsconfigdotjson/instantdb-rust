@@ -53,11 +53,12 @@
 // prefix of every seed, so a stale entry fails too.
 //
 // Usage: node fuzz-schema-push.mjs <app-id-legacy> <app-id-rust> <admin-token> [seed] [rounds]
-// Env: LEGACY_URL, RUST_URL, DUMP=1 (print every compared pair)
+// Env: LEGACY_URL, RUST_URL, RUST_DATABASE_URL, DUMP=1 (print every compared pair)
 
+import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyInferredTypesLag, loadAllowlist, makeIdFactory } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -72,6 +73,8 @@ const SERVERS = {
   legacy: { url: process.env.LEGACY_URL || "http://localhost:8891", appId: appIdLegacy },
   rust: { url: process.env.RUST_URL || "http://localhost:8888", appId: appIdRust },
 };
+// the rust server's own database, for the deadlock probe (fixedSuffix)
+const RUST_DB = process.env.RUST_DATABASE_URL || "postgres://instant:instant@localhost:5432/instant";
 const NAMES = ["legacy", "rust"];
 const DUMP = process.env.DUMP === "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1132,8 +1135,100 @@ async function uniqueLinkProbe() {
   await push("fixed/dup-link/unique", "dash", "apply", { schema: d, check_types: true, supports_background_updates: true });
 }
 
+// Indexing jobs of different serial keys on one attr run at the same time on
+// both servers, and their triple batches lock rows in different orders
+// (remove-data-type by created_at, remove-index / remove-unique in scan
+// order), so Postgres can pick a job's batch as a deadlock victim: seed 610
+// round 83 (run 47021167523), a dash push dropping tags.level's type, index
+// and uniqueness at once, deadlocked rust's remove-index against its
+// remove-data-type and errored it with unexpected-error while legacy's
+// completed. Which job loses is timing, so this probe makes it happen on
+// purpose: a psql session on the rust database holds one of dlk.v's indexed
+// triples, the push that drops the index is applied on both servers, rust's
+// remove-index batch blocks on that row while holding others, and the session
+// then asks for the rest. The batch waited first, so its deadlock check fires
+// first and it is the victim. Rust must run the batch again and complete the
+// job, as legacy (no lock held) does; the settled jobs are compared as usual.
+// Legacy would error such a victim (PARITY.md, "Indexing-job deadlock
+// victims"), so the lock is only ever taken on rust.
+const sqlStr = (v) => `'${String(v).replaceAll("'", "''")}'`;
+const dbWithAppName = (url, name) => `${url}${url.includes("?") ? "&" : "?"}application_name=${name}`;
+
+async function waitFor(what, fn, ms = 10000) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > until) throw new Error(`fixed/deadlock: timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+
+async function deadlockProbe() {
+  const d = { entities: { dlk: { attrs: { v: attrDef("string", { indexed: true, required: false }) }, links: {} } }, links: {}, rooms: {} };
+  await push("fixed/deadlock/add", "dash", "apply", { schema: d, check_types: true, supports_background_updates: false });
+  const ids = [mk(), mk(), mk(), mk(), mk(), mk()];
+  await writeData("fixed/deadlock/data", ids.map((id, i) => ["update", "dlk", id, { v: `v${i}` }]));
+  const attrSql = `(SELECT a.id FROM attrs a JOIN idents i ON i.id = a.forward_ident
+                     WHERE a.app_id = ${sqlStr(SERVERS.rust.appId)} AND i.etype = 'dlk' AND i.label = 'v')`;
+  const rowsSql = `FROM triples WHERE app_id = ${sqlStr(SERVERS.rust.appId)} AND attr_id = ${attrSql}`;
+  const total = Number(psqlRows(RUST_DB, `SELECT count(*) ${rowsSql} AND ave`)[0][0]);
+  if (total !== ids.length) throw new Error(`fixed/deadlock: expected ${ids.length} indexed dlk.v triples on rust, found ${total}`);
+  // a held row that comes first in the batch's scan order leaves the batch
+  // holding nothing; another row is then tried (they cannot both be first)
+  const candidates = [ids[ids.length - 1], ids[0], ids[ids.length - 1], ids[0]];
+  for (let attempt = 0; attempt < candidates.length; attempt++) {
+    if (attempt > 0) {
+      d.entities.dlk.attrs.v = attrDef("string", { indexed: true, required: false });
+      await push(`fixed/deadlock/reindex-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
+    }
+    const appName = `deadlock_probe_${seed}_${attempt}`;
+    const holder = spawn("psql", [dbWithAppName(RUST_DB, appName), "-q", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    holder.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
+    const closed = new Promise((r) => holder.on("close", (code) => r(code)));
+    holder.stdin.write(`BEGIN;\nSELECT 1 ${rowsSql} AND entity_id = ${sqlStr(candidates[attempt])} FOR UPDATE;\n`);
+    const pid = await waitFor("the holder's row lock", () =>
+      psqlRows(RUST_DB, `SELECT pid FROM pg_stat_activity WHERE application_name = ${sqlStr(appName)} AND state = 'idle in transaction' AND query LIKE '%FOR UPDATE%'`)[0]?.[0],
+    );
+    d.entities.dlk.attrs.v = attrDef("string", { indexed: false, required: false });
+    const pushed = push(`fixed/deadlock/remove-index-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
+    // awaited below; a divergence must not surface as an unhandled rejection
+    // while the holder still waits
+    pushed.catch(() => {});
+    await waitFor("rust's remove-index batch to block on the held row", () =>
+      psqlRows(RUST_DB, `SELECT count(*) FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE '%UPDATE triples SET ave = false%'`)[0][0] === "1",
+    );
+    // rows neither the holder nor the batch has locked (taken and released
+    // again in this one statement)
+    const free = Number(psqlRows(RUST_DB, `SELECT count(*) FROM (SELECT 1 ${rowsSql} AND ave FOR UPDATE SKIP LOCKED) s`)[0][0]);
+    const heldByBatch = total - 1 - free;
+    holder.stdin.end(heldByBatch > 0 ? `SELECT count(*) FROM (SELECT 1 ${rowsSql} FOR UPDATE) s;\nCOMMIT;\n` : "COMMIT;\n");
+    const code = await closed;
+    await pushed;
+    if (heldByBatch === 0) {
+      console.log(`fixed/deadlock: attempt ${attempt}: the held row was first in the batch's scan order; no deadlock`);
+      continue;
+    }
+    if (code !== 0) {
+      // the holder's own deadlock check fired first (it began waiting more
+      // than deadlock_timeout after the batch did): the batch was not the victim
+      if (!/deadlock detected/.test(stderr)) throw new Error(`fixed/deadlock: holder session failed: ${stderr.trim()}`);
+      console.log(`fixed/deadlock: attempt ${attempt}: the holder was the deadlock victim; retrying`);
+      continue;
+    }
+    // the holder got a row the batch held while the batch still waited on
+    // the holder: only a deadlock abort of the batch frees it
+    stats.jobDeadlockVictims = (stats.jobDeadlockVictims ?? 0) + 1;
+    console.log(`fixed/deadlock: rust's remove-index batch was the deadlock victim (holding ${heldByBatch} of ${total} rows); jobs compared`);
+    return;
+  }
+  throw new Error("fixed/deadlock: no attempt made rust's remove-index batch a deadlock victim");
+}
+
 async function fixedSuffix() {
   await uniqueLinkProbe();
+  await deadlockProbe();
   const pulled = await pullBoth("fixed/pull-final");
   const d = pulledToDefs(pulled.schema);
   d.links.postsReviewer = { forward: { on: "posts", has: "few", label: "reviewer" }, reverse: { on: "$users", has: "many", label: "reviewed" } };

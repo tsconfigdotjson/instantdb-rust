@@ -629,7 +629,8 @@ async fn run_next_stage(state: &Arc<AppState>, job: &Job) -> Result<bool> {
                 json!([]),
             )
         })?;
-    match run_stage(state, job, stages[idx]).await? {
+    let step = retry_conflicts(job, || run_stage(state, job, stages[idx])).await?;
+    match step {
         Step::Error(code) => {
             mark_error(
                 state,
@@ -660,6 +661,40 @@ async fn run_next_stage(state: &Arc<AppState>, job: &Job) -> Result<bool> {
                 set_stage(state, job, stages[idx + 1]).await?;
                 Ok(true)
             }
+        }
+    }
+}
+
+/// Tries per stage step before a deadlock / serialization failure errors the
+/// job.
+const STAGE_CONFLICT_ATTEMPTS: u32 = 5;
+
+/// Run a stage step again when Postgres aborted it as a deadlock victim (or
+/// it failed to serialize). Jobs of different serial keys on one attr run at
+/// once (legacy's 32 workers do too): remove-data-type locks the attr's
+/// triples in `created_at` order while remove-index / remove-unique lock them
+/// in scan order (indexing_jobs.clj:642-697, 919-939, 1067-1087), so two
+/// batches can deadlock, as can a batch and a user transact. Legacy errors
+/// the victim job with `unexpected-error` (handle-process's catch-all) and
+/// leaves the attr half rewritten (`indexing?` stuck); every batch here is a
+/// statement re-derived from the job's cursor / flags, so running it again
+/// once the other side has its locks gives the outcome the race-free run has
+/// (seed 610, run 47021167523). Like transacts (service::run_transact).
+async fn retry_conflicts<T, F, Fut>(job: &Job, mut step: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 1;
+    loop {
+        match step().await {
+            Err(e) if e.is_tx_conflict() && attempt < STAGE_CONFLICT_ATTEMPTS => {
+                tracing::warn!(job = %job.id, job_type = %job.job_type, stage = %job.job_stage, attempt, "indexing job step hit {}, retrying", e.message);
+                let jitter = rand::Rng::gen_range(&mut rand::thread_rng(), 0..20 * attempt as u64);
+                tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
+                attempt += 1;
+            }
+            res => return res,
         }
     }
 }
@@ -730,20 +765,24 @@ async fn run_stage(state: &Arc<AppState>, job: &Job, stage: &str) -> Result<Step
         }
         ("index", "estimate-work") => estimate_work(state, job).await,
         ("index", "estimate-work-with-undefineds") => estimate_insert_nulls(state, job).await,
-        ("index", "update-triples") => match set_flag_batch(state, job, "ave").await {
-            Ok(step) => Ok(step),
-            Err(e) => {
-                abort_index(state, job).await?;
-                Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+        ("index", "update-triples") => {
+            match retry_conflicts(job, || set_flag_batch(state, job, "ave")).await {
+                Ok(step) => Ok(step),
+                Err(e) => {
+                    abort_index(state, job).await?;
+                    Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+                }
             }
-        },
-        ("index", "insert-nulls") => match insert_nulls_batch(state, job).await {
-            Ok(step) => Ok(step),
-            Err(e) => {
-                abort_index(state, job).await?;
-                Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+        }
+        ("index", "insert-nulls") => {
+            match retry_conflicts(job, || insert_nulls_batch(state, job)).await {
+                Ok(step) => Ok(step),
+                Err(e) => {
+                    abort_index(state, job).await?;
+                    Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+                }
             }
-        },
+        }
         ("index", "update-attr-done") => {
             let matched = update_attr(
                 state,
@@ -787,13 +826,15 @@ async fn run_stage(state: &Arc<AppState>, job: &Job, stage: &str) -> Result<Step
             Ok(guarded(matched))
         }
         ("unique", "estimate-work") => estimate_work(state, job).await,
-        ("unique", "update-triples") => match set_flag_batch(state, job, "av").await {
-            Ok(step) => Ok(step),
-            Err(e) => {
-                abort_unique(state, job).await?;
-                Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+        ("unique", "update-triples") => {
+            match retry_conflicts(job, || set_flag_batch(state, job, "av")).await {
+                Ok(step) => Ok(step),
+                Err(e) => {
+                    abort_unique(state, job).await?;
+                    Ok(Step::Failed(rewrite_failure(state, job, &e).await))
+                }
             }
-        },
+        }
         ("unique", "update-attr-done") => {
             let matched = update_attr(
                 state,
