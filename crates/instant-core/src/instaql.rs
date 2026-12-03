@@ -1472,13 +1472,15 @@ impl<'a> SqlCtx<'a> {
         }
         let base = |qb: &mut QueryBuilder<Postgres>, negate: bool| {
             open_member(qb, negate, tie, alias, self.app_id, attr.id);
-            // legacy best-index puts an indexed attr's value patterns on
-            // `ave` (attr_pat.clj best-index). Every triple of an attr that
-            // is indexed and not mid-(un)indexing carries the flag
-            // (Attr::flags, the indexing job), so it never changes the
-            // matches; it lets the planner use the ave indexes
+            // legacy best-index puts a typed indexed attr's value patterns
+            // on `ave` (attr_pat.clj best-index {:idx-key :ave :data-type}).
+            // Only on that typed path, where neither the index nor the
+            // check-data-type job is in flight: both jobs have then flagged
+            // every triple, so the flag never changes the matches (an attr
+            // row can say indexed before its triples are flagged:
+            // indexing_flags_test). It lets the planner use the ave indexes
             // (ave_with_e_index, triples_*_type_idx) for the pattern's set.
-            if attr.indexed_for_query() {
+            if typed.is_some() {
                 qb.push(format!("{alias}.ave AND "));
             }
         };
