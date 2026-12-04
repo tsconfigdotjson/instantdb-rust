@@ -204,7 +204,9 @@ function buildScript() {
   // where rows go with it), the linked namespace's `name` (hidden under a
   // nested form and inside an `owner.name` where row), and p3 programs that
   // read ruleParams / auth.ref. A seed always gets at least one field rule.
-  if (chance2(0.3)) fields.owner = pick2(["auth.id != null", "data.p1 != 'c'", "isMine", "ruleParams.k == 1"]);
+  // (the visibleEntity disjunct keeps its owner link, so the nested-link
+  // admin probe below always has a child row, as for the view rules)
+  if (chance2(0.3)) fields.owner = `${pick2(["auth.id != null", "data.p1 != 'c'", "isMine", "ruleParams.k == 1"])} || data.id == '${visibleEntity}'`;
   if (!fields.p3 && chance2(0.3)) fields.p3 = pick2(["ruleParams.k == 1", "size(auth.ref('$user.pzOwned.id')) > 0", "data.tnum == null || data.tnum != 7"]);
   const ownerFields = {};
   if (chance2(0.35)) ownerFields.name = pick2(["auth.id != null", "data.name != 'bob'", "data.name != 'ann' || auth.email == 'u1@fuzz.example'"]);
@@ -1094,6 +1096,10 @@ function legacyOmitsOnlyRustRows(l, r) {
   if (l.kind === "query") {
     if (canon({ ...l, result: undefined }) !== canon({ ...r, result: undefined })) return false;
     if (!same(rustFresh[fk(r)], r.result)) return false;
+    // a walk page only under a rule that reads a link through `.ref(`, the
+    // documented cache defect; a page short of rows under any other rules
+    // is a pagination difference
+    if (l.page !== undefined && !rulesReadRef(l.q)) return false;
     return subset(l.result, r.result);
   }
   if (l.kind !== "checkpoint") return false;
@@ -1140,6 +1146,10 @@ const viewRuleReadsRef = (q) => {
     return typeof view === "string" && view.includes(".ref(");
   });
 };
+// the view rule or any field rule of a queried namespace reads `.ref(`
+const rulesReadRef = (q) =>
+  viewRuleReadsRef(q) ||
+  Object.keys(q ?? {}).some((k) => !k.startsWith("$$") && Object.values(plan.rules?.[k]?.fields ?? {}).some((c) => c.includes(".ref(")));
 const samePageStart = (lv, rv) => {
   const lp = pageInfoOf(lv), rp = pageInfoOf(rv);
   if (!lp || !rp) return false;
@@ -1293,6 +1303,10 @@ for (const [l, r] of pairs) {
   }
   if (legacyOmitsOnlyRustRows(l, r)) {
     cutAfterExcuse(l);
+    if (l.page !== undefined) {
+      console.log(`  page ${l.page} of the walk at op ${l.i}:`);
+      resultDiff(l.result, r.result, "    ");
+    }
     staleLegacy++;
     console.log(`legacy omitted rows rust has at op ${l.i} (${l.kind}); legacy's view-rule cache missed the link`);
     continue;
