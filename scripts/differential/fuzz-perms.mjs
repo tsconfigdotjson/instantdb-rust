@@ -39,6 +39,7 @@ import {
   DIVERGENCE_PREFIXES,
   legacyCancelledRefresh,
   loadAllowlist,
+  maskStringOrderFlags,
   makeIdFactory,
   normalize,
   projectAnyResult,
@@ -584,10 +585,15 @@ function pageForm(w, cursor, first, { inclusive = false, nested = true } = {}) {
   if (w.ruleParams) q.$$ruleParams = w.ruleParams;
   return q;
 }
-// the cursor a page hands to the next one, and whether there is a next one
+// the cursor a page hands to the next one, and whether there is a next one.
+// A string-order walk follows the cursor alone: legacy's has-next /
+// has-previous flags there can contradict the page (stringOrderFlagBranches in lib.mjs), and
+// a walk that stopped on them would diverge in length; it ends on a page
+// with no (viewable) rows, i.e. no cursor, or at MAX_WALK_PAGES.
 function nextPage(w, info) {
   const more = w.backwards ? info?.["has-previous-page?"] : info?.["has-next-page?"];
   const next = w.backwards ? info?.["start-cursor"] : info?.["end-cursor"];
+  if (w.key === "tstr") return next ?? null;
   return more && next ? next : null;
 }
 const MAX_WALK_PAGES = 6;
@@ -1237,6 +1243,16 @@ function legacySseStale(l, r) {
   return same(rRef.result, rp.result) && same(lRef.result, rp.result) && !same(lRef.result, lp.result);
 }
 
+// Result exception `string-order-page-info-flags` (shared with fuzz.mjs, see
+// lib.mjs stringOrderFlagBranches): in a form ordered by the string attr, only the
+// boolean has-next / has-previous flags of the branches legacy computes
+// against the literal "cursor-row.sym" are left out; every row, cursor,
+// other flag and every other form is still compared. Applies to walk pages,
+// one-shot queries, /admin/subscribe-query result-meta and checkpointed
+// subscriptions.
+const maskStringFlags = (o) => maskStringOrderFlags(o, "pz", "tstr");
+let stringFlagHits = 0;
+
 let mismatches = 0;
 // what differs between two projected results, small enough for a CI log:
 // the triples only one side has, and the page-info of each side
@@ -1266,6 +1282,11 @@ for (const [l, r] of pairs) {
   const o = l ?? r;
   if (o.page !== undefined && cutWalk.has(o.i) && pageOrd(o.page) > cutWalk.get(o.i)) {
     cutPages++;
+    continue;
+  }
+  if (l && r && canon(maskStringFlags(l)) === canon(maskStringFlags(r))) {
+    stringFlagHits++;
+    console.log(`[EXCEPTION string-order-page-info-flags] op ${l.i} (${l.kind}${l.page !== undefined ? ` page ${l.page}` : ""}): only legacy's string-order has-next / has-previous flags differ`);
     continue;
   }
   const op = plan.script[l?.i ?? r?.i];
@@ -1373,6 +1394,7 @@ const cursorPages = walkPages.filter((o) => o.page !== 0).length;
 const ssePages = legacy.filter((o) => o.kind === "admin-sse-walk").reduce((n, o) => n + o.pages.length, 0);
 const pageSubsOk = legacy.filter((o) => o.kind === "page-subscribe" && o.ok === "add-query-ok").length;
 const fieldRules = [...Object.keys(plan.rules.pz.fields ?? {}).map((f) => `pz.${f}`), ...Object.keys(plan.rules.pzowner.fields ?? {}).map((f) => `pzowner.${f}`)];
+if (stringFlagHits) console.log(`string-order-page-info-flags: ${stringFlagHits} outcomes differed only in legacy's string-order flags`);
 console.log(`pagination: ${walkPages.length} socket pages (${cursorPages} after a real cursor), ${legacy.filter((o) => o.kind === "admin-page").length} impersonated /admin/query pages, ${ssePages} /admin/subscribe-query pages, ${pageSubsOk} cursor-page subscriptions; field rules: ${fieldRules.join(", ") || "none"}; ${cutPages} pages after a stale legacy page not compared`);
 const adminQueries = legacy.filter((o) => o.kind === "admin-query").length;
 const adminTx = legacy.filter((o) => o.kind === "admin-transact").length;

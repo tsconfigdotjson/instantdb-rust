@@ -289,8 +289,13 @@ everything and checks coverage itself, as before.
   (`fuzz.tstr` or `tag.label`) legacy orders by the raw jsonb value without a
   `NULLS` clause, while its cursor comparisons treat a null cursor like SQL
   `NULL`; its `has-next-page?` / `has-previous-page?` then disagree with the
-  page it returned. The rows and cursors match this server, and the exception
-  pins the legacy/rust boolean pair (true/false or false/true).
+  page it returned. Its non-overfetch has-next / has-previous re-query
+  (has-next with `before` / `last`, has-previous with `after` / offset)
+  also compares string values against the literal `"cursor-row.sym"`
+  (`->json` of the cursor-row keyword, datalog.clj:2360-2385). The rows and
+  cursors match this server, and the exception pins the legacy/rust boolean
+  pair (true/false or false/true). fuzz-perms applies the same exception to
+  exactly those flags of those branches (`stringFlagBranches`).
   `legacy-stale-retract-after-deep-merge`: legacy hashes `value_md5` from
   the raw client JSON on add / retract but from canonical jsonb text after
   a deep-merge, so retracting the same object value leaves the merged triple
