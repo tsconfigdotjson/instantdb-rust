@@ -1278,6 +1278,7 @@ const maskInfo = (info, $, key) => {
   for (const f of stringOrderFlagBranches($, key)) if (typeof out[f] === "boolean") out[f] = FLAG_MASK;
   return out;
 };
+export const maskStringOrderResult = (v, q, ns, key) => maskResult(v, q, ns, key);
 const maskResult = (v, q, ns, key) => {
   const info = v?.["page-info"]?.[ns];
   if (!info) return v;

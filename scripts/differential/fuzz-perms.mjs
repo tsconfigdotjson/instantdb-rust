@@ -40,6 +40,7 @@ import {
   legacyCancelledRefresh,
   loadAllowlist,
   maskStringOrderFlags,
+  maskStringOrderResult,
   makeIdFactory,
   normalize,
   projectAnyResult,
@@ -210,7 +211,11 @@ function buildScript() {
   if (chance2(0.3)) fields.owner = `${pick2(["auth.id != null", "data.p1 != 'c'", "isMine", "ruleParams.k == 1"])} || data.id == '${visibleEntity}'`;
   if (!fields.p3 && chance2(0.3)) fields.p3 = pick2(["ruleParams.k == 1", "size(auth.ref('$user.pzOwned.id')) > 0", "data.tnum == null || data.tnum != 7"]);
   const ownerFields = {};
-  if (chance2(0.35)) ownerFields.name = pick2(["auth.id != null", "data.name != 'bob'", "data.name != 'ann' || auth.email == 'u1@fuzz.example'"]);
+  // (the pinned owners keep their name, so the nested-link and empty-nested
+  // probes' pinned results stay whole)
+  if (chance2(0.35)) {
+    ownerFields.name = `${pick2(["auth.id != null", "data.name != 'bob'", "data.name != 'ann' || auth.email == 'u1@fuzz.example'"])} || data.id == '${visibleOwner}' || data.id == '${emptyOwner}'`;
+  }
   if (!Object.keys(fields).length && !ownerFields.name) {
     if (chance2(0.5)) fields.tstr = pick2(["data.tnum == null || data.tnum > 0", "isMine"]);
     else fields.p3 = pick2(["auth.id != null", "'ann' in data.ref('owner.name')"]);
@@ -1252,6 +1257,23 @@ function legacySseStale(l, r) {
 // subscriptions.
 const maskStringFlags = (o) => maskStringOrderFlags(o, "pz", "tstr");
 let stringFlagHits = 0;
+// the fresh probes the excuses read, masked the same way (a probe answers
+// the outcome's own query: `q` for a one-shot / walk page, the subscription
+// key at a checkpoint)
+for (const [outs, fr] of [[legacy, legacyFresh], [rust, rustFresh]]) {
+  for (const o of outs) {
+    if (o.kind === "query" && fr[fk(o)] !== undefined) fr[fk(o)] = maskStringOrderResult(fr[fk(o)], o.q, "pz", "tstr");
+    if (o.kind === "checkpoint" && fr[o.i]) {
+      for (const bySub of Object.values(fr[o.i])) {
+        for (const key of Object.keys(bySub)) {
+          let q = null;
+          try { q = JSON.parse(key); } catch { /* keep as is */ }
+          if (q) bySub[key] = maskStringOrderResult(bySub[key], q, "pz", "tstr");
+        }
+      }
+    }
+  }
+}
 
 let mismatches = 0;
 // what differs between two projected results, small enough for a CI log:
@@ -1277,7 +1299,7 @@ const pairs = [
   ...legacy.map((o) => [o, rustByKey.get(outcomeKey(o))]),
   ...rust.filter((o) => !legacyKeys.has(outcomeKey(o))).map((o) => [undefined, o]),
 ];
-for (const [l, r] of pairs) {
+for (let [l, r] of pairs) {
   if (canon(l) === canon(r)) continue;
   const o = l ?? r;
   if (o.page !== undefined && cutWalk.has(o.i) && pageOrd(o.page) > cutWalk.get(o.i)) {
@@ -1289,6 +1311,11 @@ for (const [l, r] of pairs) {
     console.log(`[EXCEPTION string-order-page-info-flags] op ${l.i} (${l.kind}${l.page !== undefined ? ` page ${l.page}` : ""}): only legacy's string-order has-next / has-previous flags differ`);
     continue;
   }
+  // the excuses below see the masked outcomes, so a checkpoint whose other
+  // difference is a stale legacy subscription isn't failed by a string-order
+  // flag on another one (their fresh probes stay unmasked: a masked
+  // subscription that still differs is not excused through its probe)
+  if (l && r) [l, r] = [maskStringFlags(l), maskStringFlags(r)];
   const op = plan.script[l?.i ?? r?.i];
   const p = adminPath(op);
   if (p) {
