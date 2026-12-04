@@ -1246,3 +1246,68 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
   }
   return excused > 0;
 }
+
+// The page-info flags legacy computes wrongly for a string order. Its
+// has-next / has-previous checks that are not the overfetch shortcut re-run
+// the page query with the first / last row as cursor (datalog.clj
+// add-page-info, has-next-query / has-previous-query :else), but for a
+// string order `extract-value-fn` is nil, so add-cursor-comparisons takes
+// the string branch and compares against `(->json :cursor-row.sym)`: the
+// literal JSON string "cursor-row.sym", not the cursor row's value
+// (datalog.clj:2360-2385). The flag then answers whether any row sorts past
+// that literal, not past the page. Those branches: has-next when the form
+// has `before` or `last`; has-previous unless the form has no after / offset
+// / last (constant false) or is `last` + limit without after (overfetch).
+// Rows and cursors are unaffected. Returns the flags affected for a form's
+// `$` options (empty unless it orders by `stringKey`). Self-test:
+// string-order-flags.test.mjs.
+export function stringOrderFlagBranches($, stringKey) {
+  if (!$?.order || !(stringKey in $.order)) return [];
+  const out = [];
+  if ($.before || $.last) out.push("has-next-page?");
+  const prevConst = !$.after && !($.offset > 0) && !$.last;
+  const prevOverfetch = $.last && !$.after;
+  if (!prevConst && !prevOverfetch) out.push("has-previous-page?");
+  return out;
+}
+
+const FLAG_MASK = "<legacy-string-order-flag>";
+const maskInfo = (info, $, key) => {
+  if (!info || typeof info !== "object") return info;
+  const out = { ...info };
+  for (const f of stringOrderFlagBranches($, key)) if (typeof out[f] === "boolean") out[f] = FLAG_MASK;
+  return out;
+};
+export const maskStringOrderResult = (v, q, ns, key) => maskResult(v, q, ns, key);
+const maskResult = (v, q, ns, key) => {
+  const info = v?.["page-info"]?.[ns];
+  if (!info) return v;
+  return { ...v, "page-info": { ...v["page-info"], [ns]: maskInfo(info, q?.[ns]?.$, key) } };
+};
+// An outcome of fuzz-perms (one-shot / walk page `query`, `admin-sse-walk`,
+// `checkpoint`) with the flags of stringOrderFlagBranches replaced by a
+// marker in namespace `ns`'s page-info; booleans only.
+export function maskStringOrderFlags(o, ns, key) {
+  if (!o || typeof o !== "object") return o;
+  if (o.kind === "query" && o.result) return { ...o, result: maskResult(o.result, o.q, ns, key) };
+  if (o.kind === "admin-sse-walk") {
+    return {
+      ...o,
+      pages: o.pages.map((p) => (p["result-meta"]?.["page-info"] ? { ...p, "result-meta": maskResult(p["result-meta"], p.q, ns, key) } : p)),
+    };
+  }
+  if (o.kind === "checkpoint") {
+    const state = {};
+    for (const [sess, st] of Object.entries(o.state ?? {})) {
+      const subs = {};
+      for (const [subKey, v] of Object.entries(st.subs ?? {})) {
+        let q = null;
+        try { q = JSON.parse(subKey); } catch { /* keep as is */ }
+        subs[subKey] = q ? maskResult(v, q, ns, key) : v;
+      }
+      state[sess] = { ...st, subs };
+    }
+    return { ...o, state };
+  }
+  return o;
+}
