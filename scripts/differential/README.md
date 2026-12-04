@@ -478,7 +478,19 @@ everything and checks coverage itself, as before.
   by status, error type + message, object-tree result (nested links,
   `fields`, where paths, order/limit, `$$ruleParams`) and transact outcome.
   Both transports carry the same `Origin` / `X-Forwarded-For` headers so
-  `request.origin` / `request.ip` rules are exercised. Legacy's known slips
+  `request.origin` / `request.ip` rules are exercised. Every seed carries at
+  least one **field rule** (`fields.p3` / `fields.tstr` / the `owner` link
+  label / `pzowner.fields.name`), queried with projections, nested links and
+  where clauses on the hidden fields. **Page walks under the rules**: a walk
+  feeds each page's real `pageInfo` cursor into the next request (limit +
+  first-page offset / first / last, after / before, an inclusive boundary
+  page; `tnum` / `tstr` / `id` orders; where, fields, nested links,
+  `$$ruleParams`) and compares every page's rows and page-info on the socket
+  session and again over impersonated `/admin/query`; separate walks run over
+  impersonated `/admin/subscribe-query` (tree + `result-meta`); and a session
+  subscribes to the page a real cursor points at, compared settled at later
+  checkpoints. These ops draw from a second PRNG stream, so the original
+  rules / transacts / queries of a seed keep their trajectory at PR depth. Legacy's known slips
   are told apart from mismatches:
   - a stale result that a fresh legacy session corrects. Each probe query is
     unique (an `id $ne <random uuid>` clause), so legacy's shared datalog
@@ -508,6 +520,13 @@ everything and checks coverage itself, as before.
     fresh probe explains every subscription that differs. Legacy then drops
     the failed query from that session, so its later checkpoints are
     ordinary stale results. Any rust refresh error still fails.
+  - a stale page inside a walk: legacy re-asks a page (session and probe)
+    once after 2 s when they disagree; the stale-legacy rules above apply per
+    page, and the walk's later pages, which follow that page's cursor, are
+    not compared. An `/admin/subscribe-query` page is excused only when
+    legacy's own `/admin/query` of the same page disagrees with its SSE
+    answer and equals rust's SSE page, which equals rust's `/admin/query`;
+    that walk stops being compared there.
   - an explicit empty nested link in an impersonated admin query. Legacy's
     permission filter drops the nested form when it has no viewable rows,
     while this server answers `[]`; the probe runs for all three

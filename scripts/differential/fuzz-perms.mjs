@@ -14,7 +14,12 @@
 //   - the admin SDK's impersonated HTTP path: /admin/query and
 //     /admin/transact with as-guest / as-email / as-token, compared by
 //     status, error type + message, object-tree result (nested links
-//     included) and transact outcome, under the same rules and data.
+//     included) and transact outcome, under the same rules and data;
+//   - page walks under the view / field rules: each page's real pageInfo
+//     cursor fed into the next request, every page's rows and page-info
+//     compared on the socket, over impersonated /admin/query and (separate
+//     walks) /admin/subscribe-query, plus subscriptions to a cursor's page
+//     compared settled at the checkpoints.
 //
 // Rules are generated from the seed (view / create / update / delete per
 // namespace, binds, field rules, ruleParams, and auth / data.ref / auth.ref /
@@ -29,6 +34,7 @@ import { fileURLToPath } from "node:url";
 import {
   canon,
   connect,
+  connectSse,
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   legacyCancelledRefresh,
@@ -105,6 +111,13 @@ function buildScript() {
   const rand = prng(seed * 7919 + 13);
   const pick = (arr) => arr[Math.floor(rand() * arr.length)];
   const chance = (p) => rand() < p;
+  // The field-rule / pagination shapes draw from a second stream, so every
+  // seed's original rules, transacts and queries (and the regression slots
+  // pinned on them, e.g. seed 17 op 336 / seed 9 op 73) keep their
+  // trajectory; the new ops are read-only or only add subscriptions.
+  const rand2 = prng(seed * 104729 + 71);
+  const pick2 = (arr) => arr[Math.floor(rand2() * arr.length)];
+  const chance2 = (p) => rand2() < p;
   const mk = makeIdFactory(appIdLegacy);
   const NS = "pz";
   const OWNER = "pzowner";
@@ -186,7 +199,21 @@ function buildScript() {
   const fields = {};
   if (chance(0.5)) fields.p3 = pick(["auth.id != null", "false", "data.p1 == 'a'", "'ann' in data.ref('owner.name')"]);
   if (chance(0.4)) fields.tstr = pick(["data.tnum == null || data.tnum > 0", "isMine", "request.origin == 'https://fuzz.example'"]);
+  // Field rules on more labels, from the second stream (rand2, below): the
+  // link label (hides the link triple, so nested owner rows and `owner.name`
+  // where rows go with it), the linked namespace's `name` (hidden under a
+  // nested form and inside an `owner.name` where row), and p3 programs that
+  // read ruleParams / auth.ref. A seed always gets at least one field rule.
+  if (chance2(0.3)) fields.owner = pick2(["auth.id != null", "data.p1 != 'c'", "isMine", "ruleParams.k == 1"]);
+  if (!fields.p3 && chance2(0.3)) fields.p3 = pick2(["ruleParams.k == 1", "size(auth.ref('$user.pzOwned.id')) > 0", "data.tnum == null || data.tnum != 7"]);
+  const ownerFields = {};
+  if (chance2(0.35)) ownerFields.name = pick2(["auth.id != null", "data.name != 'bob'", "data.name != 'ann' || auth.email == 'u1@fuzz.example'"]);
+  if (!Object.keys(fields).length && !ownerFields.name) {
+    if (chance2(0.5)) fields.tstr = pick2(["data.tnum == null || data.tnum > 0", "isMine"]);
+    else fields.p3 = pick2(["auth.id != null", "'ann' in data.ref('owner.name')"]);
+  }
   if (Object.keys(fields).length) rules[NS].fields = fields;
+  if (ownerFields.name) rules[OWNER].fields = ownerFields;
 
   const schema = [
     blob(attrs.id, NS, "id", { "unique?": true, "index?": true }),
@@ -286,6 +313,18 @@ function buildScript() {
     else if (q < 0.5) opts.where = { or: [{ tnum: { $gt: pick(nums) } }, { "owner.name": pick(names) }] };
     else if (q < 0.55) opts.where = { p2: { $not: EMAILS.U1 } };
     else if (q < 0.6) opts.where = { owner: { $isNull: pick([true, false]) } };
+    // where clauses on fields a field rule may hide (p3, the linked name
+    // through a possibly hidden `owner` link): their where rows are dropped
+    // whole, and a form left without where rows loses every entity
+    // (instaql.clj permissioned-node)
+    if (chance2(0.12)) {
+      opts.where = pick2([
+        { p3: pick2(["a", 1, true]) },
+        { p3: { $isNull: pick2([true, false]) } },
+        { "owner.name": pick2(names), p3: { $isNull: false } },
+        { tstr: pick2(strs) },
+      ]);
+    }
     if (chance(0.3)) opts.fields = pick([["p1"], ["tnum", "tstr"], ["p3", "owner"], ["p2"]]);
     if (chance(0.25)) {
       // no serverCreatedAt: a burst creates entities in concurrent
@@ -304,9 +343,15 @@ function buildScript() {
     if (admin && opts.where?.or) opts.where = pick(opts.where.or);
     const form = Object.keys(opts).length ? { $: opts } : {};
     if (!admin && chance(0.3)) form.owner = chance(0.5) ? {} : { $: { fields: ["name"] } };
+    // a nested where on the linked name (hidden by a pzowner field rule)
+    if (!admin && form.owner && chance2(0.25)) form.owner = { $: { where: { name: pick2(names) } } };
     const root = !admin && chance(0.15)
       ? { [OWNER]: { items: chance(0.5) ? {} : { $: { where: { tnum: { $gt: 0 } } } } } }
       : { [NS]: form };
+    // the reverse link's child rows under p3 / tstr field rules
+    if (root[OWNER] && chance2(0.4)) {
+      root[OWNER].items = pick2([{ $: { where: { p3: { $isNull: false } } } }, { $: { fields: ["p3", "tstr"] } }, { $: { where: { tstr: pick2(strs) } } }]);
+    }
     if (chance(0.1)) root.$$ruleParams = { k: 1 };
     return root;
   };
@@ -346,6 +391,53 @@ function buildScript() {
         ? { [NS]: { $: { where: { "owner.id": visibleOwner } }, owner: {} } }
         : { [OWNER]: { $: { where: { id: visibleOwner } }, items: {} } }
       : randomQuery(true);
+
+  // Page walks under the generated view / field rules. Legacy pages in SQL
+  // and filters afterwards (permissioned-node): a page can come back with
+  // fewer rows than asked (or none), its start / end cursors are the first /
+  // last rows whose cursor triple (the order attr's) is viewable, and
+  // has-next / has-previous stay as the unfiltered page computed them. Every
+  // page's rows and whole page-info are compared, and each page's real
+  // cursor is fed into the next request. The first walks rotate through the
+  // order keys (number with ties, string, the unique id) and modifiers;
+  // later walks randomize. No serverCreatedAt: bursts create entities in
+  // concurrent transacts (see randomQuery).
+  let walkNo = 0;
+  const pageWhere = () =>
+    pick2([
+      null,
+      null,
+      { tnum: { [pick2(["$gt", "$lt", "$gte"])]: pick2(nums) } },
+      { p1: pick2(["a", "b", "c"]) },
+      { "owner.name": pick2(names) },
+      { p3: { $isNull: false } },
+      { tstr: { $in: [pick2(strs), pick2(strs)] } },
+      { p2: { $not: EMAILS.U1 } },
+    ]);
+  const pageSpec = () => {
+    const n = walkNo++;
+    const key = n < 3 ? ["tnum", "id", "tstr"][n] : pick2(["tnum", "tnum", "tstr", "id"]);
+    const modifier = n < 3 ? ["limit", "last", "first"][n] : pick2(["limit", "first", "last"]);
+    const backwards = modifier === "last";
+    return {
+      ns: NS,
+      key,
+      dir: n < 2 ? ["asc", "desc"][n] : pick2(["asc", "desc"]),
+      size: 1 + Math.floor(rand2() * 3),
+      modifier,
+      backwards,
+      // offset only on the first page of a limit walk, like fuzz.mjs
+      offset: modifier === "limit" && chance2(0.35) ? 1 + Math.floor(rand2() * 2) : 0,
+      where: pageWhere(),
+      fields: chance2(0.3) ? pick2([["p1"], ["tnum", "tstr"], ["p3", "owner"]]) : null,
+      // socket pages only: admin pages leave the nested link out (an empty
+      // nested link is legacy's documented admin key-drop, probed apart)
+      nested: chance2(0.4) ? pick2([{}, { $: { fields: ["name"] } }]) : null,
+      inclusive: chance2(0.3),
+      ruleParams: chance2(0.15) ? { k: pick2([0, 1]) } : null,
+    };
+  };
+  const pageSubs = Object.fromEntries(SESSIONS.map((s) => [s, 0]));
 
   const script = [];
   const subs = Object.fromEntries(SESSIONS.map((s) => [s, []]));
@@ -389,6 +481,25 @@ function buildScript() {
       script.push({ kind: "session-burst", session: s, first: txSteps(e1), q, subscribe, second: txSteps(e2) });
     } else {
       script.push({ kind: "checkpoint" });
+    }
+    // the pagination ops, from the second stream: a page walk on a socket
+    // session (each page also asked over impersonated /admin/query), a walk
+    // over impersonated /admin/subscribe-query (the only admin surface with
+    // page-info), and a subscription to the page a real cursor points at,
+    // compared settled at every later checkpoint as writes move entities in
+    // and out of view
+    const w = rand2();
+    if (w < 0.06) {
+      script.push({ kind: "page-walk", session: pick2(["G", "U1", "U2", "G", "U1", "U2", "ADM"]), walk: pageSpec() });
+    } else if (w < 0.09) {
+      script.push({ kind: "admin-sse-walk", session: pick2(IMPERSONATIONS), walk: pageSpec() });
+    } else if (w < 0.12) {
+      const s = pick2(["G", "U1", "U2", "G", "U1", "U2", "ADM"]);
+      const walk = pageSpec();
+      if (pageSubs[s] < 2) {
+        pageSubs[s]++;
+        script.push({ kind: "page-subscribe", session: s, walk });
+      }
     }
     if (i % 6 === 5) script.push({ kind: "checkpoint" });
     // one impersonated admin HTTP query + transact per few rounds, rotating
@@ -453,6 +564,37 @@ function project(plan, q, result) {
   }
   return drop.size ? { ...projected, triples: projected.triples.filter((t) => !drop.has(t[1])) } : projected;
 }
+
+// One page request of a generated walk: the order, page size, the first
+// page's offset, the cursor this server returned for the previous page (sent
+// back raw: its fourth slot is the server-local triple timestamp, compared
+// normalized), the inclusive flag of the boundary probe, and the walk's where
+// / fields / ruleParams. `nested` is left out of admin pages.
+function pageForm(w, cursor, first, { inclusive = false, nested = true } = {}) {
+  const $ = { order: { [w.key]: w.dir } };
+  $[w.modifier] = w.size;
+  if (first && w.offset > 0) $.offset = w.offset;
+  if (cursor) $[w.backwards ? "before" : "after"] = cursor;
+  if (inclusive) $[w.backwards ? "beforeInclusive" : "afterInclusive"] = true;
+  if (w.where) $.where = w.where;
+  if (w.fields) $.fields = w.fields;
+  const q = { [w.ns]: { $, ...(nested && w.nested ? { owner: w.nested } : {}) } };
+  if (w.ruleParams) q.$$ruleParams = w.ruleParams;
+  return q;
+}
+// the cursor a page hands to the next one, and whether there is a next one
+function nextPage(w, info) {
+  const more = w.backwards ? info?.["has-previous-page?"] : info?.["has-next-page?"];
+  const next = w.backwards ? info?.["start-cursor"] : info?.["end-cursor"];
+  return more && next ? next : null;
+}
+const MAX_WALK_PAGES = 6;
+const ADMIN_VERSIONS = { "@instantdb/admin": "v0.22.0", "@instantdb/core": "v0.22.0" };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// An admin object tree whose top-level order is the page's: top-level arrays
+// keep their order, nested arrays are sorted (projectTree).
+const pageTree = (body) =>
+  Object.fromEntries(Object.entries(body ?? {}).map(([k, v]) => [k, Array.isArray(v) ? v.map((x) => projectTree(x, false)) : projectTree(v, false)]));
 
 const errView = (m) => ({ type: m.type, status: m.status });
 // the message of each folded refresh error, kept beside the compared
@@ -576,6 +718,91 @@ async function runOn(serverName, plan) {
   // created-at); the explicit nested-link probes still pin their shape.
   const adminQueryView = (r) => (r.status === 200 ? { status: 200, result: projectTree(r.body, false) } : errorView(r));
   const adminTransactView = (r) => (r.status === 200 ? { status: 200, ok: true } : errorView(r));
+  // a page of a walk keeps its top-level order
+  const adminPageView = (r) => (r.status === 200 ? { status: 200, result: pageTree(r.body) } : errorView(r));
+
+  // One socket page: asked on the session (one-shot) and on a fresh probe.
+  // Legacy's view rules read entity maps from its shared datalog cache, so
+  // when its session and probe disagree it is mid-invalidation: legacy (only)
+  // asks both again once after LEGACY_RESETTLE_MS, as the checkpoints do.
+  // Rust is compared on its first answer.
+  const pageAsk = async (s, q) => {
+    const ask = async () => {
+      const r = await addQuery(s, q);
+      if (r.op === "add-query-ok") await removeQuery(s, q);
+      const pr = r.op === "add-query-ok" ? await probe(s, q) : undefined;
+      return { r, pr };
+    };
+    let a = await ask();
+    if (serverName === "legacy" && a.r.op === "add-query-ok" && canon(a.pr) !== canon(project(plan, q, a.r.result))) {
+      await sleep(LEGACY_RESETTLE_MS);
+      a = await ask();
+    }
+    return a;
+  };
+  const pageOutcome = (i, p, s, q, r, extra = {}) => ({
+    i,
+    fk: `${i}.${p}`,
+    kind: "query",
+    page: p,
+    session: s,
+    q: normalize(q),
+    ...extra,
+    ...(r.op === "add-query-ok" ? { result: project(plan, q, r.result) } : r.op === "error" ? errView(r) : { op: r.op }),
+  });
+  const pageInfoFrom = (r, ns) => (r.op === "add-query-ok" ? r.result?.[0]?.data?.["page-info"]?.[ns] : null);
+
+  // A walk over /admin/subscribe-query (the admin SDK's subscribeQuery) as
+  // the impersonated user: one SSE session per page, its first frame's
+  // object tree and result-meta compared, each page's real
+  // result-meta.page-info cursor fed into the next session. Beside each page
+  // the same form goes over /admin/query (no shared reactive cache): only
+  // read when the comparison has to tell a stale legacy SSE answer apart.
+  const sseWalk = async (s, w) => {
+    const pages = [];
+    const refs = [];
+    let cursor = null;
+    for (let p = 0; p < MAX_WALK_PAGES; p++) {
+      const q = pageForm(w, cursor, p === 0, { nested: false });
+      const conn = connectSse(url, appId, `${serverName}:pz-sse:${s}:${p}`, {
+        path: `/admin/subscribe-query?local_connection_id=${uuid()}`,
+        headers: {
+          "app-id": appId,
+          authorization: `Bearer ${adminToken}`,
+          "Instant-Admin-Version": ADMIN_VERSIONS["@instantdb/admin"],
+          ...REQUEST_HEADERS,
+          ...impersonationHeaders[s],
+        },
+        body: { query: q, "inference?": false, versions: ADMIN_VERSIONS },
+      });
+      let frame;
+      let openError = null;
+      try {
+        await conn.open;
+        frame = await conn.waitFor((m) => m.op === "add-query-ok" || m.op === "error", 20000);
+      } catch (e) {
+        openError = { status: conn.httpStatus ?? null };
+      } finally {
+        conn.close();
+      }
+      refs.push(adminPageView(await adminCall(s, "/admin/query", { query: q, "inference?": false })));
+      if (openError) {
+        pages.push({ q: normalize(q), openError });
+        break;
+      }
+      if (frame.op === "error") {
+        pages.push({ q: normalize(q), error: { status: frame.status ?? null, type: frame.type ?? null, message: frame.message ?? null } });
+        break;
+      }
+      const rawInfo = frame["result-meta"]?.["page-info"]?.[w.ns] ?? null;
+      pages.push({ q: normalize(q), result: pageTree(frame.result), "result-meta": normalize(frame["result-meta"] ?? null) });
+      cursor = nextPage(w, rawInfo);
+      if (!cursor) break;
+    }
+    return { pages, refs };
+  };
+  // op index -> the /admin/query references of an SSE walk's pages
+  const sseRefs = {};
 
   for (const steps of [plan.schema, plan.seedData]) {
     const ceid = send("ADM", { op: "transact", "tx-steps": steps });
@@ -672,6 +899,59 @@ async function runOn(serverName, plan) {
     } else if (op.kind === "empty-nested") {
       const view = adminQueryView(await adminCall(op.session, "/admin/query", { query: op.q }));
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, ...view });
+    } else if (op.kind === "page-walk") {
+      // every page on the socket (with its probe) and over impersonated
+      // /admin/query, following this server's own socket cursors
+      const w = op.walk;
+      let cursor = null;
+      let boundary = null;
+      for (let p = 0; p < MAX_WALK_PAGES; p++) {
+        const q = pageForm(w, cursor, p === 0);
+        const { r, pr } = await pageAsk(op.session, q);
+        outcomes.push(pageOutcome(i, p, op.session, q, r));
+        if (pr !== undefined) fresh[`${i}.${p}`] = pr;
+        const aq = pageForm(w, cursor, p === 0, { nested: false });
+        outcomes.push({ i, kind: "admin-page", page: p, session: op.session, q: normalize(aq), ...adminPageView(await adminCall(op.session, "/admin/query", { query: aq })) });
+        const info = pageInfoFrom(r, w.ns);
+        if (p === 0) boundary = info?.[w.backwards ? "start-cursor" : "end-cursor"] ?? null;
+        cursor = nextPage(w, info);
+        if (!cursor) break;
+      }
+      // the first page's boundary row again, inclusively
+      if (w.inclusive && boundary) {
+        const p = "incl";
+        const q = pageForm(w, boundary, false, { inclusive: true });
+        const { r, pr } = await pageAsk(op.session, q);
+        outcomes.push(pageOutcome(i, p, op.session, q, r));
+        if (pr !== undefined) fresh[`${i}.${p}`] = pr;
+      }
+    } else if (op.kind === "admin-sse-walk") {
+      const { pages, refs } = await sseWalk(op.session, op.walk);
+      sseRefs[i] = refs;
+      outcomes.push({ i, kind: op.kind, session: op.session, pages });
+    } else if (op.kind === "page-subscribe") {
+      // the first page one-shot, then a subscription to the page its real
+      // cursor points at (the first page itself when it hands no cursor)
+      const s = op.session;
+      const w = op.walk;
+      const q0 = pageForm(w, null, true);
+      const { r, pr } = await pageAsk(s, q0);
+      outcomes.push(pageOutcome(i, 0, s, q0, r));
+      if (pr !== undefined) fresh[`${i}.0`] = pr;
+      const cursor = nextPage(w, pageInfoFrom(r, w.ns));
+      const q = cursor ? pageForm(w, cursor, false) : q0;
+      const key = canon(normalize(q));
+      if (subs[s].has(key)) {
+        outcomes.push({ i, kind: "page-subscribe", session: s, q: normalize(q), dup: true });
+      } else {
+        fold();
+        subs[s].set(key, null);
+        subQ[s].set(key, q);
+        const rs = await addQuery(s, q);
+        if (rs.op !== "add-query-ok") subs[s].delete(key);
+        else held[s].add(key);
+        outcomes.push({ i, kind: "page-subscribe", session: s, q: normalize(q), ...(rs.op === "error" ? errView(rs) : { ok: rs.op }) });
+      }
     } else if (op.kind === "subscribe") {
       fold();
       subs[op.session].set(canon(normalize(op.q)), null);
@@ -754,16 +1034,19 @@ async function runOn(serverName, plan) {
   }
   for (const c of all) c.close();
   if (reregistered) console.log(`[${serverName}] re-registered a removed query ${reregistered} times (asked again)`);
-  return { outcomes, fresh };
+  return { outcomes, fresh, sseRefs };
 }
 
 const plan = buildScript();
 console.log(`fuzz-perms: seed=${seed} rounds=${rounds} ops=${plan.script.length}`);
 console.log(`rules: ${JSON.stringify(plan.rules)}`);
 console.log("running against legacy…");
-const { outcomes: legacy, fresh: legacyFresh } = await runOn("legacy", plan);
+const { outcomes: legacy, fresh: legacyFresh, sseRefs: legacySseRefs } = await runOn("legacy", plan);
 console.log("running against rust…");
-const { outcomes: rust, fresh: rustFresh } = await runOn("rust", plan);
+const { outcomes: rust, fresh: rustFresh, sseRefs: rustSseRefs } = await runOn("rust", plan);
+// the fresh-probe key of an outcome: its op index, or op.page for a page of
+// a walk
+const fk = (o) => o.fk ?? o.i;
 
 // A mismatch is legacy serving a stale result when, at that moment, a fresh
 // legacy session with the same auth answered exactly what rust served, and
@@ -772,7 +1055,7 @@ const { outcomes: rust, fresh: rustFresh } = await runOn("rust", plan);
 const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
 function legacyStale(l, r) {
   if (!l || !r || l.i !== r.i) return false;
-  const lf = legacyFresh[l.i], rf = rustFresh[r.i];
+  const lf = legacyFresh[fk(l)], rf = rustFresh[fk(r)];
   if (l.kind === "query") {
     if (canon({ ...l, result: undefined }) !== canon({ ...r, result: undefined })) return false;
     return same(lf, r.result) && same(rf, r.result);
@@ -810,7 +1093,7 @@ function legacyOmitsOnlyRustRows(l, r) {
   if (!l || !r || l.i !== r.i) return false;
   if (l.kind === "query") {
     if (canon({ ...l, result: undefined }) !== canon({ ...r, result: undefined })) return false;
-    if (!same(rustFresh[r.i], r.result)) return false;
+    if (!same(rustFresh[fk(r)], r.result)) return false;
     return subset(l.result, r.result);
   }
   if (l.kind !== "checkpoint") return false;
@@ -881,7 +1164,7 @@ const stalePageSwap = (lv, rv, lf, rf, q) => {
 };
 function legacyViewCacheStalePage(l, r) {
   if (!l || !r || l.i !== r.i) return false;
-  const lf = legacyFresh[l.i], rf = rustFresh[r.i];
+  const lf = legacyFresh[fk(l)], rf = rustFresh[fk(r)];
   if (l.kind === "query") {
     if (canon({ ...l, result: undefined }) !== canon({ ...r, result: undefined })) return false;
     return stalePageSwap(l.result, r.result, lf, rf, l.q);
@@ -913,6 +1196,37 @@ const adminPath = (op) => {
 };
 let allowedAdmin = 0;
 
+// A walk's later pages follow the cursor of the page before. When legacy
+// served a page of a walk stale (one of the excuses above, each checked
+// against both servers' fresh probes), its cursor can point elsewhere, so
+// the pages after it on that walk (socket and admin) are not compared.
+const cutWalk = new Map();
+const pageOrd = (p) => (p === "incl" ? Infinity : p);
+let cutPages = 0;
+const cutAfterExcuse = (o) => {
+  if (o?.page !== undefined && (o.kind === "query" || o.kind === "admin-page")) {
+    const prev = cutWalk.get(o.i);
+    if (prev === undefined || pageOrd(o.page) < prev) cutWalk.set(o.i, pageOrd(o.page));
+  }
+};
+// An /admin/subscribe-query walk page that legacy's reactive session served
+// stale: legacy's own /admin/query of the same form (asked right after it,
+// outside the shared reactive cache) disagrees with its SSE answer and
+// equals rust's SSE answer, which in turn equals rust's own /admin/query.
+// The walk is compared up to that page; its later pages followed a stale
+// cursor. Any other SSE difference (an error, page-info on a page whose tree
+// matched, a rust SSE page its own admin query disagrees with) fails.
+function legacySseStale(l, r) {
+  if (l?.kind !== "admin-sse-walk" || r?.kind !== "admin-sse-walk" || l.i !== r.i || l.session !== r.session) return false;
+  const k = l.pages.findIndex((lp, ix) => canon(lp) !== canon(r.pages[ix]));
+  if (k < 0) return false;
+  const lp = l.pages[k], rp = r.pages[k];
+  const lRef = legacySseRefs[l.i]?.[k], rRef = rustSseRefs[r.i]?.[k];
+  if (!lp?.result || !rp?.result || lRef?.status !== 200 || rRef?.status !== 200) return false;
+  if (canon(lp.q) !== canon(rp.q)) return false;
+  return same(rRef.result, rp.result) && same(lRef.result, rp.result) && !same(lRef.result, lp.result);
+}
+
 let mismatches = 0;
 // what differs between two projected results, small enough for a CI log:
 // the triples only one side has, and the page-info of each side
@@ -927,10 +1241,23 @@ function resultDiff(lv, rv, indent, [ln, rn] = ["legacy", "rust"]) {
   if (canon(lp) !== canon(rp)) console.error(`${indent}page-info ${ln} ${JSON.stringify(lp)} ${rn} ${JSON.stringify(rp)}`);
 }
 
-const n = Math.max(legacy.length, rust.length);
-for (let k = 0; k < n; k++) {
-  const l = legacy[k], r = rust[k];
+// Outcomes pair up by (op, kind, page): a page walk's length is the
+// servers' own (it follows their cursors), so a walk one page longer on one
+// side must not shift every later outcome.
+const outcomeKey = (o) => `${o.i}|${o.kind}|${o.page ?? ""}`;
+const rustByKey = new Map(rust.map((o) => [outcomeKey(o), o]));
+const legacyKeys = new Set(legacy.map(outcomeKey));
+const pairs = [
+  ...legacy.map((o) => [o, rustByKey.get(outcomeKey(o))]),
+  ...rust.filter((o) => !legacyKeys.has(outcomeKey(o))).map((o) => [undefined, o]),
+];
+for (const [l, r] of pairs) {
   if (canon(l) === canon(r)) continue;
+  const o = l ?? r;
+  if (o.page !== undefined && cutWalk.has(o.i) && pageOrd(o.page) > cutWalk.get(o.i)) {
+    cutPages++;
+    continue;
+  }
   const op = plan.script[l?.i ?? r?.i];
   const p = adminPath(op);
   if (p) {
@@ -944,7 +1271,13 @@ for (let k = 0; k < n; k++) {
       for (const line of describeAllowVerdict(verdict)) console.error(line);
     }
   }
+  if (legacySseStale(l, r)) {
+    staleLegacy++;
+    console.log(`legacy's /admin/subscribe-query served a stale page at op ${l.i} on ${l.session}; its /admin/query of the same page agreed with rust`);
+    continue;
+  }
   if (legacyStale(l, r)) {
+    cutAfterExcuse(l);
     staleLegacy++;
     console.log(`legacy served a stale result at op ${l.i} (${l.kind}); a fresh legacy session agreed with rust`);
     continue;
@@ -959,11 +1292,13 @@ for (let k = 0; k < n; k++) {
     continue;
   }
   if (legacyOmitsOnlyRustRows(l, r)) {
+    cutAfterExcuse(l);
     staleLegacy++;
     console.log(`legacy omitted rows rust has at op ${l.i} (${l.kind}); legacy's view-rule cache missed the link`);
     continue;
   }
   if (legacyViewCacheStalePage(l, r)) {
+    cutAfterExcuse(l);
     staleLegacy++;
     console.log(`legacy served a stale page at op ${l.i} (${l.kind}); its view-rule cache kept an old slot and its fresh probe stayed behind rust`);
     continue;
@@ -1016,6 +1351,15 @@ console.log(`legacy: ${txOkLegacy}/${txTotal} user transacts committed, ${viewed
 // a script whose rules deny everything compares nothing but errors; that is
 // still a valid comparison (rules must deny alike), but say so
 if (!txOkLegacy && !viewedLegacy) console.log("note: the generated rules denied every user transact and hid every result");
+// pagination coverage of this seed (informational): socket pages, pages
+// that followed a real cursor, admin pages, SSE walk pages, cursor
+// subscriptions, and the field rules the seed generated
+const walkPages = legacy.filter((o) => o.kind === "query" && o.page !== undefined);
+const cursorPages = walkPages.filter((o) => o.page !== 0).length;
+const ssePages = legacy.filter((o) => o.kind === "admin-sse-walk").reduce((n, o) => n + o.pages.length, 0);
+const pageSubsOk = legacy.filter((o) => o.kind === "page-subscribe" && o.ok === "add-query-ok").length;
+const fieldRules = [...Object.keys(plan.rules.pz.fields ?? {}).map((f) => `pz.${f}`), ...Object.keys(plan.rules.pzowner.fields ?? {}).map((f) => `pzowner.${f}`)];
+console.log(`pagination: ${walkPages.length} socket pages (${cursorPages} after a real cursor), ${legacy.filter((o) => o.kind === "admin-page").length} impersonated /admin/query pages, ${ssePages} /admin/subscribe-query pages, ${pageSubsOk} cursor-page subscriptions; field rules: ${fieldRules.join(", ") || "none"}; ${cutPages} pages after a stale legacy page not compared`);
 const adminQueries = legacy.filter((o) => o.kind === "admin-query").length;
 const adminTx = legacy.filter((o) => o.kind === "admin-transact").length;
 const staleAllows = allowlist.reportStale();
