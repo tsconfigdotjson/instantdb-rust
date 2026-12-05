@@ -436,19 +436,15 @@ jobs:
       - uses: actions/checkout@v4
       # Boot in the background: the legacy image pulls (up to ~80s, the ghcr
       # server image dominates) overlap the binary download/migrations/boot
-      # below instead of sitting on the critical path. Pull the images
-      # in parallel first: compose otherwise fetches the dependency images in
+      # below instead of sitting on the critical path. The images pull in
+      # parallel first: compose otherwise fetches the dependency images in
       # order and leaves the large ghcr server image last, which made one leg
-      # of the leg matrix wait an extra ~70s on run 41009536933. Waited on
-      # before the harness; run.sh's own compose up is then a no-op.
+      # of the leg matrix wait an extra ~70s on run 41009536933. Each pull is
+      # bounded and retried: the ghcr server pull hung on two legs of run
+      # 47305434372 (see legacy-stack.sh). Waited on before the harness;
+      # run.sh's own compose up is then a no-op.
       - name: Start legacy server stack (background)
-        run: |
-          nohup bash -c '
-            docker compose -f scripts/differential/docker-compose.yml config --images |
-              xargs -r -n1 -P4 docker pull --quiet || true
-            docker compose -f scripts/differential/docker-compose.yml up -d --quiet-pull
-            echo $? > /tmp/legacy-up.rc
-          ' > /tmp/legacy-up.log 2>&1 &
+        run: nohup scripts/differential/legacy-stack.sh start > /tmp/legacy-up.log 2>&1 &
       - name: Download rust server
         uses: actions/download-artifact@v4
         with:
@@ -491,26 +487,7 @@ jobs:
                 REFERENCING NEW TABLE AS scrambled_new_rows
                 FOR EACH STATEMENT EXECUTE FUNCTION rust_test_scramble_tx_changes()"
       - name: Wait for legacy server stack
-        run: |
-          for i in $(seq 1 180); do
-            [ -f /tmp/legacy-up.rc ] && break
-            sleep 1
-          done
-          if [ ! -f /tmp/legacy-up.rc ]; then
-            echo "legacy compose did not finish"; cat /tmp/legacy-up.log; exit 1
-          fi
-          if [ "$(cat /tmp/legacy-up.rc)" != "0" ]; then
-            echo "legacy compose failed"; cat /tmp/legacy-up.log; exit 1
-          fi
-          for i in $(seq 1 180); do
-            if curl -sf http://localhost:8891/ > /dev/null 2>&1; then
-              echo "legacy server is up"; exit 0
-            fi
-            sleep 1
-          done
-          echo "legacy server failed to come up"
-          docker compose -f scripts/differential/docker-compose.yml logs legacy-server | tail -200
-          exit 1
+        run: scripts/differential/legacy-stack.sh wait http://localhost:8891/ 180
       # every leg must shard the same fuzz window, also across midnight and
       # on a re-run: pin it to the day the workflow run was created
       - name: Pin the fuzz seed window day
@@ -751,16 +728,11 @@ jobs:
       - uses: actions/checkout@v4
       # Boot in the background while the SDKs install/build and playwright is
       # cached; waited on below. The legacy image pulls are the slow part, so
-      # fetch them in parallel before compose starts the dependency chain.
+      # legacy-stack.sh fetches them in parallel (each bounded and retried)
+      # before compose starts the dependency chain.
       - name: Start legacy server stack (background)
         if: matrix.server == 'legacy'
-        run: |
-          nohup bash -c '
-            docker compose -f scripts/differential/docker-compose.yml config --images |
-              xargs -r -n1 -P4 docker pull --quiet || true
-            docker compose -f scripts/differential/docker-compose.yml up -d --quiet-pull
-            echo $? > /tmp/legacy-up.rc
-          ' > /tmp/legacy-up.log 2>&1 &
+        run: nohup scripts/differential/legacy-stack.sh start > /tmp/legacy-up.log 2>&1 &
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.server == 'rust'
       - uses: Swatinem/rust-cache@v2
@@ -840,26 +812,7 @@ jobs:
 
       - name: Wait for legacy server
         if: matrix.server == 'legacy'
-        run: |
-          for i in $(seq 1 180); do
-            [ -f /tmp/legacy-up.rc ] && break
-            sleep 1
-          done
-          if [ ! -f /tmp/legacy-up.rc ]; then
-            echo "legacy compose did not finish"; cat /tmp/legacy-up.log; exit 1
-          fi
-          if [ "$(cat /tmp/legacy-up.rc)" != "0" ]; then
-            echo "legacy compose failed"; cat /tmp/legacy-up.log; exit 1
-          fi
-          for i in $(seq 1 180); do
-            if curl -sf "$SERVER_URL/" > /dev/null 2>&1; then
-              echo "legacy server is up"; exit 0
-            fi
-            sleep 2
-          done
-          echo "legacy server failed to come up"
-          docker compose -f scripts/differential/docker-compose.yml logs legacy-server | tail -200
-          exit 1
+        run: scripts/differential/legacy-stack.sh wait "$SERVER_URL/" 360
 
       # Each run writes $SDK_REPORT_DIR/<suite>-<server>.json; a failing run
       # must not stop the other — sdk-suites-compare decides (and fails on a
