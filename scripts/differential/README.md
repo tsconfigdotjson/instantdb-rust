@@ -403,7 +403,9 @@ everything and checks coverage itself, as before.
   admin date order or a page cursor over a stored date its parser can't
   read, pre-1582 date bounds and page cursors (legacy's Julian-calendar
   Timestamp binding), a `now` page cursor or admin order (legacy's JVM
-  clock), the coerced-query hint form, an unknown where operator, legacy's
+  clock), a date `$in` holding a year outside 1-9999 (legacy's array
+  encoding), a boolean date bound (legacy's crash), the coerced-query hint
+  form, an unknown where operator, legacy's
   hash-order tie between `0` and `0.0` in an admin order, a legacy
   subscription page its shared query cache left stale (only when legacy's
   uncached page agrees with rust), and a legacy live result that differs

@@ -106,12 +106,36 @@ pub fn legacy_json_text(v: &Value) -> String {
         Value::Object(o) => format!(
             "{{{}}}",
             o.iter()
-                .map(|(k, x)| format!("{}:{}", Value::String(k.clone()), legacy_json_text(x)))
+                .map(|(k, x)| format!("{}:{}", jackson_string(k), legacy_json_text(x)))
                 .collect::<Vec<_>>()
                 .join(",")
         ),
+        Value::String(s) => jackson_string(s),
         _ => v.to_string(),
     }
+}
+
+/// A JSON string as Jackson writes it: the escapes serde_json uses, with a
+/// control character's `\u00XX` in upper-case hex (`\u001F`, where
+/// serde_json writes `\u001f`).
+fn jackson_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Java's `Double.toString` (JDK 19+: the shortest digits that read back):
@@ -247,9 +271,25 @@ pub fn envelope_of_unreadable(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn read(text: &str) -> String {
         parse_client_json(text).unwrap().to_string()
+    }
+
+    #[test]
+    fn strings_in_messages_escape_like_jackson() {
+        // value-edge battery: `where date $lte "\u0001\u001f"` (legacy's
+        // message has `"\u0001\u001F"`)
+        assert_eq!(legacy_json_text(&json!("\u{1}\u{1f}")), r#""\u0001\u001F""#);
+        assert_eq!(
+            legacy_json_text(&json!("a\"b\\c\n\t\r\u{8}\u{c}é😀")),
+            r#""a\"b\\c\n\t\r\b\fé😀""#
+        );
+        assert_eq!(
+            legacy_json_text(&json!({"k\u{1f}": ["\u{0}"]})),
+            r#"{"k\u001F":["\u0000"]}"#
+        );
     }
 
     #[test]

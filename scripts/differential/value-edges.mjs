@@ -868,6 +868,24 @@ function hasUnknownOperator(st) {
     (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Raw) && Object.keys(v).some((k) => !WHERE_OPS.has(k)),
   );
 }
+// the where args map of a probe's `date` leaf (undefined: none)
+function dateArgs(st) {
+  const w = st.q?.[VALUE_NS]?.$?.where?.date;
+  return w !== null && typeof w === "object" && !Array.isArray(w) && !(w instanceof Raw) ? w : undefined;
+}
+// a date `$in` list legacy renders as an ISO-8601 timestamptz[] literal
+// Postgres can't read: two or more distinct instants, one outside years
+// 1-9999 (`0000-...`, `+275760-...`)
+function legacyUnreadableDateList(st) {
+  const list = dateArgs(st)?.$in;
+  if (!Array.isArray(list)) return false;
+  const ms = list.map(dateMs).filter((t) => t !== null && !Number.isNaN(t));
+  if (new Set(ms).size < 2) return false;
+  return ms.some((t) => {
+    const y = new Date(t).getUTCFullYear();
+    return !(y >= 1 && y <= 9999);
+  });
+}
 // entity ids of a walk's pages, in walk order
 const walkEntities = (w) => (w?.pages ?? []).flatMap((p) => [...pageEntities(p?.result).keys()]);
 
@@ -998,6 +1016,35 @@ export const VALUE_EXCEPTIONS = [
     },
   },
   {
+    // a boolean comparison bound on a date attr: legacy's
+    // coerced-type-comparison-value! has no `:boolean` branch for a date
+    // and throws (a typeless 500); this server refuses it as a 400 like any
+    // other non-date value (the main fuzz's date-comparison-with-boolean)
+    name: "date-comparison-with-boolean",
+    fixed: false,
+    matches: (st) => (st.k === "q" || st.k === "aq") && ["$gt", "$gte", "$lt", "$lte"].some((op) => typeof dateArgs(st)?.[op] === "boolean"),
+    allows: (l, r) =>
+      (l?.status ?? l?.error?.status) === 500 &&
+      (errIs(l, null, YIKES) || errIs(l, "unknown", "Something went wrong. Sorry about this!")) &&
+      (r?.status ?? r?.error?.status) === 400 &&
+      errIs(r, "validation-failed", /is `date`, but the query got value `(true|false)` of type `boolean`\.$/),
+  },
+  {
+    // a date `$in` of two or more instants: legacy binds them as one
+    // timestamptz[] written with Instant.toString, which Postgres can't read
+    // for a year before 1 (`0000-01-01T00:00:00Z`: datetime-field-overflow)
+    // or past 9999 (`+275760-...`: invalid-time-zone-displacement-value),
+    // while one such instant alone binds fine; this server binds each
+    // instant exactly
+    name: "legacy-date-in-list-iso",
+    fixed: false,
+    matches: (st) => (st.k === "q" || st.k === "aq") && legacyUnreadableDateList(st),
+    allows: (l, r) =>
+      (l?.status ?? l?.error?.status) === 500 &&
+      errIs(l, "sql-exception", /^SQL Exception: (datetime-field-overflow|invalid-time-zone-displacement-value)$/) &&
+      (r?.status === 200 || Boolean(r?.result)),
+  },
+  {
     // legacy's shared datalog cache can miss an invalidation (docs/PARITY.md,
     // view-rule refresh row): its live page and a fresh probe of the same
     // query both keep the old page while the same page asked one row longer
@@ -1103,7 +1150,7 @@ export const VALUE_EXCEPTIONS = [
     matches: (st) => (st.k === "q" || st.k === "aq") && hasUnknownOperator(st),
     allows: (l, r) =>
       errIs(l, "validation-failed", "Validation failed for coerced-query") &&
-      errIs(r, "validation-failed", /^Validation failed for query: Unsupported where operator `[^`]+`\.$/),
+      errIs(r, "validation-failed", /^Validation failed for query: Unsupported where operator `[^`]*`\.$/),
   },
 ];
 

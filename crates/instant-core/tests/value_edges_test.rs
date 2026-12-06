@@ -94,8 +94,18 @@ async fn extreme_numbers_round_trip_exactly() {
     let mut got: HashMap<Uuid, (Uuid, String)> = HashMap::new();
     for ent in &res.forms[0].entities {
         for t in &ent.triples {
+            // an entity created with an `id` triple gets a null for each
+            // indexed attr it lacks (legacy triple.clj
+            // indexed-null-triples): `num` on the `any` entities
+            if t.a == num_attr && t.v.is_null() {
+                assert_eq!(want[&t.e].0, any_attr, "only a backfilled num is null");
+                continue;
+            }
             if t.a != id_attr {
-                got.insert(t.e, (t.a, t.v.to_string()));
+                assert!(
+                    got.insert(t.e, (t.a, t.v.to_string())).is_none(),
+                    "one value triple per entity"
+                );
             }
         }
     }
