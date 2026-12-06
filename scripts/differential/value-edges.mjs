@@ -94,7 +94,13 @@ export function tokenValue(src) {
 // Comparable projection of a lossless value: a number becomes
 // {"#num": value, "#int": integer token} (its source text rides along
 // non-enumerable for reports), an object the list of its members in
-// Object.keys order.
+// Object.keys order. Member order is compared only for objects of up to 8
+// members, where legacy (a Clojure array map) keeps Postgres' order like this
+// server: past 8 legacy's hash map iterates in hash order, an implementation
+// accident this server deliberately doesn't copy (JSON object members are
+// unordered, RFC 8259), so those objects compare by key set and values
+// (docs/PARITY.md, wire-level divergences).
+export const ORDERED_OBJECT_MAX = 8;
 export function proj(v) {
   if (v instanceof LNum) {
     const { exact, int } = tokenValue(v.src);
@@ -103,7 +109,11 @@ export function proj(v) {
     return o;
   }
   if (Array.isArray(v)) return v.map(proj);
-  if (v !== null && typeof v === "object") return ["#obj", ...Object.keys(v).map((k) => [k, proj(v[k])])];
+  if (v !== null && typeof v === "object") {
+    const keys = Object.keys(v);
+    if (keys.length > ORDERED_OBJECT_MAX) keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return ["#obj", ...keys.map((k) => [k, proj(v[k])])];
+  }
   return v;
 }
 

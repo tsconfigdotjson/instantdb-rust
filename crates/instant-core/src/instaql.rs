@@ -545,30 +545,6 @@ fn legacy_in_order(vals: &[Value]) -> Vec<Value> {
     deduped
 }
 
-/// A stored value with its objects' members in the order legacy writes
-/// them back: legacy reads jsonb with cheshire into Clojure maps, which stay
-/// array maps (Postgres' own key order) up to 8 members and become hash maps
-/// past that, iterated in hash-trie order (the order `legacy_in_order` gives
-/// a set; a full hash collision keeps the stored order).
-pub fn legacy_read_order(v: Value) -> Value {
-    match v {
-        Value::Array(a) => Value::Array(a.into_iter().map(legacy_read_order).collect()),
-        Value::Object(m) => {
-            let mut members: Vec<(String, Value)> = m
-                .into_iter()
-                .map(|(k, x)| (k, legacy_read_order(x)))
-                .collect();
-            if members.len() > 8 {
-                members.sort_by_cached_key(|(k, _)| {
-                    clojure_hash_route(murmur3_hash_int(java_string_hash(k)))
-                });
-            }
-            Value::Object(members.into_iter().collect())
-        }
-        v => v,
-    }
-}
-
 fn clojure_hash_route(hash: i32) -> [u8; 7] {
     let h = hash as u32;
     std::array::from_fn(|i| ((h >> (5 * i)) & 0x1f) as u8)
@@ -2631,7 +2607,7 @@ async fn fetch_entities(
         let t = TripleOut {
             e: row.get("entity_id"),
             a: row.get("attr_id"),
-            v: legacy_read_order(row.get("value")),
+            v: row.get("value"),
             t: row.get::<Option<i64>, _>("created_at").unwrap_or(0),
         };
         by_eid.entry(t.e).or_default().push(t);
@@ -2733,7 +2709,7 @@ fn attach_children<'a>(
             let t = TripleOut {
                 e: row.get("entity_id"),
                 a: row.get("attr_id"),
-                v: legacy_read_order(row.get("value")),
+                v: row.get("value"),
                 t: row.get::<Option<i64>, _>("created_at").unwrap_or(0),
             };
             let (parent, child) = if forward {
@@ -3302,7 +3278,7 @@ async fn fetch_triples(
         .map(|row| TripleOut {
             e: row.get("entity_id"),
             a: row.get("attr_id"),
-            v: legacy_read_order(row.get("value")),
+            v: row.get("value"),
             t: row.get::<Option<i64>, _>("created_at").unwrap_or(0),
         })
         .collect())
@@ -3326,52 +3302,6 @@ mod in_order_tests {
         assert_eq!(
             legacy_in_order(&[json!(true), json!("2024-13-45"), json!(true)]),
             vec![json!(true), json!("2024-13-45")]
-        );
-    }
-}
-
-#[cfg(test)]
-mod read_order_tests {
-    use super::legacy_read_order;
-    use serde_json::{json, Value};
-
-    fn keys(v: &Value) -> Vec<&str> {
-        v.as_object().unwrap().keys().map(String::as_str).collect()
-    }
-
-    #[test]
-    fn objects_past_eight_members_take_clojure_hash_map_order() {
-        // the order legacy returned for these stored objects (value-edge
-        // battery, seed 42)
-        let ten: Value = (0..10)
-            .map(|i| (format!("k{i}"), json!(9 - i)))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        let v = legacy_read_order(json!({"outer": [ten.clone()]}));
-        assert_eq!(
-            keys(&v["outer"][0]),
-            ["k8", "k7", "k9", "k6", "k5", "k3", "k1", "k4", "k2", "k0"]
-        );
-        let twenty: Value = (0..20)
-            .map(|i| (format!("key{i}"), json!(i)))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        assert_eq!(
-            keys(&legacy_read_order(twenty)),
-            [
-                "key10", "key11", "key0", "key15", "key3", "key2", "key18", "key4", "key1",
-                "key13", "key8", "key5", "key14", "key7", "key6", "key12", "key17", "key16",
-                "key9", "key19"
-            ]
-        );
-        // up to 8 members: an array map, the stored order
-        let eight: Value = (0..8)
-            .map(|i| (format!("k{i}"), json!(i)))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        assert_eq!(
-            keys(&legacy_read_order(eight)),
-            ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]
         );
     }
 }

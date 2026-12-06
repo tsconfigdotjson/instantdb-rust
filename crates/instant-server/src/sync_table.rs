@@ -713,7 +713,7 @@ pub async fn push_updates(state: &AppState, session: &Arc<Session>, app_id: Uuid
                 "triple": [
                     row.get::<Uuid, _>("entity_id"),
                     row.get::<Uuid, _>("attr_id"),
-                    instant_core::instaql::legacy_read_order(row.get::<Value, _>("value")),
+                    row.get::<Value, _>("value"),
                     row.get::<Option<i64>, _>("created_at"),
                 ],
             }));

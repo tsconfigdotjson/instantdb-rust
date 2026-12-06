@@ -137,8 +137,14 @@ pub fn java_double_text(f: f64) -> String {
             format!("{sign}{s}.0")
         };
     }
-    // `{:e}` gives the shortest digits as `d[.ddd]e<exp>`
-    let e = format!("{a:e}");
+    // `{:e}` gives the shortest digits as `d[.ddd]e<exp>`. Java prints at
+    // least two significant digits, and when the shortest form has one it
+    // takes the two-digit decimal nearest the exact value: 5e-324 (exactly
+    // 4.94...E-324) is `4.9E-324`, 1e20 stays `1.0E20`
+    let mut e = format!("{a:e}");
+    if !e.split_once('e').is_some_and(|(m, _)| m.contains('.')) {
+        e = format!("{a:.1e}");
+    }
     let (mant, exp) = e.split_once('e').expect("{:e} has an exponent");
     let mant = if mant.contains('.') {
         mant.to_string()
@@ -269,11 +275,13 @@ mod tests {
         assert_eq!(read("0.30000000000000004"), "0.30000000000000004");
         assert_eq!(read("-0.0"), "-0.0");
         // integral doubles from 1e7 up: E-notation, so Postgres keeps scale 0
-        assert_eq!(read("12345678.0"), "1.2345678e7");
-        assert_eq!(read("1e+21"), "1e21");
-        assert_eq!(read("1.7976931348623157e308"), "1.7976931348623157e308");
-        // past the double range: kept as written
-        assert_eq!(read("1e400"), "1e400");
+        // (serde_json's arbitrary_precision text writes `e+7` for `e7`)
+        assert_eq!(read("12345678.0"), "1.2345678e+7");
+        assert_eq!(read("1e+21"), "1e+21");
+        assert_eq!(read("1.7976931348623157e308"), "1.7976931348623157e+308");
+        // past the double range: kept (serde_json's arbitrary_precision text
+        // always spells the exponent sign)
+        assert_eq!(read("1e400"), "1e+400");
         assert_eq!(read(r#"{"a":[1E2,{"b":-0}]}"#), r#"{"a":[100.0,{"b":0}]}"#);
     }
 
@@ -283,6 +291,8 @@ mod tests {
         assert_eq!(java_double_text(1e20), "1.0E20");
         assert_eq!(java_double_text(1.5e-7), "1.5E-7");
         assert_eq!(java_double_text(5e-324), "4.9E-324");
+        assert_eq!(java_double_text(1e-323), "9.9E-324");
+        assert_eq!(java_double_text(2e-323), "2.0E-323");
         assert_eq!(java_double_text(0.001), "0.001");
         assert_eq!(java_double_text(12345678.0), "1.2345678E7");
         assert_eq!(java_double_text(-0.5), "-0.5");

@@ -378,7 +378,9 @@ everything and checks coverage itself, as before.
   integers), float tokens compare as the double a client reads (`4.9E-324`
   and `5e-324` are one value) and integer vs float token kind is compared too
   (`5` vs `5.0`, what a Python / Go / Java client decodes); strings compare by
-  code unit and json objects by member order. Pools: numbers (`-0`, `0.1 +
+  code unit and json objects by member order (up to 8 members; past 8 by
+  key set and values, since legacy's hash-map iteration order is not
+  reproduced, docs/PARITY.md). Pools: numbers (`-0`, `0.1 +
   0.2`, 1e-7 / 1e21 boundaries, 2^53 +- 1, 2^63 +- 1, MAX_VALUE, subnormals,
   `5.0`, `1E2`, `1e-400`, 36-digit decimals, raw-only tokens spliced into
   the frame text), strings (empty, 5000 chars, controls, NUL, lone and paired
