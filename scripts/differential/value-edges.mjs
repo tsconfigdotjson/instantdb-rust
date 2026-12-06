@@ -642,8 +642,11 @@ async function socketTx(conn, steps, timeout = 8000) {
 // transaction (store.clj mark-datalog-queries-stale!), so a read whose
 // `processed-tx-id` is at or past the newest tx-id the battery got back is
 // no longer served from before it. A read behind it is asked again (bounded:
-// past the deadline the last answer is compared as it is). This server's
-// watermark is max(tx-id) at query time, so it never waits.
+// past the deadline the last answer is compared as it is: legacy never
+// advances the watermark for a tx storing a date string its parser refuses,
+// e.g. "2024-06-15T10:00:00 PST", whose WAL record its invalidator drops,
+// docs/PARITY.md; seed 42). This server's watermark is max(tx-id) at query
+// time, so it never waits.
 const BARRIER_DEADLINE_MS = 10000;
 function readBarrier() {
   return {
