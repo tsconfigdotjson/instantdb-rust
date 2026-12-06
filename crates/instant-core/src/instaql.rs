@@ -447,7 +447,8 @@ fn parse_cursor(v: &Value) -> Result<Cursor> {
     })
 }
 
-fn parse_where(v: &Value, path: &[String], root: &Value) -> Result<WhereCond> {
+fn parse_where(v: &Value, path_prefix: &[String], root: &Value) -> Result<WhereCond> {
+    let path = path_prefix;
     let obj = v
         .as_object()
         .ok_or_else(|| verr("`where` must be an object."))?;
@@ -495,7 +496,17 @@ fn parse_where(v: &Value, path: &[String], root: &Value) -> Result<WhereCond> {
             }
             path => {
                 let segs: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
-                let ops = parse_where_value(val)?;
+                // legacy's spec failure: its hint carries legacy's internal
+                // coerced form as the input; this one carries the query
+                // (docs/PARITY.md)
+                let spec_err = |expected: &str| {
+                    InstantError::validation_failed_input(
+                        "coerced-query",
+                        root.clone(),
+                        json!([{"expected": expected, "in": in_path(path_prefix, &["$", "where", path])}]),
+                    )
+                };
+                let ops = parse_where_value(val, &spec_err)?;
                 for op in ops {
                     conds.push(WhereCond::Cond {
                         path: segs.clone(),
@@ -629,21 +640,47 @@ fn murmur3_hash_ordered(v: &Value) -> i32 {
     murmur3_fmix(h1, n)
 }
 
-fn parse_where_value(v: &Value) -> Result<Vec<WhereOp>> {
+/// One where value, checked against legacy's `::where-v` spec
+/// (instaql.clj:39-87) first: a bare value must be a string / number /
+/// boolean, `$not` / `$ne` one too, a comparator or `$like` bound a string /
+/// number / boolean, `$isNull` a boolean and `$in` a list of those or nulls.
+/// Anything else fails the coerced forms' spec (`spec_err`, legacy's
+/// `Validation failed for coerced-query`). An unknown operator keeps this
+/// server's own message (docs/PARITY.md: unknown where operator).
+fn parse_where_value(v: &Value, spec_err: &dyn Fn(&str) -> InstantError) -> Result<Vec<WhereOp>> {
+    let scalar = |x: &Value| matches!(x, Value::String(_) | Value::Number(_) | Value::Bool(_));
     match v {
         Value::Object(m) => {
             let mut ops = vec![];
             for (k, val) in m {
                 let op = match k.as_str() {
-                    "$in" | "in" => WhereOp::In(legacy_in_order(
-                        val.as_array()
-                            .ok_or_else(|| verr("`$in` expects an array."))?,
-                    )),
+                    "$in" | "in" => match val {
+                        Value::Array(a) if a.iter().all(|x| x.is_null() || scalar(x)) => {
+                            WhereOp::In(legacy_in_order(a))
+                        }
+                        _ => return Err(spec_err("map?")),
+                    },
+                    // legacy's hint names its best problem (exception.clj
+                    // best-problem: the longest spec path), the operator's
+                    // own spec: `(s/def ::$isNull boolean?)`
+                    "$isNull" => {
+                        WhereOp::IsNull(val.as_bool().ok_or_else(|| spec_err("boolean?"))?)
+                    }
+                    // `(s/def ::$not where-value-valid?)`
+                    "$not" | "$ne" if !scalar(val) => {
+                        return Err(spec_err("instant.db.instaql/where-value-valid?"))
+                    }
+                    // `::comparator` is `(s/or :string string? :number
+                    // number? :boolean boolean?)`: its problems tie on
+                    // path length and the last, `boolean?`, is picked
+                    _ if matches!(
+                        k.as_str(),
+                        "$gt" | "$gte" | "$lt" | "$lte" | "$like" | "$ilike"
+                    ) && !scalar(val) =>
+                    {
+                        return Err(spec_err("boolean?"))
+                    }
                     "$not" | "$ne" => WhereOp::Not(val.clone()),
-                    "$isNull" => WhereOp::IsNull(
-                        val.as_bool()
-                            .ok_or_else(|| verr("`$isNull` expects a boolean."))?,
-                    ),
                     "$gt" => WhereOp::Cmp(">", val.clone()),
                     "$gte" => WhereOp::Cmp(">=", val.clone()),
                     "$lt" => WhereOp::Cmp("<", val.clone()),
@@ -662,9 +699,8 @@ fn parse_where_value(v: &Value) -> Result<Vec<WhereOp>> {
             ops.truncate(1);
             Ok(ops)
         }
-        Value::String(_) | Value::Number(_) | Value::Bool(_) => Ok(vec![WhereOp::Eq(v.clone())]),
-        Value::Null => Ok(vec![WhereOp::IsNull(true)]),
-        _ => Err(verr("Invalid where value.")),
+        _ if scalar(v) => Ok(vec![WhereOp::Eq(v.clone())]),
+        _ => Err(spec_err("map?")),
     }
 }
 
@@ -847,7 +883,7 @@ fn coerce_typed(
                 attr.etype,
                 attr.label,
                 t.as_str(),
-                v,
+                crate::client_json::legacy_json_text(v),
                 json_type_name(v)
             ),
             tail,
@@ -860,7 +896,7 @@ fn coerce_typed(
                 "The data type of `{}.{}` is `date`, but the query got value `{}` of type `{}`.",
                 attr.etype,
                 attr.label,
-                v,
+                crate::client_json::legacy_json_text(v),
                 json_type_name(v)
             ),
             tail,
@@ -873,7 +909,7 @@ fn coerce_typed(
                 "The data type of `{}.{}` is `date`, but the query got the value `{}` of type `{}`.",
                 attr.etype,
                 attr.label,
-                v,
+                crate::client_json::legacy_json_text(v),
                 json_type_name(v)
             ),
             tail,
@@ -896,9 +932,29 @@ fn coerce_typed(
             if !v.is_string() {
                 return Err(bad());
             }
+            // legacy binds a comparison bound as jsonb, which cannot hold
+            // `\u0000` (its untranslatable-character 400); bound as text
+            // here, Postgres would refuse it with another error
+            if tail.is_some_and(|op| matches!(op, "$gt" | "$gte" | "$lt" | "$lte"))
+                && v.as_str().is_some_and(|s| s.contains('\0'))
+            {
+                return Err(InstantError::null_bytes(None, None));
+            }
             Ok(v.clone())
         }
         CheckedDataType::Date => match v {
+            // `(Instant/ofEpochMilli x)`: Clojure casts the number to a long
+            // first (a double truncated, one past the long range refused)
+            Value::Number(n) if epoch_millis(n).is_none() => Err(ctx.where_err_at(
+                "timestamp?",
+                format!(
+                    "The data type of `{}.{}` is `date`, but the query got value `{}` of type `number`.",
+                    attr.etype,
+                    attr.label,
+                    crate::client_json::legacy_json_text(v),
+                ),
+                tail,
+            )),
             Value::Number(_) => Ok(v.clone()),
             Value::String(s) => {
                 // equality refuses the relative keywords legacy can parse but
@@ -935,11 +991,8 @@ fn coerce_typed(
 /// which reads them alike (`now` is the statement's clock instead of the
 /// JVM's). `None` when legacy can't parse the string.
 fn date_sql_text(s: &str) -> Option<String> {
-    if let Some(t) = crate::cel_ext::parse_date_string(s) {
-        return Some(
-            t.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-        );
+    if let Some(t) = crate::legacy_dates::parse_legacy_date(s) {
+        return Some(t.sql_text());
     }
     matches!(
         s,
@@ -948,11 +1001,54 @@ fn date_sql_text(s: &str) -> Option<String> {
     .then(|| s.to_string())
 }
 
+/// A where number as the double Postgres compares (`float8`): one past the
+/// double range is an infinity of its sign (serde_json's `as_f64` has no
+/// value for it under `arbitrary_precision`).
+fn number_f64(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .or_else(|| n.to_string().parse::<f64>().ok())
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// A where value's epoch milliseconds as legacy reads it: Clojure's long
+/// cast for `Instant/ofEpochMilli` (`RT.longCast`), which truncates a double
+/// toward zero and refuses a number outside the long range.
+fn epoch_millis(n: &serde_json::Number) -> Option<i64> {
+    if let Some(i) = n.as_i64() {
+        return Some(i);
+    }
+    let text = n.to_string();
+    if !text.contains(['.', 'e', 'E']) {
+        return None; // a BigInteger past the long range
+    }
+    let f: f64 = text.parse().ok()?;
+    // `(long d)` throws for d outside [Long/MIN_VALUE, Long/MAX_VALUE]
+    (-9.223_372_036_854_776e18..9.223_372_036_854_776e18)
+        .contains(&f)
+        .then(|| f.trunc() as i64)
+}
+
+/// The instant `ms` milliseconds after the epoch as timestamptz input text
+/// (exact at any magnitude, unlike `to_timestamp(double)`). Postgres refuses
+/// an instant past its range with `datetime-field-overflow`, as it does
+/// legacy's.
+fn epoch_millis_sql_text(ms: i64) -> String {
+    crate::legacy_dates::LegacyInstant {
+        secs: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as u32,
+    }
+    .sql_text()
+}
+
 /// Push SQL for a date/number/boolean/string extract-value expression of `v`.
 fn push_typed_value(qb: &mut QueryBuilder<Postgres>, t: CheckedDataType, v: &Value) {
     match t {
         CheckedDataType::Number => {
-            qb.push_bind(v.as_f64().unwrap_or(0.0));
+            qb.push_bind(number_f64(v));
         }
         CheckedDataType::Boolean => {
             qb.push_bind(v.as_bool().unwrap_or(false));
@@ -962,9 +1058,9 @@ fn push_typed_value(qb: &mut QueryBuilder<Postgres>, t: CheckedDataType, v: &Val
         }
         CheckedDataType::Date => match v {
             Value::Number(n) => {
-                qb.push("to_timestamp(");
-                qb.push_bind(n.as_f64().unwrap_or(0.0));
-                qb.push(" / 1000.0)");
+                qb.push("(");
+                qb.push_bind(epoch_millis_sql_text(epoch_millis(n).unwrap_or(0)));
+                qb.push(")::timestamptz");
             }
             _ => {
                 let s = v.as_str().unwrap_or("");
@@ -990,11 +1086,7 @@ fn push_typed_any(
     match t {
         CheckedDataType::Number => {
             qb.push(format!("{lhs} = ANY("));
-            qb.push_bind(
-                vals.iter()
-                    .map(|v| v.as_f64().unwrap_or(0.0))
-                    .collect::<Vec<f64>>(),
-            );
+            qb.push_bind(vals.iter().map(|v| number_f64(v)).collect::<Vec<f64>>());
             qb.push("::float8[])");
         }
         CheckedDataType::Boolean => {
@@ -1016,33 +1108,20 @@ fn push_typed_any(
             qb.push("::text[])");
         }
         CheckedDataType::Date => {
-            let millis: Vec<f64> = vals.iter().filter_map(|v| v.as_f64()).collect();
+            // numbers and strings alike as exact timestamptz text
             let texts: Vec<String> = vals
                 .iter()
-                .filter(|v| !v.is_number())
-                .map(|v| {
-                    let s = v.as_str().unwrap_or("");
-                    date_sql_text(s).unwrap_or_else(|| s.to_string())
+                .map(|v| match v {
+                    Value::Number(n) => epoch_millis_sql_text(epoch_millis(n).unwrap_or(0)),
+                    _ => {
+                        let s = v.as_str().unwrap_or("");
+                        date_sql_text(s).unwrap_or_else(|| s.to_string())
+                    }
                 })
                 .collect();
-            let has_millis = !millis.is_empty();
-            qb.push("(");
-            if has_millis {
-                qb.push(format!(
-                    "{lhs} = ANY(ARRAY(SELECT to_timestamp(x / 1000.0) FROM unnest("
-                ));
-                qb.push_bind(millis);
-                qb.push("::float8[]) x))");
-            }
-            if !texts.is_empty() {
-                if has_millis {
-                    qb.push(" OR ");
-                }
-                qb.push(format!("{lhs} = ANY("));
-                qb.push_bind(texts);
-                qb.push("::text[]::timestamptz[])");
-            }
-            qb.push(")");
+            qb.push(format!("{lhs} = ANY("));
+            qb.push_bind(texts);
+            qb.push("::text[]::timestamptz[])");
         }
     }
     qb.push(format!(
@@ -1590,6 +1669,19 @@ impl<'a> SqlCtx<'a> {
                 };
                 let v = coerce_typed(self, attr, t, v, where_op, Some(where_op))?;
                 base(qb, false);
+                if t == CheckedDataType::String {
+                    // legacy data-type-comparison (datalog.clj:608-627) has no
+                    // extract function for a string comparator: it compares
+                    // the jsonb value itself, `value <op> '"x"'::jsonb`, where
+                    // a stored null sorts below every string, so `$lt` /
+                    // `$lte` match the attr's null rows too (the order's
+                    // nulls-first)
+                    qb.push(format!("{alias}.value {op} to_jsonb("));
+                    qb.push_bind(v.as_str().unwrap_or("").to_string());
+                    qb.push("::text)");
+                    close_tie(qb, tie);
+                    return Ok(());
+                }
                 qb.push(format!("{}({}.value) {} ", extract_fn(t), alias, op));
                 push_typed_value(qb, t, &v);
                 qb.push(format!(
@@ -2132,7 +2224,7 @@ async fn run_top_form(
         let forward = is_after;
         push_cursor_filter(
             &mut qb, sort_col, ent_col, by_created, order_type, cursor, order.dir, forward,
-            inclusive,
+            inclusive, false,
         )?;
     }
 
@@ -2364,6 +2456,7 @@ fn push_cursor_filter(
     display_dir: Dir,
     forward: bool,
     inclusive: bool,
+    from_row: bool,
 ) -> Result<()> {
     // forward means "rows after the cursor in display order".
     // Display order: asc => bigger later, nulls first; desc => smaller later, nulls last.
@@ -2391,9 +2484,9 @@ fn push_cursor_filter(
         }
     } else {
         qb.push(format!("({sort_col} {cmp} "));
-        push_cursor_value(qb, by_created, order_type, cursor)?;
+        push_cursor_value(qb, by_created, order_type, cursor, from_row)?;
         qb.push(format!(") OR ({sort_col} = "));
-        push_cursor_value(qb, by_created, order_type, cursor)?;
+        push_cursor_value(qb, by_created, order_type, cursor, from_row)?;
         qb.push(format!(" AND {ent_col} {e_cmp} "));
         qb.push_bind(cursor.e.unwrap_or_default());
         qb.push(")");
@@ -2408,17 +2501,33 @@ fn push_cursor_filter(
     Ok(())
 }
 
+/// A cursor's order value as SQL. A client's cursor is read as legacy reads
+/// it (`parse-date-value` for a date: the exact instant). A page row's own
+/// cursor (`from_row`, the has-next / has-previous checks) is its stored
+/// value through the same extract function as every other row, as legacy's
+/// in-SQL check compares the row's column (datalog.clj: a keyword
+/// cursor-val gets `[order-col-value-fn cursor-val]`): a stored number date
+/// reads through `to_timestamp(double / 1000)`, which can land past the
+/// exact millisecond (8640000000000001 reads as ...00.001024), and the row
+/// must not count as beyond itself.
 fn push_cursor_value(
     qb: &mut QueryBuilder<Postgres>,
     by_created: bool,
     order_type: Option<CheckedDataType>,
     cursor: &Cursor,
+    from_row: bool,
 ) -> Result<()> {
     if by_created {
         qb.push_bind(cursor.t.unwrap_or(0));
         return Ok(());
     }
     let t = order_type.unwrap();
+    if from_row {
+        qb.push(format!("{}(", extract_fn(t)));
+        qb.push_bind(cursor.v.clone());
+        qb.push("::jsonb)");
+        return Ok(());
+    }
     push_typed_value(qb, t, &cursor.v);
     Ok(())
 }
@@ -2470,6 +2579,7 @@ async fn cursor_row_exists(
     };
     push_cursor_filter(
         &mut qb, sort_col, ent_col, by_created, order_type, &cursor, order.dir, forward, false,
+        true,
     )?;
     qb.push(" LIMIT 1");
     let row = qb.build().fetch_optional(&mut *conn).await?;
@@ -3231,5 +3341,61 @@ mod in_order_tests {
             legacy_in_order(&[json!(true), json!("2024-13-45"), json!(true)]),
             vec![json!(true), json!("2024-13-45")]
         );
+    }
+}
+
+#[cfg(test)]
+mod date_millis_tests {
+    use super::{epoch_millis, epoch_millis_sql_text};
+    use serde_json::Number;
+
+    fn num(text: &str) -> Number {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn where_numbers_are_long_millis_like_legacy() {
+        assert_eq!(epoch_millis(&num("1718445600000")), Some(1718445600000));
+        // a double truncates toward zero
+        assert_eq!(epoch_millis(&num("1.5")), Some(1));
+        assert_eq!(epoch_millis(&num("-0.5")), Some(0));
+        assert_eq!(epoch_millis(&num("1e3")), Some(1000));
+        assert_eq!(epoch_millis(&num("9223372036854775807")), Some(i64::MAX));
+        // past the long range: refused (legacy's validation error)
+        assert_eq!(epoch_millis(&num("9223372036854775808")), None);
+        assert_eq!(epoch_millis(&num("100000000000000000000")), None);
+        assert_eq!(epoch_millis(&num("1e19")), None);
+    }
+
+    #[test]
+    fn millis_print_as_exact_timestamps() {
+        assert_eq!(epoch_millis_sql_text(0), "1970-01-01 00:00:00.000000000+00");
+        assert_eq!(
+            epoch_millis_sql_text(-1),
+            "1969-12-31 23:59:59.999000000+00"
+        );
+        assert_eq!(
+            epoch_millis_sql_text(253402300799999),
+            "9999-12-31 23:59:59.999000000+00"
+        );
+        assert_eq!(
+            epoch_millis_sql_text(8640000000000000),
+            "275760-09-13 00:00:00.000000000+00"
+        );
+        assert_eq!(
+            epoch_millis_sql_text(-62135596800000),
+            "0001-01-01 00:00:00.000000000+00"
+        );
+        assert_eq!(
+            epoch_millis_sql_text(-62135596800001),
+            "0001-12-31 23:59:59.999000000+00 BC"
+        );
+        assert_eq!(
+            epoch_millis_sql_text(1718445600123),
+            "2024-06-15 10:00:00.123000000+00"
+        );
+        // the extremes print (Postgres then refuses them as out of range)
+        assert!(epoch_millis_sql_text(i64::MAX).starts_with("292278994-08-17"));
+        assert!(epoch_millis_sql_text(i64::MIN).ends_with(" BC"));
     }
 }

@@ -1030,6 +1030,98 @@ async fn system_catalog_writes_blocked() {
     assert_eq!(err.error_type, "validation-failed");
 }
 
+/// Two txs write the first values of a fresh attr at once. Each one's
+/// triple insert holds `KEY SHARE` on the attr row (the foreign key) before
+/// it records the inferred type; that step used to lock the row `FOR
+/// UPDATE`, which conflicts with the other tx's `KEY SHARE`, so the two
+/// deadlocked (value-edge battery: concurrent first writes to `vedgex.any`
+/// went through deadlock retries for seconds). The lock is now `NO KEY
+/// UPDATE`: A finishes while B holds its share lock, B waits for A only.
+#[tokio::test]
+async fn concurrent_first_writes_to_a_fresh_attr_do_not_deadlock() {
+    use instant_core::tx::{self, TxOptions};
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (id_attr, any) = (Uuid::new_v4(), Uuid::new_v4());
+    transact_json(
+        &pool,
+        app,
+        json!([
+            ["add-attr", {"id": id_attr, "forward-identity": [Uuid::new_v4(), "fresh", "id"],
+              "value-type": "blob", "cardinality": "one", "unique?": true, "index?": true}],
+            ["add-attr", {"id": any, "forward-identity": [Uuid::new_v4(), "fresh", "any"],
+              "value-type": "blob", "cardinality": "one", "unique?": false, "index?": false}]
+        ]),
+    )
+    .await
+    .unwrap();
+    let steps = |v: Value| {
+        let e = Uuid::new_v4();
+        tx::parse_tx_steps(&json!([
+            ["add-triple", e, id_attr, e],
+            ["add-triple", e, any, v]
+        ]))
+        .unwrap()
+    };
+    let key_share = "SELECT 1 FROM attrs WHERE id = $1 FOR KEY SHARE";
+
+    let mut attrs_a = attrs_of(&pool, app).await;
+    let mut a = pool.begin().await.unwrap();
+    sqlx::query(key_share)
+        .bind(any)
+        .execute(&mut *a)
+        .await
+        .unwrap();
+
+    // B holds its share lock, then transacts once A has finished
+    let pool_b = pool.clone();
+    let steps_b = steps(json!("b"));
+    let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let b = tokio::spawn(async move {
+        let mut attrs = attrs_of(&pool_b, app).await;
+        let mut tx_b = pool_b.begin().await.unwrap();
+        let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx_b)
+            .await
+            .unwrap();
+        sqlx::query(key_share)
+            .bind(any)
+            .execute(&mut *tx_b)
+            .await
+            .unwrap();
+        locked_tx.send(()).unwrap();
+        go_rx.await.unwrap();
+        pid_tx.send(pid).unwrap();
+        let r = tx::transact(&mut tx_b, app, &mut attrs, steps_b, &TxOptions::default()).await;
+        if r.is_ok() {
+            tx_b.commit().await.unwrap();
+        }
+        r.map(|_| ())
+    });
+    locked_rx.await.unwrap();
+    // A's inferred-types lock must not wait for B's share lock
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tx::transact(
+            &mut a,
+            app,
+            &mut attrs_a,
+            steps(json!("a")),
+            &TxOptions::default(),
+        ),
+    )
+    .await
+    .expect("A's transact waited on B's KEY SHARE lock")
+    .unwrap();
+    go_tx.send(()).unwrap();
+    wait_until_blocked(&pool, pid_rx.await.unwrap()).await;
+    a.commit().await.unwrap();
+    b.await.unwrap().expect("B's transact commits after A");
+    assert_eq!(inferred_types_of(&pool, app, any).await, Some(2), "string");
+}
+
 async fn inferred_types_of(pool: &sqlx::PgPool, app: Uuid, attr: Uuid) -> Option<u32> {
     attrs_of(pool, app).await.get(&attr).unwrap().inferred_types
 }

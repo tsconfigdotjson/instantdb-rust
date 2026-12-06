@@ -1,9 +1,12 @@
 pub mod attr;
 pub mod cel_eval;
 pub mod cel_ext;
+pub mod client_json;
 pub mod error;
 pub mod instaql;
+pub mod legacy_dates;
 pub mod perms;
+pub mod pg_conditions;
 pub mod schema;
 pub mod system_catalog;
 pub mod topics;

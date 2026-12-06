@@ -540,6 +540,40 @@ pub struct ResolvedTriple {
     pub value: Value,
 }
 
+/// A `number` attr's value past the double range (`1e400`): its index
+/// expression (`triples_extract_number_value`, a double) cannot hold it.
+/// Legacy reads such a token as a Java Infinity, writes it as the string
+/// "Infinity" and refuses that with the `valid_value_data_type` error
+/// ("... the provided value type is string"); this answers with the same
+/// error shape (docs/PARITY.md), naming what is wrong with the value.
+fn past_double_range_error(t: &ResolvedTriple) -> Option<InstantError> {
+    if t.attr.checked_data_type != Some(crate::attr::CheckedDataType::Number) {
+        return None;
+    }
+    let Value::Number(n) = &t.value else {
+        return None;
+    };
+    if n.as_f64().is_some_and(f64::is_finite) {
+        return None;
+    }
+    Some(InstantError::new(
+        "validation-failed",
+        400,
+        format!(
+            "Invalid value type for {}.{}. Value must be a number but the provided value is outside the range of a double.",
+            t.attr.etype, t.attr.label
+        ),
+        Some(json!({
+            "namespace": t.attr.etype,
+            "attribute": t.attr.label,
+            "value": t.value,
+            "checked-data-type": "number",
+            "attr-id": t.attr.id,
+            "entity-id": t.entity_id,
+        })),
+    ))
+}
+
 /// Parallel columns for a multi-row triple insert (UNNEST binding).
 struct InsertCols {
     entity_ids: Vec<Uuid>,
@@ -606,6 +640,11 @@ pub async fn insert_triples(
     attrs: &AttrMap,
     triples: &[ResolvedTriple],
 ) -> Result<InsertResult> {
+    for t in triples {
+        if let Some(e) = past_double_range_error(t) {
+            return Err(e);
+        }
+    }
     let mut created: HashSet<Uuid> = HashSet::new();
     let mut changed: HashSet<Uuid> = HashSet::new();
     let mut written: Vec<(Uuid, Uuid)> = vec![];

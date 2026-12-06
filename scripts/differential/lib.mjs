@@ -255,7 +255,11 @@ export function firstFrameAfter(frames, from, pred) {
 // `headers` (Origin, X-Forwarded-For) ride on the upgrade request like a
 // browser's would; both servers read them into request.origin / request.ip
 // for rule evaluation (node's WebSocket accepts them as an undici option).
-export function connect(serverUrl, appId, name, headers) {
+// With `keepRaw`, every frame carries its websocket message text under
+// RAW_FRAME ({text, idx}: idx is its index in a batched array, -1 when the
+// message is the frame itself), for wire-level checks (value-edges.mjs).
+export const RAW_FRAME = Symbol("raw-frame");
+export function connect(serverUrl, appId, name, headers, { keepRaw = false } = {}) {
   noteHttp("GET", `${serverUrl}/runtime/session`);
   const ws = new WebSocket(
     `${serverUrl.replace(/^http/, "ws")}/runtime/session?app_id=${appId}`,
@@ -267,7 +271,10 @@ export function connect(serverUrl, appId, name, headers) {
   let lastFrameAt = Date.now();
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    for (const m of Array.isArray(msg) ? msg : [msg]) {
+    for (const [idx, m] of (Array.isArray(msg) ? msg : [msg]).entries()) {
+      if (keepRaw && m !== null && typeof m === "object") {
+        Object.defineProperty(m, RAW_FRAME, { value: { text: e.data, idx: Array.isArray(msg) ? idx : -1 } });
+      }
       frames.push(m);
       noteWsFrame(m);
       lastFrameAt = Date.now();

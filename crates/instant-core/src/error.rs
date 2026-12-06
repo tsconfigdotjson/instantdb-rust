@@ -165,6 +165,22 @@ impl InstantError {
         InstantError::new("timeout", 429, "The query took too long to complete.", None)
     }
 
+    /// Legacy psql-throw! :untranslatable-character (util/exception.clj:
+    /// 743-751) for a `\u0000` Postgres text cannot hold: a client input
+    /// error, also when the value is a query's comparison bound.
+    pub fn null_bytes(table: Option<&str>, constraint: Option<&str>) -> Self {
+        Self::new(
+            "validation-failed",
+            400,
+            "A value in the transaction contains null bytes, which cannot be stored.",
+            Some(json!({
+                "table": table,
+                "condition": "untranslatable-character",
+                "constraint": constraint,
+            })),
+        )
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new("internal-error", 500, message, None)
     }
@@ -245,11 +261,30 @@ impl From<sqlx::Error> for InstantError {
                 }
                 return InstantError::sql_raise(raised);
             }
-            // legacy default-psql-throw! (util/exception.clj:616-621): a
-            // lock conflict is a 500 `sql-exception` named for its condition.
-            // Transact retries these (service::run_transact), so a client
-            // only sees one once the retries run out.
-            if let Some(condition) = tx_conflict_condition(db.code().as_deref()) {
+            // legacy psql-throw! :untranslatable-character
+            // (util/exception.clj:743-751): a string Postgres text cannot
+            // hold (`\u0000` in a jsonb value) is the client's input error
+            if db.code().as_deref() == Some("22P05") {
+                let detail = db
+                    .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                    .and_then(|d| d.detail())
+                    .unwrap_or_default();
+                let mut e = InstantError::null_bytes(db.table(), db.constraint());
+                if !detail.contains("\\u0000") {
+                    e.message =
+                        "A value in the transaction contains characters that cannot be stored."
+                            .into();
+                }
+                return e;
+            }
+            // legacy default-psql-throw! (util/exception.clj:616-621): any
+            // other database error is a 500 `sql-exception` named for its
+            // condition (a LIKE pattern ending in `\`, a timestamp out of
+            // range, ...). A lock conflict is one too; transact retries
+            // those (service::run_transact), so a client only sees one once
+            // the retries run out.
+            if let Some(state) = db.code() {
+                let condition = crate::pg_conditions::condition(&state);
                 return InstantError::new(
                     "sql-exception",
                     500,
@@ -263,15 +298,6 @@ impl From<sqlx::Error> for InstantError {
             }
         }
         InstantError::internal(format!("database error: {e}"))
-    }
-}
-
-/// legacy pgerrors.clj class 40 condition names for the retryable states
-fn tx_conflict_condition(code: Option<&str>) -> Option<&'static str> {
-    match code {
-        Some("40P01") => Some("deadlock-detected"),
-        Some("40001") => Some("serialization-failure"),
-        _ => None,
     }
 }
 
@@ -298,5 +324,19 @@ mod tests {
             InstantError::record_not_unique_table(None).message,
             "Record not unique: unknown"
         );
+    }
+
+    #[test]
+    fn database_errors_take_legacy_condition_names() {
+        use crate::pg_conditions::condition;
+        // the retryable ones service::run_transact looks for
+        assert_eq!(condition("40P01"), "deadlock-detected");
+        assert_eq!(condition("40001"), "serialization-failure");
+        // value-edge errors the differential fuzz pins against legacy
+        assert_eq!(condition("22025"), "invalid-escape-sequence");
+        assert_eq!(condition("22008"), "datetime-field-overflow");
+        assert_eq!(condition("22021"), "character-not-in-repertoire");
+        assert_eq!(condition("22P05"), "untranslatable-character");
+        assert_eq!(condition("ZZZZZ"), "unknown");
     }
 }

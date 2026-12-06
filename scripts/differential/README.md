@@ -367,6 +367,51 @@ everything and checks coverage itself, as before.
   adds a few dozen HTTP round trips and at most two short SSE page walks per
   seed; the fuzz layer still plans one run per seed, so `legs.sh inventory`
   and the CI matrix do not change.
+  **Value-edge battery** (`value-edges.mjs`, after the main script on every
+  seed, on its own `vedge` / `vedgex` namespaces and its own PRNG stream, so
+  the main script's trajectory is untouched): extreme values written and read
+  through the socket (transact, add-query, the settled state of four live
+  subscriptions, cursor page walks over every typed order) and through
+  `/admin/transact` / `/admin/query`, compared **at the wire level**. Every
+  frame and HTTP body is re-parsed with each number's source text (JSON.parse
+  source access), so integer tokens compare exactly (2^64 + 1, 30-digit
+  integers), float tokens compare as the double a client reads (`4.9E-324`
+  and `5e-324` are one value) and integer vs float token kind is compared too
+  (`5` vs `5.0`, what a Python / Go / Java client decodes); strings compare by
+  code unit and json objects by member order (up to 8 members; past 8 by
+  key set and values, since legacy's hash-map iteration order is not
+  reproduced, docs/PARITY.md). Pools: numbers (`-0`, `0.1 +
+  0.2`, 1e-7 / 1e21 boundaries, 2^53 +- 1, 2^63 +- 1, MAX_VALUE, subnormals,
+  `5.0`, `1E2`, `1e-400`, 36-digit decimals, raw-only tokens spliced into
+  the frame text), strings (empty, 5000 chars, controls, NUL, lone and paired
+  surrogates, combining marks, RTL, ZWJ emoji, number / date / uuid-like
+  text), `$like` / `$ilike` patterns with `%` `_` `\` and non-ASCII folding,
+  dates (epoch extremes, fractional epoch ms, ISO offsets / fractions /
+  extended years, the strings legacy's java.time parsers accept or refuse),
+  json shapes (deep nesting, duplicate keys, 10 / 20-key objects, null vs
+  missing), booleans / nulls typed and untyped, unique lookups by edge
+  values, and inputs a JSON reader may refuse (lone surrogates, nesting past
+  128 / 1000 levels, `+-1e400`), each on a fresh connection. The fixed
+  per-value probes are split into 8 slices and a seed runs slice `seed % 8`
+  (the PR seed list covers all eight; `VEDGE_SLICES=1` runs every slice), so
+  a seed adds a few hundred probes. Each settled subscription must equal a
+  fresh query of it and the same page asked one row longer (a query no
+  session asked before, so no server cache can answer it). Named
+  exceptions (`VALUE_EXCEPTIONS`, docs/PARITY.md) cover only the deliberate
+  divergences: nesting past 128 levels, a typed number past the double
+  range, the hostile namespace's kept / refused values, legacy's 500 on an
+  admin date order or a page cursor over a stored date its parser can't
+  read, pre-1582 date bounds and page cursors (legacy's Julian-calendar
+  Timestamp binding), a `now` page cursor or admin order (legacy's JVM
+  clock), a date `$in` holding a year outside 1-9999 (legacy's array
+  encoding), a boolean date bound (legacy's crash), the coerced-query hint
+  form, an unknown where operator, legacy's
+  hash-order tie between `0` and `0.0` in an admin order, a legacy
+  subscription page its shared query cache left stale (only when legacy's
+  uncached page agrees with rust), and a legacy live result that differs
+  from legacy's own fresh read (only when rust's session equals that read);
+  a fixed-probe exception that stops firing fails the seed, counted only on
+  a seed whose slice holds its probe.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
   runs twenty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,

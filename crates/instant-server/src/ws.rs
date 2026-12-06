@@ -132,8 +132,26 @@ async fn session_loop(
     while let Some(Ok(msg)) = ws_rx.next().await {
         match msg {
             Message::Text(text) => {
-                let parsed: Value = match serde_json::from_str(&text) {
+                // numbers and lone surrogates read like legacy's Jackson
+                // reader (instant_core::client_json)
+                let parsed: Value = match instant_core::client_json::parse_client_json(&text) {
                     Ok(v) => v,
+                    Err(e) if instant_core::client_json::is_recursion_limit(&e) => {
+                        // nested past serde_json's 128 levels (legacy reads up
+                        // to Jackson's 1000; docs/PARITY.md): answer the event
+                        // instead of leaving the client waiting
+                        let original = instant_core::client_json::envelope_of_unreadable(&text);
+                        session.send(err_msg(
+                            &original,
+                            &InstantError::new(
+                                "validation-failed",
+                                400,
+                                "The message is nested too deeply to read (JSON nesting is limited to 128 levels).",
+                                None,
+                            ),
+                        ));
+                        continue;
+                    }
                     Err(_) => continue,
                 };
                 crate::metrics::METRICS.ws_messages_received_total.inc();

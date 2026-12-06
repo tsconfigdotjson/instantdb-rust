@@ -530,12 +530,18 @@ pub async fn record_inferred_types(
     // Concurrent first writes to the same attrs would otherwise lock their
     // rows in hash order and can deadlock (issue #53; legacy's
     // insert-attr-inferred-types-cte has the same race), so lock them in id
-    // order first.
-    sqlx::query("SELECT 1 FROM attrs WHERE app_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(app_id)
-        .bind(&ids)
-        .execute(&mut *conn)
-        .await?;
+    // order first. `NO KEY UPDATE`, the lock the UPDATE below takes: the
+    // tx's triple inserts already hold `KEY SHARE` on these rows (the
+    // triples -> attrs foreign key), and `FOR UPDATE` conflicts with that,
+    // so two txs writing a fresh attr each waited for the other's insert
+    // (the value-edge battery's concurrent writes, deadlock retries > 4s).
+    sqlx::query(
+        "SELECT 1 FROM attrs WHERE app_id = $1 AND id = ANY($2) ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(app_id)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
     let rows = sqlx::query(
         r#"
         UPDATE attrs

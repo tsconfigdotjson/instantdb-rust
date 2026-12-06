@@ -55,6 +55,19 @@ pub(crate) async fn guard(req: Request, next: Next, limit: usize) -> Response {
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded").into_response(),
     };
+    // numbers and lone surrogates read like legacy's Jackson reader
+    // (instant_core::client_json); the body is rewritten only when that
+    // changes the value, so routes that sign or hash the raw body see it
+    // byte for byte otherwise
+    let bytes = match std::str::from_utf8(&bytes)
+        .ok()
+        .map(instant_core::client_json::parse_client_json_tracked)
+    {
+        Some(Ok((v, true))) => {
+            axum::body::Bytes::from(serde_json::to_vec(&v).expect("a Value serializes"))
+        }
+        _ => bytes,
+    };
     if !body_parses(&bytes) {
         return (
             StatusCode::BAD_REQUEST,
