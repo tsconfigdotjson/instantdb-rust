@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use cel::extractors::{Arguments, This};
 use cel::{ExecutionError, Value};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 
 type R = std::result::Result<Value, ExecutionError>;
 
@@ -238,96 +238,10 @@ fn extreme(name: &str, args: &[Value], greatest: bool) -> R {
 }
 
 /// Legacy `triple-model/parse-date-value` for strings (db/model/triple.clj
-/// :1590-1642): ISO zoned / local date-time / local date, a handful of
-/// human formats, a JSON-quoted date string, and a trimmed retry.
+/// :1590-1642), ported in [`crate::legacy_dates`]; the instant in UTC, None
+/// when legacy can't read the string or chrono can't hold the instant.
 pub fn parse_date_string(raw: &str) -> Option<DateTime<FixedOffset>> {
-    fn try_formats(s: &str) -> Option<DateTime<FixedOffset>> {
-        if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-            return Some(t);
-        }
-        // zoned without the `T` / with a space, or offsets like `-08`
-        for f in [
-            "%Y-%m-%dT%H:%M:%S%.f%:z",
-            "%Y-%m-%dT%H:%M:%S%:z",
-            "%Y-%m-%dT%H:%M:%S%.f%z",
-            "%Y-%m-%dT%H:%M:%S%z",
-            "%Y-%m-%d %H:%M:%S%.f%:z",
-            "%Y-%m-%d %H:%M:%S%:z",
-            "%Y-%m-%d %H:%M:%S%.f%z",
-            "%Y-%m-%d %H:%M:%S%z",
-            "%Y-%m-%dT%H:%M:%S%.f%#z",
-            "%Y-%m-%dT%H:%M:%S%#z",
-            "%Y-%m-%d %H:%M:%S%.f%#z",
-            "%Y-%m-%d %H:%M:%S%#z",
-        ] {
-            if let Ok(t) = DateTime::parse_from_str(s, f) {
-                return Some(t);
-            }
-        }
-        if let Ok(t) = DateTime::parse_from_rfc2822(s) {
-            return Some(t);
-        }
-        // local date-times read as UTC
-        for f in [
-            "%Y-%m-%dT%H:%M:%S%.f",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%d %H:%M:%S%.f",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%dT%H:%M",
-            "%Y-%m-%d %H:%M",
-            // `Date.toLocaleString()` in en-US (legacy "M/d/yyyy, h:mm:ss a")
-            "%m/%d/%Y, %I:%M:%S %p",
-        ] {
-            if let Ok(t) = NaiveDateTime::parse_from_str(s, f) {
-                return Some(Utc.from_utc_datetime(&t).fixed_offset());
-            }
-        }
-        // `Z`-suffixed local date-time without seconds precision handled above;
-        // trailing `Z` on a date-time chrono's rfc3339 already accepts.
-        for f in [
-            "%Y-%m-%d",
-            "%m-%d-%Y",
-            "%m/%d/%Y",
-            "%a %b %d %Y",
-            "%b %d %Y",
-            "%B %d %Y",
-        ] {
-            if let Ok(d) = NaiveDate::parse_from_str(s, f) {
-                let t = d.and_hms_opt(0, 0, 0)?;
-                return Some(Utc.from_utc_datetime(&t).fixed_offset());
-            }
-        }
-        // `Date.toString()`: "Tue Jan 02 2024 10:20:30 GMT+0000 (Coordinated Universal Time)"
-        if let Some(idx) = s.find(" GMT") {
-            let head = &s[..idx];
-            let tail = &s[idx + 4..];
-            let off: String = tail
-                .chars()
-                .take_while(|c| *c == '+' || *c == '-' || c.is_ascii_digit())
-                .collect();
-            let candidate = format!("{head} {off}");
-            if let Ok(t) = DateTime::parse_from_str(&candidate, "%a %b %d %Y %H:%M:%S %z") {
-                return Some(t);
-            }
-        }
-        None
-    }
-    if let Some(t) = try_formats(raw) {
-        return Some(t);
-    }
-    // JSON-encoded string: "\"2025-01-02T00:00:00-08\""
-    if let Ok(serde_json::Value::String(inner)) = serde_json::from_str::<serde_json::Value>(raw) {
-        if let Some(t) = try_formats(&inner) {
-            return Some(t);
-        }
-    }
-    let trimmed = raw.trim();
-    if trimmed != raw {
-        if let Some(t) = try_formats(trimmed) {
-            return Some(t);
-        }
-    }
-    None
+    crate::legacy_dates::parse_legacy_date(raw)?.to_datetime()
 }
 
 fn millis_to_timestamp(ms: i64) -> Option<DateTime<FixedOffset>> {

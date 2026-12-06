@@ -455,17 +455,15 @@ fn sort_entities(
             Some(instant_core::attr::CheckedDataType::Number)
                 if av.is_number() && bv.is_number() =>
             {
-                av.as_f64()
-                    .unwrap_or(0.0)
-                    .partial_cmp(&bv.as_f64().unwrap_or(0.0))
-                    .unwrap_or(Ordering::Equal)
+                cmp_numbers(av, bv)
             }
             Some(instant_core::attr::CheckedDataType::String)
                 if av.is_string() && bv.is_string() =>
             {
-                av.as_str()
-                    .unwrap_or_default()
-                    .cmp(bv.as_str().unwrap_or_default())
+                java_str_cmp(
+                    av.as_str().unwrap_or_default(),
+                    bv.as_str().unwrap_or_default(),
+                )
             }
             Some(instant_core::attr::CheckedDataType::Boolean)
                 if av.is_boolean() && bv.is_boolean() =>
@@ -474,19 +472,12 @@ fn sort_entities(
                     .unwrap_or(false)
                     .cmp(&bv.as_bool().unwrap_or(false))
             }
-            Some(instant_core::attr::CheckedDataType::Date) if !av.is_null() && !bv.is_null() => {
-                fn instant(v: &Value) -> Option<i64> {
-                    match v {
-                        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-                        Value::String(s) => instant_core::cel_ext::parse_date_string(s)
-                            .map(|t| t.timestamp_millis()),
-                        _ => None,
-                    }
-                }
-                match (instant(av), instant(bv)) {
-                    (Some(x), Some(y)) => x.cmp(&y),
-                    _ => cmp_json(av, bv),
-                }
+            // legacy sorts the parsed instants (parse-date-value, nil
+            // first). A sort key per value keeps this a total order even
+            // when a stored string does not parse here (legacy answers that
+            // query with a 500): those sort last, by text.
+            Some(instant_core::attr::CheckedDataType::Date) => {
+                date_sort_key(av).cmp(&date_sort_key(bv))
             }
             _ => cmp_json(av, bv),
         }
@@ -501,17 +492,112 @@ fn sort_entities(
     });
 }
 
+/// `String.compareTo`: UTF-16 code units, so U+FFFF sorts after an astral
+/// character like 😀 (a surrogate pair), unlike UTF-8 byte order.
+fn java_str_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// Two JSON numbers by their exact decimal value. Legacy compares the
+/// Long / BigInteger / Double it read with `clojure.core/compare`: exactly
+/// between integers, as doubles when one side is a double, so `0` and `0.0`
+/// tie (and fall to the id tie-break). The doubles legacy reads back are
+/// non-integral or below 1e7 (larger ones come back from Postgres as
+/// integers, numeric scale 0), where the exact order is the same; unlike
+/// mixed double / exact comparison it is a total order, which `sort_by`
+/// needs.
+fn cmp_numbers(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => cmp_decimal_text(&x.to_string(), &y.to_string()),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// (negative, significant digits without leading / trailing zeros, decimal
+/// exponent of the first digit) of a JSON number's text; None for zero.
+fn decimal_parts(text: &str) -> Option<(bool, String, i64)> {
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(i) => (&rest[..i], rest[i + 1..].parse::<i64>().unwrap_or(0)),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int}{frac}");
+    let lead = all.len() - all.trim_start_matches('0').len();
+    let digits = all.trim_matches('0');
+    if digits.is_empty() {
+        return None;
+    }
+    // position of the first significant digit relative to the point
+    let first = int.len() as i64 - lead as i64 + exp;
+    Some((neg, digits.to_string(), first))
+}
+
+fn cmp_decimal_text(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    let sign = |p: &Option<(bool, String, i64)>| match p {
+        None => 0,
+        Some((true, ..)) => -1,
+        Some((false, ..)) => 1,
+    };
+    let (pa, pb) = (decimal_parts(a), decimal_parts(b));
+    match sign(&pa).cmp(&sign(&pb)) {
+        Equal => {}
+        o => return o,
+    }
+    let (Some((neg, da, ea)), Some((_, db, eb))) = (pa, pb) else {
+        return Equal;
+    };
+    let magnitude = ea.cmp(&eb).then_with(|| da.as_bytes().cmp(db.as_bytes()));
+    if neg {
+        magnitude.reverse()
+    } else {
+        magnitude
+    }
+}
+
+/// (rank, instant ms, text): nil, then parsed instants, then the strings
+/// that do not parse here. Legacy's special date strings
+/// (triple.clj special-str->instant) parse to its instants.
+fn date_sort_key(v: &Value) -> (u8, i128, String) {
+    let now = || chrono::Utc::now().timestamp_millis();
+    let day = 86_400_000i64;
+    let ms = match v {
+        Value::Null => return (0, 0, String::new()),
+        Value::Number(n) => n.as_i64().map(i128::from).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.trunc() as i128)
+        }),
+        Value::String(s) => match s.as_str() {
+            "epoch" => Some(0),
+            "infinity" => Some(9_223_372_036_825_200_000),
+            "-infinity" => Some(-9_223_372_036_832_400_000),
+            "now" => Some(i128::from(now())),
+            "today" => Some(i128::from(now().div_euclid(day) * day)),
+            "tomorrow" => Some(i128::from((now() + day).div_euclid(day) * day)),
+            "yesterday" => Some(i128::from((now() - day).div_euclid(day) * day)),
+            _ => instant_core::legacy_dates::parse_legacy_date(s).map(|t| t.millis()),
+        },
+        _ => None,
+    };
+    match ms {
+        Some(ms) => (1, ms, String::new()),
+        None => (2, 0, v.to_string()),
+    }
+}
+
 fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
-        (Value::Number(x), Value::Number(y)) => x
-            .as_f64()
-            .partial_cmp(&y.as_f64())
-            .unwrap_or(Ordering::Equal),
-        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Number(_), Value::Number(_)) => cmp_numbers(a, b),
+        (Value::String(x), Value::String(y)) => java_str_cmp(x, y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         _ => a.to_string().cmp(&b.to_string()),
     }
@@ -2874,5 +2960,83 @@ mod link_value_tests {
         assert_eq!(link_targets(&fx, p, json!({"name": "t0"})), want);
         assert_eq!(link_targets(&fx, p, json!([["name", "t0"]])), want);
         assert_eq!(link_targets(&fx, p, json!("lookup__name__\"t0\"")), want);
+    }
+}
+
+#[cfg(test)]
+mod sort_order_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn num(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn numbers_sort_in_a_total_order() {
+        // 2^53 + 1 and 2^53 are one double: the exact integers break the tie
+        // (an exact-then-double mix is not transitive, and sort panics on it)
+        let mut v = [
+            num("9007199254740993"),
+            num("9007199254740992.0"),
+            num("9007199254740992"),
+            num("1e400"),
+            num("-1e400"),
+            num("-0.0"),
+            num("0"),
+        ];
+        v.sort_by(cmp_json);
+        let texts: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+        assert_eq!(texts[0], "-1e400");
+        assert_eq!(texts[6], "1e400");
+        assert_eq!(
+            &texts[3..6],
+            ["9007199254740992.0", "9007199254740992", "9007199254740993"]
+        );
+    }
+
+    #[test]
+    fn numbers_compare_by_exact_value_so_equal_values_tie() {
+        // legacy's compare: 0 and 0.0 are equal, the id tie-break decides
+        assert_eq!(cmp_numbers(&num("0"), &num("0.0")), Ordering::Equal);
+        assert_eq!(cmp_numbers(&num("100"), &num("1E2")), Ordering::Equal);
+        assert_eq!(cmp_numbers(&num("-0.0"), &num("0")), Ordering::Equal);
+        // integers past u64 keep their exact order
+        assert_eq!(
+            cmp_numbers(&num("18446744073709552000"), &num("18446744073709551615")),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_numbers(&num("-1e400"), &num("-1e399")), Ordering::Less);
+        assert_eq!(cmp_numbers(&num("0.15"), &num("0.105")), Ordering::Greater);
+        assert_eq!(cmp_numbers(&num("1.5"), &num("15e-1")), Ordering::Equal);
+        assert_eq!(cmp_numbers(&num("-2"), &num("-10")), Ordering::Greater);
+        assert_eq!(cmp_numbers(&num("5e-324"), &num("0")), Ordering::Greater);
+    }
+
+    #[test]
+    fn strings_sort_by_utf16_code_units_like_java() {
+        assert_eq!(java_str_cmp("\u{ffff}", "\u{1f600}"), Ordering::Greater);
+        assert_eq!(java_str_cmp("a", "b"), Ordering::Less);
+        assert_eq!(java_str_cmp("", "a"), Ordering::Less);
+    }
+
+    #[test]
+    fn dates_sort_by_instant_with_unparsed_strings_last() {
+        let vals = [
+            json!("infinity"),
+            json!(0),
+            json!("2024-06-15T10:00:00Z"),
+            json!("not a date"),
+            json!(null),
+            json!("-infinity"),
+            json!(1718445600000i64),
+            json!("epoch"),
+        ];
+        let mut v: Vec<&Value> = vals.iter().collect();
+        v.sort_by_key(|x| date_sort_key(x));
+        assert_eq!(v[0], &json!(null));
+        assert_eq!(v[1], &json!("-infinity"));
+        assert_eq!(v.last().unwrap(), &&json!("not a date"));
+        assert_eq!(v[v.len() - 2], &json!("infinity"));
     }
 }

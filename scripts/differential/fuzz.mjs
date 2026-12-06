@@ -51,6 +51,7 @@ import {
   settle,
   uuid,
 } from "./lib.mjs";
+import { buildValueEdges, compareValueEdges, runValueEdges } from "./value-edges.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -1201,6 +1202,9 @@ function buildScript() {
     [TAG]: { id: [attrs.tagId], label: [attrs.tagLabel], fuzzes: [attrs.tags, NS, true, true] },
     [PROFILE]: { id: [attrs.profileId], handle: [attrs.profileHandle], bio: [attrs.profileBio], fuzz: [attrs.profile, NS, true] },
   };
+  // the value-edge battery (value-edges.mjs) on its own namespace; its ids
+  // come after every other id so the main script's ids do not move
+  script.valueEdges = buildValueEdges(mk, seed);
   return script;
 }
 
@@ -1601,6 +1605,11 @@ console.log("running against legacy…");
 const legacy = await runOn("legacy", script);
 console.log("running against rust…");
 const rust = await runOn("rust", script);
+console.log("value-edge battery against legacy…");
+const legacyValues = await runValueEdges("legacy", SERVERS.legacy, adminToken, script.valueEdges);
+console.log("value-edge battery against rust…");
+const rustValues = await runValueEdges("rust", SERVERS.rust, adminToken, script.valueEdges);
+const valueEdges = compareValueEdges(script.valueEdges, legacyValues, rustValues);
 
 // A paginated form keeps one where row per entity (legacy's page cte is a
 // DISTINCT ON over its where ctes). An entity has several where rows when a
@@ -2521,12 +2530,12 @@ console.log(`grammar floor: ${JSON.stringify(floor)}`);
 for (const [name, hits] of Object.entries(exceptionHits)) {
   console.log(`exception ${name}: ${hits} result(s) allowed`);
 }
-if (legacy.violations || rust.violations || !finalMatch || mismatches || !floorOk || adminMismatches || !adminFloorOk) {
+if (legacy.violations || rust.violations || !finalMatch || mismatches || !floorOk || adminMismatches || !adminFloorOk || valueEdges.failed) {
   console.error(
-    `FUZZ FAILED: ${mismatches} query mismatches, ${adminMismatches} admin HTTP mismatches, invariant violations legacy=${legacy.violations} rust=${rust.violations}, final match=${finalMatch}`,
+    `FUZZ FAILED: ${mismatches} query mismatches, ${adminMismatches} admin HTTP mismatches, ${valueEdges.mismatches} value-edge mismatches (${valueEdges.failed - valueEdges.mismatches} value-edge floor / stale exception failures), invariant violations legacy=${legacy.violations} rust=${rust.violations}, final match=${finalMatch}`,
   );
   process.exit(1);
 }
 console.log(
-  `FUZZ PASSED: ${script.length} ops replayed identically, ${adminN} admin HTTP results identical (seed ${seed})`,
+  `FUZZ PASSED: ${script.length} ops replayed identically, ${adminN} admin HTTP results identical, ${script.valueEdges.steps.length} value-edge probes identical (seed ${seed})`,
 );

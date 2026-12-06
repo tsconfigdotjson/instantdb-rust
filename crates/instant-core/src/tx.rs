@@ -759,6 +759,11 @@ pub async fn transact(
     let mut required_touched: Vec<(Uuid, String)> = vec![];
     // entities whose indexed nulls are already written
     let mut backfilled: HashSet<Uuid> = HashSet::new();
+    // entities this tx wrote an `id` triple for: legacy's indexed-null CTE
+    // only backfills those (triple.clj indexed-null-triples joins the
+    // statement's inserts on the `id` ident), so an entity a lookup on
+    // another unique attr creates gets no null rows
+    let mut id_inserted: HashSet<Uuid> = HashSet::new();
 
     for (op, group) in groups {
         match op {
@@ -948,6 +953,7 @@ pub async fn transact(
                     }
                 }
                 for eid in outcome.created {
+                    id_inserted.insert(eid);
                     if let Some(t) = resolved.iter().find(|t| t.entity_id == eid) {
                         created_etypes.insert(eid, t.attr.etype.clone());
                     }
@@ -1016,6 +1022,7 @@ pub async fn transact(
                     }
                 }
                 for eid in newly {
+                    id_inserted.insert(eid);
                     if let Some((_, attr, _)) = merges.iter().find(|(e, _, _)| *e == eid) {
                         created_etypes.insert(eid, attr.etype.clone());
                     }
@@ -1141,9 +1148,15 @@ pub async fn transact(
         // that creates it (triple.clj insert-multi! / deep-merge-multi!
         // indexed-null-inserts), so a later delete-entity step in the tx
         // removes them along with the rest of the entity
+        // a lookup on the `id` attr inserts the id triple itself
+        for ((a, _), e) in &resolver.resolved {
+            if resolver.created.contains(e) && attrs.get(a).is_some_and(|a| a.label == "id") {
+                id_inserted.insert(*e);
+            }
+        }
         let fresh: Vec<(Uuid, String)> = created_etypes
             .iter()
-            .filter(|(e, _)| backfilled.insert(**e))
+            .filter(|(e, _)| id_inserted.contains(*e) && backfilled.insert(**e))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         backfill_indexed_nulls(&mut *conn, app_id, attrs, &fresh).await?;
