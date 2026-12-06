@@ -2986,9 +2986,10 @@ mod sort_order_tests {
             num("0"),
         ];
         v.sort_by(cmp_json);
+        // (serde_json's arbitrary_precision text spells the exponent sign)
         let texts: Vec<String> = v.iter().map(|x| x.to_string()).collect();
-        assert_eq!(texts[0], "-1e400");
-        assert_eq!(texts[6], "1e400");
+        assert_eq!(texts[0], "-1e+400");
+        assert_eq!(texts[6], "1e+400");
         assert_eq!(
             &texts[3..6],
             ["9007199254740992.0", "9007199254740992", "9007199254740993"]
