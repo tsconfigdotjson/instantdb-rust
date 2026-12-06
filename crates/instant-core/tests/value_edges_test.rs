@@ -174,8 +174,9 @@ async fn date_where_numbers_are_whole_millis_and_null_is_refused() {
     )
     .await
     .unwrap();
-    // 9999-12-31T23:59:59.999Z, 1 ms after the epoch, and the epoch
-    let stored = [253402300799999i64, 1, 0];
+    // 9999-12-31T23:59:59.999Z, 2024-06-15T10:00:00.123Z, 1 ms after the
+    // epoch, and the epoch
+    let stored = [253402300799999i64, 1718445600123, 1, 0];
     for ms in stored {
         let e = Uuid::new_v4();
         transact_json(
@@ -202,9 +203,14 @@ async fn date_where_numbers_are_whole_millis_and_null_is_refused() {
             query(&mut conn, &ctx, &$q).await
         };
     }
-    // an exact millisecond bound (to_timestamp(double / 1000) rounded it)
-    let res = run!(json!({"vd": {"$": {"where": {"date": 253402300799999i64}}}})).unwrap();
+    // the bound is the exact instant, like legacy's Instant/ofEpochMilli
+    let res = run!(json!({"vd": {"$": {"where": {"date": 1718445600123i64}}}})).unwrap();
     assert_eq!(count(&res), 1);
+    // ...while Postgres reads a stored number through
+    // to_timestamp(double / 1000): at year 9999 that double is ~8 us off
+    // (...59.999008), so the exact bound matches nothing, on legacy too
+    let res = run!(json!({"vd": {"$": {"where": {"date": 253402300799999i64}}}})).unwrap();
+    assert_eq!(count(&res), 0);
     // legacy casts a double bound to a long: 1.5 is 1 ms
     let res = run!(raw(r#"{"vd": {"$": {"where": {"date": 1.5}}}}"#)).unwrap();
     assert_eq!(count(&res), 1);
@@ -313,4 +319,152 @@ async fn lookup_created_entities_get_no_null_rows() {
     .await
     .unwrap();
     assert_eq!(nulls, 1);
+}
+
+/// Legacy compares a string bound against the jsonb value itself
+/// (datalog.clj data-type-comparison: no extract function for a string
+/// comparator), where a stored `null` sorts below every string: `$lt` /
+/// `$lte` match the attr's null rows, `$gt` / `$gte` never do (value-edge
+/// battery, seeded `where str $lte "%"`).
+#[tokio::test]
+async fn string_comparators_order_null_below_every_string() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (id_attr, str_attr) = (Uuid::new_v4(), Uuid::new_v4());
+    let blob = |id: Uuid, label: &str, cdt: Option<&str>| {
+        let mut a = json!({
+            "id": id, "forward-identity": [Uuid::new_v4(), "vs", label],
+            "value-type": "blob", "cardinality": "one", "unique?": label == "id", "index?": true
+        });
+        if let Some(c) = cdt {
+            a["checked-data-type"] = json!(c);
+        }
+        json!(["add-attr", a])
+    };
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(id_attr, "id", None),
+            blob(str_attr, "str", Some("string"))
+        ]),
+    )
+    .await
+    .unwrap();
+    let mut ids = HashMap::new();
+    for v in [json!("b"), json!("a"), Value::Null] {
+        let e = Uuid::new_v4();
+        transact_json(
+            &pool,
+            app,
+            json!([
+                ["add-triple", e, id_attr, e],
+                ["add-triple", e, str_attr, v.clone()]
+            ]),
+        )
+        .await
+        .unwrap();
+        ids.insert(e, v);
+    }
+    let attrs = attrs_of(&pool, app).await;
+    let ctx = QueryCtx {
+        app_id: app,
+        attrs: &attrs,
+        admin: true,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let matched = |res: instant_core::instaql::QueryResult| {
+        let mut vs: Vec<String> = res.forms[0]
+            .entities
+            .iter()
+            .map(|ent| ids[&ent.triples[0].e].to_string())
+            .collect();
+        vs.sort();
+        vs
+    };
+    for (op, bound, want) in [
+        ("$lte", "a", vec!["\"a\"", "null"]),
+        ("$lt", "0", vec!["null"]),
+        ("$gt", "a", vec!["\"b\""]),
+        ("$gte", "a", vec!["\"a\"", "\"b\""]),
+    ] {
+        let res = query(
+            &mut conn,
+            &ctx,
+            &json!({"vs": {"$": {"where": {"str": {op: bound}}}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched(res), want, "{op} {bound}");
+    }
+}
+
+/// A page's has-next / has-previous check compares its edge row's stored
+/// value through the same extract function as every row, as legacy's
+/// in-SQL check does: the number date 8640000000000001 reads through
+/// `to_timestamp(double / 1000)` as ...00.001024, past its exact
+/// millisecond, and once counted itself as a next row (value-edge battery,
+/// `sub 3`: `where date $gte 0, order date asc, limit 25`).
+#[tokio::test]
+async fn page_flags_compare_the_edge_rows_own_extracted_value() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (id_attr, date_attr) = (Uuid::new_v4(), Uuid::new_v4());
+    let blob = |id: Uuid, label: &str, cdt: Option<&str>| {
+        let mut a = json!({
+            "id": id, "forward-identity": [Uuid::new_v4(), "vp", label],
+            "value-type": "blob", "cardinality": "one", "unique?": label == "id", "index?": true
+        });
+        if let Some(c) = cdt {
+            a["checked-data-type"] = json!(c);
+        }
+        json!(["add-attr", a])
+    };
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(id_attr, "id", None),
+            blob(date_attr, "date", Some("date"))
+        ]),
+    )
+    .await
+    .unwrap();
+    for v in [8640000000000001i64, 1] {
+        let e = Uuid::new_v4();
+        transact_json(
+            &pool,
+            app,
+            json!([
+                ["add-triple", e, id_attr, e],
+                ["add-triple", e, date_attr, v]
+            ]),
+        )
+        .await
+        .unwrap();
+    }
+    let attrs = attrs_of(&pool, app).await;
+    let ctx = QueryCtx {
+        app_id: app,
+        attrs: &attrs,
+        admin: true,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    for (dir, first) in [("asc", 1), ("desc", 8640000000000001i64)] {
+        let res = query(
+            &mut conn,
+            &ctx,
+            &json!({"vp": {"$": {"where": {"date": {"$gte": 0}}, "order": {"date": dir}, "limit": 25}}}),
+        )
+        .await
+        .unwrap();
+        let pi = res.forms[0].page_info.as_ref().unwrap();
+        assert_eq!(res.forms[0].entities.len(), 2, "{dir}");
+        assert_eq!(pi.start_cursor.as_ref().unwrap()[2], json!(first), "{dir}");
+        assert!(!pi.has_next_page, "{dir}: the end row is not beyond itself");
+        assert!(
+            !pi.has_previous_page,
+            "{dir}: the start row is not before itself"
+        );
+    }
 }

@@ -401,11 +401,15 @@ everything and checks coverage itself, as before.
   divergences: nesting past 128 levels, a typed number past the double
   range, the hostile namespace's kept / refused values, legacy's 500 on an
   admin date order or a page cursor over a stored date its parser can't
-  read, pre-1582 date bounds (legacy's Julian-calendar Timestamp binding),
-  the coerced-query hint form, legacy's hash-order tie between `0` and `0.0`
-  in an admin order, and a legacy subscription page its shared
-  query cache left stale (only when legacy's uncached page agrees with
-  rust); a fixed-probe exception that stops firing fails the seed.
+  read, pre-1582 date bounds and page cursors (legacy's Julian-calendar
+  Timestamp binding), a `now` page cursor or admin order (legacy's JVM
+  clock), the coerced-query hint form, an unknown where operator, legacy's
+  hash-order tie between `0` and `0.0` in an admin order, a legacy
+  subscription page its shared query cache left stale (only when legacy's
+  uncached page agrees with rust), and a legacy live result that differs
+  from legacy's own fresh read (only when rust's session equals that read);
+  a fixed-probe exception that stops firing fails the seed, counted only on
+  a seed whose slice holds its probe.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
   runs twenty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,

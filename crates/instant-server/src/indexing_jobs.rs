@@ -1484,7 +1484,19 @@ async fn abort_unique(state: &AppState, job: &Job) -> Result<()> {
 /// entity; anything else is unexpected.
 async fn rewrite_failure(state: &AppState, job: &Job, e: &InstantError) -> JobError {
     let msg = e.message.as_str();
-    if msg.contains("indexed_values_are_constrained")
+    // a database error is legacy's `SQL Exception: <condition>` with the
+    // constraint in its hint (error.rs), not Postgres' own message text
+    let hint = |k: &str| {
+        e.hint
+            .as_ref()
+            .and_then(|h| h.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let constraint = hint("constraint");
+    if constraint == "indexed_values_are_constrained"
+        || msg.contains("indexed_values_are_constrained")
         || e.error_type == "validation-failed" && msg.contains("too large")
     {
         let entity_id = sqlx::query(
@@ -1506,6 +1518,8 @@ async fn rewrite_failure(state: &AppState, job: &Job, e: &InstantError) -> JobEr
         };
     }
     if e.error_type == "record-not-unique"
+        || hint("condition") == "unique-violation"
+        || constraint.contains("av_index")
         || msg.contains("av_index")
         || msg.contains("duplicate key")
     {

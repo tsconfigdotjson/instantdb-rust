@@ -753,6 +753,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
     if (st.k !== "sub-final") continue;
     const fresh = await socketQuery(conn, st.q);
     out[i].freshMatches = canon(fresh.result ?? fresh) === canon(out[i].settled);
+    Object.defineProperty(out[i], "fresh", { value: fresh.result ?? fresh, enumerable: false });
     // the same page one row longer: a query no session asked before, so it
     // can't come from a server's query cache (the stale-page-cache rule)
     const limit = st.q[plan.ns].$?.limit;
@@ -858,6 +859,17 @@ function prefixOf(page, longer, ns) {
   return extra.length === 1 && longer?.pageInfo?.[ns]?.["end-cursor"]?.[0] === extra[0];
 }
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
+const WHERE_OPS = new Set(["in", "$in", "$not", "$ne", "$isNull", "$gt", "$gte", "$lt", "$lte", "$like", "$ilike", "$entityIdStartsWith"]);
+// a where probe whose args map holds a key that is no operator
+function hasUnknownOperator(st) {
+  const where = st.q?.[VALUE_NS]?.$?.where;
+  if (!where || typeof where !== "object") return false;
+  return Object.values(where).some(
+    (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Raw) && Object.keys(v).some((k) => !WHERE_OPS.has(k)),
+  );
+}
+// entity ids of a walk's pages, in walk order
+const walkEntities = (w) => (w?.pages ?? []).flatMap((p) => [...pageEntities(p?.result).keys()]);
 
 // Named, narrowly scoped exceptions (documented in docs/PARITY.md): each
 // matches probe labels and must allow exactly the pinned legacy / rust
@@ -914,6 +926,75 @@ export const VALUE_EXCEPTIONS = [
       if (canon(l.pages.slice(0, k)) !== canon(r.pages.slice(0, k))) return false;
       const end = l.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"];
       return Array.isArray(end) && LEGACY_UNREADABLE_DATES.has(end[2]) && Boolean(r.pages[k]?.result);
+    },
+  },
+  {
+    // legacy binds a client's date cursor through parse-date-value like a
+    // where bound: a pre-1582 instant as a Julian java.sql.Timestamp (days
+    // off the instant Postgres stores, pre-gregorian-date-bound) and `now`
+    // as the JVM's clock, not the statement's, where a stored "now" reads as
+    // Postgres' now(). Past such a cursor legacy's walk skips or repeats the
+    // rows tied with it; this server ties them and pages on by id. Every
+    // page up to that cursor is compared whole, and this server's walk must
+    // reach every entity legacy's did.
+    name: "legacy-date-cursor-bound",
+    fixed: false,
+    matches: (st) => st.k === "walk" && st.key === "date",
+    allows: (l, r, _st, plan) => {
+      if (!l?.pages || !r?.pages || !r.pages.every((p) => p?.result)) return false;
+      let k = 0;
+      while (k < Math.min(l.pages.length, r.pages.length) && canon(l.pages[k]) === canon(r.pages[k])) k++;
+      if (k === 0 || k === Math.max(l.pages.length, r.pages.length)) return false;
+      const end = l.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"];
+      if (!Array.isArray(end) || !(preGregorian(end[2]) || end[2] === "now")) return false;
+      const reached = new Set(walkEntities(r));
+      return walkEntities(l).every((e) => reached.has(e));
+    },
+  },
+  {
+    // legacy's admin sort parses each entity's stored "now" on the JVM
+    // clock as it reaches it (util/instaql.clj sort-entries ->
+    // parse-date-value), so stored "now"s sort in legacy's processing
+    // order; this server reads them as one instant and orders the tie by
+    // id. Only the order within a run of "now"s may differ.
+    name: "admin-date-order-now",
+    fixed: false,
+    matches: (st) => /^admin order date (asc|desc)$/.test(st.label),
+    allows: (l, r, _st, plan) => {
+      const la = l?.body?.[plan.ns];
+      const ra = r?.body?.[plan.ns];
+      if (l?.status !== 200 || r?.status !== 200 || !Array.isArray(la) || !Array.isArray(ra) || la.length !== ra.length) return false;
+      const byId = (xs) => canon([...xs].sort((a, b) => (a.id < b.id ? -1 : 1)));
+      let differ = false;
+      for (let i = 0; i < la.length; ) {
+        if (la[i].date !== "now") {
+          if (canon(la[i]) !== canon(ra[i])) return false;
+          i++;
+          continue;
+        }
+        let j = i;
+        while (j < la.length && la[j].date === "now") j++;
+        const lr = la.slice(i, j);
+        const rr = ra.slice(i, j);
+        if (rr.some((x) => x.date !== "now") || byId(lr) !== byId(rr)) return false;
+        differ ||= canon(lr) !== canon(rr);
+        i = j;
+      }
+      return differ;
+    },
+  },
+  {
+    // legacy's live result can keep a value its own fresh read of the same
+    // query no longer returns (a socket add-triple onto an entity an admin
+    // update created: the session kept `num: null` where the write stored
+    // 0). This server's session equals its own fresh read and legacy's.
+    name: "legacy-live-result-stale",
+    fixed: false,
+    matches: (st) => st.k === "sub-final",
+    allows: (l, r, st, plan) => {
+      if (l?.freshMatches !== false || !r?.freshMatches || !l.fresh) return false;
+      if (canon(r.settled) !== canon(l.fresh)) return false;
+      return st.q[plan.ns].$?.limit === undefined || Boolean(r.cold && prefixOf(r.settled, r.cold, plan.ns));
     },
   },
   {
@@ -1019,10 +1100,10 @@ export const VALUE_EXCEPTIONS = [
     // query-bad-op)
     name: "unknown-where-operator",
     fixed: true,
-    matches: (st) => /where any object$/.test(st.label),
+    matches: (st) => (st.k === "q" || st.k === "aq") && hasUnknownOperator(st),
     allows: (l, r) =>
       errIs(l, "validation-failed", "Validation failed for coerced-query") &&
-      errIs(r, "validation-failed", /^Validation failed for query: Unsupported where operator `b`\.$/),
+      errIs(r, "validation-failed", /^Validation failed for query: Unsupported where operator `[^`]+`\.$/),
   },
 ];
 
@@ -1105,7 +1186,9 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
   }
   let unhit = 0;
   for (const ex of VALUE_EXCEPTIONS) {
-    if (ex.fixed && !hits[ex.name]) {
+    // probes are sharded (mine()): only a plan that holds the fixed
+    // probe can show it no longer diverges
+    if (ex.fixed && !hits[ex.name] && plan.steps.some((st) => ex.matches(st))) {
       log(`VALUE-EDGE EXCEPTION ${ex.name} allowed nothing (its fixed probe no longer diverges: drop it)`);
       unhit++;
     }

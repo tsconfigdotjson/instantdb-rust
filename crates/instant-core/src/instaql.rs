@@ -660,18 +660,25 @@ fn parse_where_value(v: &Value, spec_err: &dyn Fn(&str) -> InstantError) -> Resu
                         }
                         _ => return Err(spec_err("map?")),
                     },
-                    "$isNull" => WhereOp::IsNull(val.as_bool().ok_or_else(|| spec_err("map?"))?),
-                    // `(s/def ::$not where-value-valid?)`: the spec names the
-                    // predicate that refused the value
+                    // legacy's hint names its best problem (exception.clj
+                    // best-problem: the longest spec path), the operator's
+                    // own spec: `(s/def ::$isNull boolean?)`
+                    "$isNull" => {
+                        WhereOp::IsNull(val.as_bool().ok_or_else(|| spec_err("boolean?"))?)
+                    }
+                    // `(s/def ::$not where-value-valid?)`
                     "$not" | "$ne" if !scalar(val) => {
                         return Err(spec_err("instant.db.instaql/where-value-valid?"))
                     }
+                    // `::comparator` is `(s/or :string string? :number
+                    // number? :boolean boolean?)`: its problems tie on
+                    // path length and the last, `boolean?`, is picked
                     _ if matches!(
                         k.as_str(),
                         "$gt" | "$gte" | "$lt" | "$lte" | "$like" | "$ilike"
                     ) && !scalar(val) =>
                     {
-                        return Err(spec_err("map?"))
+                        return Err(spec_err("boolean?"))
                     }
                     "$not" | "$ne" => WhereOp::Not(val.clone()),
                     "$gt" => WhereOp::Cmp(">", val.clone()),
@@ -1662,6 +1669,19 @@ impl<'a> SqlCtx<'a> {
                 };
                 let v = coerce_typed(self, attr, t, v, where_op, Some(where_op))?;
                 base(qb, false);
+                if t == CheckedDataType::String {
+                    // legacy data-type-comparison (datalog.clj:608-627) has no
+                    // extract function for a string comparator: it compares
+                    // the jsonb value itself, `value <op> '"x"'::jsonb`, where
+                    // a stored null sorts below every string, so `$lt` /
+                    // `$lte` match the attr's null rows too (the order's
+                    // nulls-first)
+                    qb.push(format!("{alias}.value {op} to_jsonb("));
+                    qb.push_bind(v.as_str().unwrap_or("").to_string());
+                    qb.push("::text)");
+                    close_tie(qb, tie);
+                    return Ok(());
+                }
                 qb.push(format!("{}({}.value) {} ", extract_fn(t), alias, op));
                 push_typed_value(qb, t, &v);
                 qb.push(format!(
@@ -2204,7 +2224,7 @@ async fn run_top_form(
         let forward = is_after;
         push_cursor_filter(
             &mut qb, sort_col, ent_col, by_created, order_type, cursor, order.dir, forward,
-            inclusive,
+            inclusive, false,
         )?;
     }
 
@@ -2436,6 +2456,7 @@ fn push_cursor_filter(
     display_dir: Dir,
     forward: bool,
     inclusive: bool,
+    from_row: bool,
 ) -> Result<()> {
     // forward means "rows after the cursor in display order".
     // Display order: asc => bigger later, nulls first; desc => smaller later, nulls last.
@@ -2463,9 +2484,9 @@ fn push_cursor_filter(
         }
     } else {
         qb.push(format!("({sort_col} {cmp} "));
-        push_cursor_value(qb, by_created, order_type, cursor)?;
+        push_cursor_value(qb, by_created, order_type, cursor, from_row)?;
         qb.push(format!(") OR ({sort_col} = "));
-        push_cursor_value(qb, by_created, order_type, cursor)?;
+        push_cursor_value(qb, by_created, order_type, cursor, from_row)?;
         qb.push(format!(" AND {ent_col} {e_cmp} "));
         qb.push_bind(cursor.e.unwrap_or_default());
         qb.push(")");
@@ -2480,17 +2501,33 @@ fn push_cursor_filter(
     Ok(())
 }
 
+/// A cursor's order value as SQL. A client's cursor is read as legacy reads
+/// it (`parse-date-value` for a date: the exact instant). A page row's own
+/// cursor (`from_row`, the has-next / has-previous checks) is its stored
+/// value through the same extract function as every other row, as legacy's
+/// in-SQL check compares the row's column (datalog.clj: a keyword
+/// cursor-val gets `[order-col-value-fn cursor-val]`): a stored number date
+/// reads through `to_timestamp(double / 1000)`, which can land past the
+/// exact millisecond (8640000000000001 reads as ...00.001024), and the row
+/// must not count as beyond itself.
 fn push_cursor_value(
     qb: &mut QueryBuilder<Postgres>,
     by_created: bool,
     order_type: Option<CheckedDataType>,
     cursor: &Cursor,
+    from_row: bool,
 ) -> Result<()> {
     if by_created {
         qb.push_bind(cursor.t.unwrap_or(0));
         return Ok(());
     }
     let t = order_type.unwrap();
+    if from_row {
+        qb.push(format!("{}(", extract_fn(t)));
+        qb.push_bind(cursor.v.clone());
+        qb.push("::jsonb)");
+        return Ok(());
+    }
     push_typed_value(qb, t, &cursor.v);
     Ok(())
 }
@@ -2542,6 +2579,7 @@ async fn cursor_row_exists(
     };
     push_cursor_filter(
         &mut qb, sort_col, ent_col, by_created, order_type, &cursor, order.dir, forward, false,
+        true,
     )?;
     qb.push(" LIMIT 1");
     let row = qb.build().fetch_optional(&mut *conn).await?;
