@@ -394,7 +394,14 @@ everything and checks coverage itself, as before.
   128 / 1000 levels, `+-1e400`), each on a fresh connection. The fixed
   per-value probes are split into 8 slices and a seed runs slice `seed % 8`
   (the PR seed list covers all eight; `VEDGE_SLICES=1` runs every slice), so
-  a seed adds a few hundred probes. Each settled subscription must equal a
+  a seed adds a few hundred probes. Socket reads go through a read barrier:
+  a read whose add-query-ok `processed-tx-id` is behind the newest tx-id a
+  socket or admin transact of the battery got back is asked again (legacy's
+  `/admin/transact` answers before its invalidator evicts the shared query
+  cache, so a read right after it can get the cached pre-write page; this
+  server's watermark is `max(tx-id)` and never lags); every seed ends with an
+  admin write just before the final read of sub 0's query. Each settled
+  subscription must equal a
   fresh query of it and the same page asked one row longer (a query no
   session asked before, so no server cache can answer it). Named
   exceptions (`VALUE_EXCEPTIONS`, docs/PARITY.md) cover only the deliberate

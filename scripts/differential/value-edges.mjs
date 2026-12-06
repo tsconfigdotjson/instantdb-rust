@@ -356,7 +356,8 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
   // unique values and lookups by them
   const uStrs = ["é", "é", "😀", "", "ǅ", "a\\%b"];
   const uNums = [1e21, 0.1 + 0.2, raw("5.0"), raw("18446744073709551617"), 2 ** 53, raw("-0"), 1e-7];
-  for (const v of uStrs) write(`ustr ${tag(v)}`, mk(), "ustr", v);
+  const uStrIds = uStrs.map(() => mk());
+  uStrs.forEach((v, j) => write(`ustr ${tag(v)}`, uStrIds[j], "ustr", v));
   for (const v of uNums) write(`unum ${tag(v)}`, mk(), "unum", v);
   for (const v of ["é", "😀", "", "É", raw('"\\u00e9"')]) {
     at(`lookup ustr ${tag(v)}`, "tx", { steps: [["add-triple", [A.ustr, v], A.any, `via ${tag(v)}`]] });
@@ -488,6 +489,10 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
   }
 
   // -- final reads -----------------------------------------------------------------
+  // an admin write right before a socket read of the query sub 0 holds live:
+  // the read must already show it (the read barrier, socketQuery; seed 4's
+  // tail ended on such a write and legacy answered from its cached page)
+  awrite("admin write before final read", uStrIds[0], { any: "ÉCOLE" });
   at("final read", "q", { q: { [NS]: {} } });
   at("final admin read", "aq", { q: { [NS]: {} } });
   SUBS.forEach((sq, i) => at(`sub ${i} settled`, "sub-final", { q: sq }));
@@ -619,35 +624,70 @@ async function socketTx(conn, steps, timeout = 8000) {
   sendRaw(conn, txFrame(ceid, steps));
   try {
     const m = await conn.waitFor((f) => ["transact-ok", "error"].includes(f.op) && f["client-event-id"] === ceid, timeout);
+    if (m.op === "transact-ok") conn.barrier?.wrote(m["tx-id"]);
     return m.op === "transact-ok" ? { tx: "ok" } : errorView(m);
   } catch {
     return { noReply: true };
   }
 }
 
+// Read barrier: every socket read must see the writes the battery saw
+// committed before it. Legacy's /admin/transact answers as soon as Postgres
+// commits (admin/routes.clj transact-post), before its invalidator has
+// evicted the shared datalog cache, so an add-query asked right after it can
+// return the cached pre-write result of a query another session subscribes to
+// (seed 4: the seeded tail's last admin update, then the final read of sub 0's
+// query). Its add-query-ok carries the invalidator watermark it read before
+// running the query, and the eviction and the watermark move in one store
+// transaction (store.clj mark-datalog-queries-stale!), so a read whose
+// `processed-tx-id` is at or past the newest tx-id the battery got back is
+// no longer served from before it. A read behind it is asked again (bounded:
+// past the deadline the last answer is compared as it is). This server's
+// watermark is max(tx-id) at query time, so it never waits.
+const BARRIER_DEADLINE_MS = 10000;
+function readBarrier() {
+  return {
+    minTx: 0,
+    reasked: 0,
+    wrote(txId) {
+      const n = txId instanceof LNum ? Number(txId.src) : Number(txId);
+      if (Number.isFinite(n) && n > this.minTx) this.minTx = n;
+    },
+  };
+}
+
 async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
-  conn.takeNewFrames();
-  const ceid = uuid();
   const key = canon(clientValue(q));
-  sendRaw(conn, qFrame(ceid, "add-query", q));
-  let m;
-  try {
-    m = await conn.waitFor(
-      (f) => ((f.op === "add-query-ok" || f.op === "add-query-exists") && canon(f.q) === key) || (f.op === "error" && f["client-event-id"] === ceid),
-      timeout,
-    );
-  } catch {
-    return { noReply: true };
-  }
-  if (m.op === "error") return errorView(m);
-  if (m.op !== "add-query-ok") return { unexpected: m.op };
-  const out = { result: projectSocketResult(rawOf(m).result) };
-  if (!keep) {
+  const minTx = conn.barrier?.minTx ?? 0;
+  const deadline = Date.now() + BARRIER_DEADLINE_MS;
+  for (;;) {
     conn.takeNewFrames();
-    sendRaw(conn, qFrame(uuid(), "remove-query", q));
-    await conn.waitFor((f) => f.op === "remove-query-ok" && canon(f.q) === key).catch(() => {});
+    const ceid = uuid();
+    sendRaw(conn, qFrame(ceid, "add-query", q));
+    let m;
+    try {
+      m = await conn.waitFor(
+        (f) => ((f.op === "add-query-ok" || f.op === "add-query-exists") && canon(f.q) === key) || (f.op === "error" && f["client-event-id"] === ceid),
+        timeout,
+      );
+    } catch {
+      return { noReply: true };
+    }
+    if (m.op === "error") return errorView(m);
+    if (m.op !== "add-query-ok") return { unexpected: m.op };
+    const behind = minTx > 0 && !(m["processed-tx-id"] >= minTx) && Date.now() < deadline;
+    if (!keep || behind) {
+      conn.takeNewFrames();
+      sendRaw(conn, qFrame(uuid(), "remove-query", q));
+      await conn.waitFor((f) => f.op === "remove-query-ok" && canon(f.q) === key).catch(() => {});
+    }
+    if (behind) {
+      conn.barrier.reasked++;
+      await new Promise((res) => setTimeout(res, 50));
+      continue;
+    }
+    return { result: projectSocketResult(rawOf(m).result) };
   }
-  return out;
 }
 
 // The last result a live subscription received: its add-query-ok or the
@@ -702,6 +742,9 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   // live subscriptions get their own session: the main one asks the same
   // queries again (add-query-exists there would not return a result)
   const subConn = await openSession(server, `${serverName}-vedge-subs`);
+  const barrier = readBarrier();
+  conn.barrier = barrier;
+  subConn.barrier = barrier;
   // keep the parsed add-query-ok of the last query for walks
   const origWait = conn.waitFor;
   conn.waitFor = async (...args) => {
@@ -713,7 +756,11 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   const hostile = [];
   for (const [i, st] of plan.steps.entries()) {
     if (st.k === "tx") out[i] = await socketTx(conn, st.steps);
-    else if (st.k === "atx") out[i] = adminView(await adminRaw(server, adminToken, "/admin/transact", `{"steps":${rawStringify(st.steps)}}`));
+    else if (st.k === "atx") {
+      const r = await adminRaw(server, adminToken, "/admin/transact", `{"steps":${rawStringify(st.steps)}}`);
+      if (r.status === 200) barrier.wrote(r.body?.["tx-id"]);
+      out[i] = adminView(r);
+    }
     else if (st.k === "q") out[i] = await socketQuery(conn, st.q);
     else if (st.k === "aq") {
       const ordered = JSON.stringify(st.q).includes('"order"');
@@ -735,6 +782,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
           let c;
           try {
             c = await openSession(server, `${serverName}-hostile-${j}`);
+            c.barrier = barrier;
           } catch (err) {
             out[j] = { connectFailed: String(err.message ?? err) };
             return;
@@ -765,6 +813,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   conn.close();
   subConn.close();
   console.log(`[${serverName}] value-edge battery: ${plan.steps.length} probes in ${Date.now() - started}ms`);
+  if (barrier.reasked) console.log(`[${serverName}] value-edge read barrier: ${barrier.reasked} read(s) asked again behind the tx watermark (informational)`);
   return out;
 }
 
