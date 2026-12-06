@@ -649,6 +649,10 @@ function readBarrier() {
   return {
     minTx: 0,
     reasked: 0,
+    // the probe running now, and the probes whose read was still behind at
+    // the deadline (compared as they are)
+    label: null,
+    expired: [],
     wrote(txId) {
       const n = txId instanceof LNum ? Number(txId.src) : Number(txId);
       if (Number.isFinite(n) && n > this.minTx) this.minTx = n;
@@ -675,7 +679,9 @@ async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
     }
     if (m.op === "error") return errorView(m);
     if (m.op !== "add-query-ok") return { unexpected: m.op };
-    const behind = minTx > 0 && !(m["processed-tx-id"] >= minTx) && Date.now() < deadline;
+    const lagging = minTx > 0 && !(m["processed-tx-id"] >= minTx);
+    const behind = lagging && Date.now() < deadline;
+    if (lagging && !behind) conn.barrier.expired.push(`${conn.barrier.label} (processed-tx-id ${m["processed-tx-id"]} < ${minTx})`);
     if (!keep || behind) {
       conn.takeNewFrames();
       sendRaw(conn, qFrame(uuid(), "remove-query", q));
@@ -755,6 +761,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   const out = [];
   const hostile = [];
   for (const [i, st] of plan.steps.entries()) {
+    barrier.label = `probe ${i} (${st.label})`;
     if (st.k === "tx") out[i] = await socketTx(conn, st.steps);
     else if (st.k === "atx") {
       const r = await adminRaw(server, adminToken, "/admin/transact", `{"steps":${rawStringify(st.steps)}}`);
@@ -799,6 +806,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   // self-consistency: each settled subscription equals a fresh query of it
   for (const [i, st] of plan.steps.entries()) {
     if (st.k !== "sub-final") continue;
+    barrier.label = `probe ${i} (${st.label}, fresh / uncached read)`;
     const fresh = await socketQuery(conn, st.q);
     out[i].freshMatches = canon(fresh.result ?? fresh) === canon(out[i].settled);
     Object.defineProperty(out[i], "fresh", { value: fresh.result ?? fresh, enumerable: false });
@@ -813,6 +821,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   conn.close();
   subConn.close();
   console.log(`[${serverName}] value-edge battery: ${plan.steps.length} probes in ${Date.now() - started}ms`);
+  for (const e of barrier.expired) console.log(`[${serverName}] value-edge read barrier: ${e} still behind after ${BARRIER_DEADLINE_MS}ms, compared as is`);
   if (barrier.reasked) console.log(`[${serverName}] value-edge read barrier: ${barrier.reasked} read(s) asked again behind the tx watermark (informational)`);
   return out;
 }
