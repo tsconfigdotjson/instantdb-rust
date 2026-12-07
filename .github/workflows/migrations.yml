@@ -77,7 +77,9 @@ jobs:
       - name: Identical schema
         run: |
           for db in by_script by_binary; do
-            docker exec pg pg_dump -U instant --schema-only --no-owner "$db" > "schema-$db.sql"
+            # \restrict / \unrestrict carry a random per-dump key
+            docker exec pg pg_dump -U instant --schema-only --no-owner "$db" \
+              | grep -Ev '^\\(un)?restrict ' > "schema-$db.sql"
           done
           wc -l schema-by_script.sql
           diff schema-by_script.sql schema-by_binary.sql
@@ -88,6 +90,7 @@ jobs:
           for db in by_script by_binary; do
             docker exec pg pg_dump -U instant --data-only --no-owner \
               --exclude-table-data=schema_migrations "$db" \
+              | grep -Ev '^\\(un)?restrict ' \
               | sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+(\+00)?/<ts>/g' > "data-$db.sql"
             docker exec pg psql -U instant -d "$db" -tA -c \
               "select string_agg(version::text, ',' order by version) from schema_migrations" > "versions-$db.txt"
