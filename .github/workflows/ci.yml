@@ -575,10 +575,16 @@ jobs:
           # legacy's refresh 500 from a cancelled shared datalog computation
           # at op 73, which the PR depth's 191-op script also covers (the
           # script is the same prefix at any round count).
-          FUZZ_PERMS_SEEDS: "7 8 9 17"
+          # 108282 (nightly run 47770264863, op 473: a `last` walk with
+          # `fields` and `$not` on the unindexed p2, legacy's DISTINCT ON
+          # where row for a stored-null p2) needs the nightly 300 rounds to
+          # reach its op; 108291 (op 94: a page-subscribe after a stale legacy
+          # first page) is inside the PR depth.
+          FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291"
           FUZZ_PERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '300' || '120' }}
-          # four perms legs: 4 nightly seeds per leg, 1 PR seed per leg (two
-          # on perms-1) -- all can run at once in either depth.
+          # four perms legs: 1-2 PR seeds per leg, run at once; the nightly's
+          # 18 (6 pinned + 12 fresh) are 4-5 per leg, so two legs run a
+          # second wave (perms legs are ~8-10 min nightly, under the seed legs).
           FUZZ_PERMS_JOBS: "4"
           # 110 is the re-join-after-leave lost-snapshot seed from the
           # 2026-11-08 scheduled run; run presence at the same depth in PRs so
