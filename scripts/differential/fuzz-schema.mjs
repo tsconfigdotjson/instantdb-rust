@@ -161,6 +161,7 @@ const refAttr = (id, ns, label, revId, revNs, revLabel, extra = {}) => [
     ...extra,
   },
 ];
+const SAME_INSTANT_PROBE = "query after a same-instant date rewrite";
 const updateAttr = (id, patch) => ["update-attr", { id, ...patch }];
 const getAttr = (id, patch = {}) => ["update-attr", { id, ...patch }];
 
@@ -329,6 +330,22 @@ function buildScript() {
     subscribe(s, scoreQuery, ["subscription"], "mutated score");
   }
   checkpoint("subscriptions");
+
+  // ---- a date rewrite that keeps the instant ----------------------------
+  // Legacy's invalidator parses both sides of a `date` triple update before
+  // comparing them (reactive/topics.clj topics-for-triple-update -> parse-v ->
+  // parse-date-value), so an ISO string rewritten as the same instant in
+  // epoch ms is "value didn't change": no topic, no refresh, and the shared
+  // datalog cache keeps serving the old raw value to the sessions holding
+  // {sch: {}} and to a fresh add-query of it (nightly seed 102763 i=386, run
+  // 47770264863). Its database has the new value; this server refreshes on
+  // it. The checkpoint lets the first write's refresh land before the
+  // rewrite, so the probe below hits the stale cache on every seed and the
+  // exception (sameInstantDateCache) stays exercised.
+  tx("ADMIN", [["add-triple", entities[0], attrs.when, "2024-01-01T00:00:00Z"]], ["data"], "date write as an iso string");
+  checkpoint("before same-instant rewrite");
+  tx("ADMIN", [["add-triple", entities[0], attrs.when, 1704067200000]], ["data"], "date rewrite to the same instant");
+  query("ADMIN", stableQuery, [], SAME_INSTANT_PROBE);
 
   const allEntities = () => entities;
   const writeValues = (attrId, values, session = "ADMIN") =>
@@ -683,6 +700,7 @@ async function runOn(serverName, plan) {
   const conns = {};
   const outcomes = [];
   const freshCheckpoints = {};
+  const freshQueries = {};
   const state = Object.fromEntries(SESSIONS.map((s) => [s, { attrs: null }]));
   for (const s of SESSIONS) {
     const { conn, reply } = await open(s);
@@ -902,6 +920,14 @@ async function runOn(serverName, plan) {
     } else if (op.kind === "query") {
       const r = await oneShot(op.session, op.q);
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, label: op.label, ...(r.error ? { error: r.error } : { result: r.result }) });
+      // A query some session subscribes to can be answered from legacy's
+      // shared datalog cache: keep a cache-bypassing answer beside it (not
+      // compared itself) for sameInstantDateCache.
+      const key = canon(normalize(op.q));
+      if (!r.error && SESSIONS.some((s) => subQ[s].has(key))) {
+        const f = await oneShot(op.session, variant(op.q));
+        freshQueries[i] = f.error ? { error: f.error } : f.result;
+      }
     } else if (op.kind === "paginate") {
       const { ns, key, dir, size, where } = op.spec;
       const pages = [];
@@ -962,7 +988,7 @@ async function runOn(serverName, plan) {
   for (const s of SESSIONS) finalFresh[s] = await probeFresh(s);
   freshCheckpoints[plan.script.length] = finalFresh;
   for (const c of Object.values(conns)) c.close();
-  return { outcomes, freshCheckpoints };
+  return { outcomes, freshCheckpoints, freshQueries };
 }
 
 const plan = buildScript();
@@ -1100,6 +1126,48 @@ const multiConflictUniqueView = (op, o) => {
 };
 let multiConflict = 0;
 
+// A one-shot query that legacy answered from its shared datalog cache after a
+// `date` triple was rewritten to the same instant in another encoding (see
+// the fixed probe in buildScript: reactive/topics.clj topics-for-triple-update
+// compares parse-v'd values, so the rewrite invalidates nothing). This server
+// serves the stored value, which is also what the client would get from a
+// fresh legacy session; copying the stale cache is not a contract. Accepted
+// only when every condition holds:
+//   - the op is a one-shot query of a query some session subscribes to (the
+//     only way legacy's cache can answer it), with results on both servers;
+//   - legacy's cache-bypassing probe of it right after equals rust's result,
+//     and so does rust's own probe;
+//   - the results have the same triples in the same slots, page info and
+//     aggregate, and every slot that differs is the same entity and the same
+//     date-typed attr whose two raw values parse to one instant (and differ).
+// Anything else, including a different instant or any other attr, fails.
+const DATE_ATTRS = new Set([normalize(plan.attrs.when)]);
+const instantOf = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v !== "string") return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : t;
+};
+function sameInstantDateCache(op, l, r) {
+  if (op?.kind !== "query" || !l?.result || !r?.result || l.i !== r.i) return 0;
+  if (!same(legacy.freshQueries[l.i], r.result) || !same(rust.freshQueries[r.i], r.result)) return 0;
+  const { triples: lt, ...lrest } = l.result;
+  const { triples: rt, ...rrest } = r.result;
+  if (canon(lrest) !== canon(rrest) || lt.length !== rt.length) return 0;
+  let differed = 0;
+  for (let k = 0; k < lt.length; k++) {
+    if (canon(lt[k]) === canon(rt[k])) continue;
+    const [le, la, lv] = lt[k];
+    const [re, ra, rv] = rt[k];
+    if (le !== re || la !== ra || !DATE_ATTRS.has(la)) return 0;
+    const li = instantOf(lv);
+    if (li === null || li !== instantOf(rv)) return 0;
+    differed++;
+  }
+  return differed;
+}
+const sameInstantHits = new Set();
+
 let allowed = 0;
 let mismatches = 0;
 const n = Math.max(legacy.outcomes.length, rust.outcomes.length);
@@ -1118,6 +1186,14 @@ for (let k = 0; k < n; k++) {
   if (legacyStaleState(l, r, race?.masked ?? [])) {
     staleLegacy++;
     console.log(`legacy session state was stale at ${p}; a fresh legacy probe agreed with rust`);
+    continue;
+  }
+  const sameInstant = sameInstantDateCache(op, l, r);
+  if (sameInstant) {
+    sameInstantHits.add(l.i);
+    console.log(
+      `${p}: legacy served ${sameInstant} date value(s) from before a same-instant rewrite out of its datalog cache; its fresh probe and rust have the stored value`,
+    );
     continue;
   }
   const verdict = allowlist.check(p, l, r);
@@ -1188,9 +1264,19 @@ for (const { i, label, drift } of rustCacheDrift) {
 }
 for (const b of gateBreaches.slice(0, 12)) console.error(`skip-attrs contract breach: ${b}`);
 mismatches += gateBreaches.length;
+// The fixed same-instant probe must hit sameInstantDateCache: if legacy ever
+// stops serving the cached value there, the exception is dead and goes.
+const sameInstantProbe = plan.script.findIndex((op) => op.label === SAME_INSTANT_PROBE);
+if (!sameInstantHits.has(sameInstantProbe)) {
+  mismatches++;
+  console.error(
+    `fuzzschema:query/${sameInstantProbe} (${SAME_INSTANT_PROBE}) did not show legacy's stale same-instant date cache; ` +
+      "if legacy now refreshes on the rewrite, drop sameInstantDateCache and its PARITY.md row",
+  );
+}
 const stale = allowlist.reportStale();
 if (mismatches || stale || !floorOk) {
   console.error(`FUZZ-SCHEMA FAILED: ${mismatches} mismatches, ${stale} stale allowlist entries (seed ${seed})`);
   process.exit(1);
 }
-console.log(`FUZZ-SCHEMA PASSED: ${plan.script.length} ops, ${legacy.outcomes.filter((o) => o.kind === "checkpoint").length} checkpoints, ${allowed} allowed differences, ${multiConflict} multi-conflict unique values, ${inferredTypeRace} inferred-type refresh races, ${reregistered} legacy re-registered removed queries, ${staleLegacy} stale legacy snapshots, ${legacyCacheEvicted} stale legacy attr caches evicted (seed ${seed})`);
+console.log(`FUZZ-SCHEMA PASSED: ${plan.script.length} ops, ${legacy.outcomes.filter((o) => o.kind === "checkpoint").length} checkpoints, ${allowed} allowed differences, ${multiConflict} multi-conflict unique values, ${inferredTypeRace} inferred-type refresh races, ${reregistered} legacy re-registered removed queries, ${staleLegacy} stale legacy snapshots, ${sameInstantHits.size} legacy same-instant date cache reads, ${legacyCacheEvicted} stale legacy attr caches evicted (seed ${seed})`);

@@ -603,7 +603,11 @@ jobs:
           # run on seeds-1); run them together instead of serialising them
           # (~370s nightly, ~240s PR) behind each other.
           FUZZ_SCHEMA_JOBS: '2'
-          FUZZ_STORAGE_SEEDS: "201 202 203"
+          # 104830 (nightly run 47770264863) caught legacy's non-snapshot
+          # `fields` preload failing a $files view rule on a just-deleted file
+          # and the stale-session rule never matching url-bearing results; it
+          # fills the second two-job wave, so it costs no wall time.
+          FUZZ_STORAGE_SEEDS: "201 202 203 104830"
           FUZZ_STORAGE_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '160' || '80' }}
           # storage seeds wait on uploads / downloads; four at a time keeps
           # the nightly's five-per-leg work to two short waves.
@@ -632,9 +636,11 @@ jobs:
           FUZZ_WEBHOOKS_SEEDS: "501 502"
           FUZZ_WEBHOOKS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '36' || '18' }}
           FUZZ_WEBHOOKS_JOBS: "1"
-          # auth flows are cheap HTTP/socket round trips: three seeds on the
-          # replay leg at PR depth, ten at nightly depth.
-          FUZZ_AUTH_SEEDS: "501 502 503"
+          # auth flows are cheap HTTP/socket round trips: four seeds on the
+          # replay leg at PR depth, ten at nightly depth. 104831 (nightly run
+          # 47770264863) deleted a user a guest was linked to; its action is
+          # past PR depth, so the fixed-prefix U5 delete pins that shape.
+          FUZZ_AUTH_SEEDS: "501 502 503 104831"
           FUZZ_AUTH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '30' }}
           FUZZ_AUTH_JOBS: "1"
           # server-side schema planner (push/plan + push/apply): a seed is

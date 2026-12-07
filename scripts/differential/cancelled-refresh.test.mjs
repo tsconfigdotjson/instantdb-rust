@@ -6,7 +6,7 @@
 // refresh, other legacy errors, and subscription differences legacy's own
 // fresh probe does not explain.
 import assert from "node:assert/strict";
-import { isLegacyCancelledRefreshError, legacyCancelledRefresh } from "./lib.mjs";
+import { isLegacyCancelledRefreshError, isLegacyPreloadRaceRefreshError, legacyCancelledRefresh } from "./lib.mjs";
 
 const SESSIONS = ["G", "U1", "U2", "ADM"];
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
@@ -83,3 +83,69 @@ assert.equal(check(checkpoint(), checkpoint()), false);
 // only checkpoints
 assert.equal(check({ ...seed9, kind: "query" }, { ...checkpoint(), kind: "query" }), false);
 console.log("cancelled-refresh: rust errors, stale rust sessions and other differences still fail");
+
+// ---------------------------------------------------------------------------
+// the same consequence from legacy's non-snapshot `fields` preload (nightly
+// storagefuzz seed 104830 periodic-50, run 47770264863): a $files view rule
+// evaluated on an entity deleted between the query and the preload
+const MSG =
+  "Could not evaluate permission rule for `$files.view`. You may have a typo. Debug this in the sandbox and then update your permission rules.";
+const preloadErr = (over = {}) => ({
+  status: 400,
+  type: "permission-evaluation-failed",
+  message: MSG,
+  hint: { rule: ["$files", "view"], error: { type: "OVERLOAD_NOT_FOUND", message: MSG, hint: "You may have a typo" } },
+  ...over,
+});
+const FILES_FIELDS = JSON.stringify({ $files: { $: { fields: ["path", "size", "content-type"], where: { path: { $like: "u/%" } } } } });
+const FILES_ALL = JSON.stringify({ $files: { $: { order: { path: "desc" } } } });
+const LINKED_FIELDS = JSON.stringify({ sf: { file: { $: { fields: ["path"] } } } });
+const S3 = ["ADMIN", "GUEST", "USER"];
+const OLD_F = { triples: [["f1", "path", "u/a.txt"]] };
+const NEW_F = { triples: [["f1", "path", "u/a.txt"], ["f2", "path", "u/b.txt"]] };
+const storageCheckpoint = (over = {}) => ({
+  i: 123,
+  kind: "checkpoint",
+  state: Object.fromEntries(S3.map((s) => [s, { subs: { [FILES_FIELDS]: NEW_F }, refreshErrors: [], ...(over[s] ?? {}) }])),
+});
+const storageProbes = (over = {}) => Object.fromEntries(S3.map((s) => [s, { [FILES_FIELDS]: over[s] ?? NEW_F }]));
+const preloadCheck = (l, r, lf = storageProbes(), rf = storageProbes()) =>
+  legacyCancelledRefresh(l, r, lf, rf, (e) => e.message, S3, (e, _m, ls) => isLegacyPreloadRaceRefreshError(e, ls));
+
+// the seed 104830 shape, with and without the session already behind
+const raced = storageCheckpoint({ USER: { subs: { [FILES_FIELDS]: OLD_F }, refreshErrors: [preloadErr()] } });
+assert.equal(preloadCheck(raced, storageCheckpoint()), true, "seed 104830 shape is excused");
+assert.equal(preloadCheck(storageCheckpoint({ USER: { refreshErrors: [preloadErr()] } }), storageCheckpoint()), true);
+// a nested `fields` form on the rule's etype takes the same preload path
+assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [LINKED_FIELDS]: NEW_F } }), true, "nested fields form");
+console.log("cancelled-refresh: fields-preload race shape excused");
+
+// without a `fields` projection on that etype legacy checks the rows its
+// query read (no separate preload), so the error is not this race
+assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [FILES_ALL]: NEW_F } }), false, "no fields form");
+assert.equal(
+  isLegacyPreloadRaceRefreshError(preloadErr({ hint: { rule: ["sf", "view"], error: { type: "OVERLOAD_NOT_FOUND" } } }), {
+    subs: { [FILES_FIELDS]: NEW_F },
+  }),
+  false,
+  "fields form on another etype",
+);
+// other rule kinds, CEL errors, types and statuses
+for (const e of [
+  preloadErr({ hint: { rule: ["$files", "delete"], error: { type: "OVERLOAD_NOT_FOUND" } } }),
+  preloadErr({ hint: { rule: ["$files", "view"], error: { type: "NO_SUCH_FIELD" } } }),
+  preloadErr({ hint: { rule: ["$files", "view"] } }),
+  preloadErr({ type: "permission-denied" }),
+  preloadErr({ status: 500 }),
+]) {
+  assert.equal(isLegacyPreloadRaceRefreshError(e, { subs: { [FILES_FIELDS]: NEW_F } }), false, `${e.type} ${e.status} ${JSON.stringify(e.hint)}`);
+}
+// this predicate does not excuse the cancelled-computation shapes
+assert.equal(preloadCheck(storageCheckpoint({ USER: { refreshErrors: [err(null, 500, YIKES)] } }), storageCheckpoint()), false);
+// rust failing the rule too is a real failure
+assert.equal(preloadCheck(raced, storageCheckpoint({ USER: { refreshErrors: [preloadErr()] } })), false, "rust error kept");
+// legacy's own fresh probe disagrees with rust (the rule fails on current data)
+assert.equal(preloadCheck(raced, storageCheckpoint(), storageProbes({ USER: OLD_F })), false, "legacy probe disagrees");
+// rust's session missed the refresh legacy failed
+assert.equal(preloadCheck(raced, storageCheckpoint({ USER: { subs: { [FILES_FIELDS]: OLD_F } } }), storageProbes(), storageProbes({ USER: NEW_F })), false, "stale rust session");
+console.log("cancelled-refresh: fields-preload race keeps rust errors, stale rust sessions and other shapes failing");
