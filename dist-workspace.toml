@@ -15,6 +15,9 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
+# Build only the shipped package (`cargo build -p instant-server`), not the
+# whole workspace (instant-loadtest etc.)
+precise-builds = true
 # Run plan + build on pull requests and upload the artifacts, never publish
 pr-run-mode = "upload"
 # Checksums: a .sha256 next to every archive plus one combined sha256.sum

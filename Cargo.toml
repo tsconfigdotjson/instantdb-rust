@@ -23,6 +23,11 @@ codegen-units = 1
 opt-level = 3
 debug = false
 
+# The release workflow (dist, .github/workflows/release.yml) builds with this
+# profile: the same settings as the Docker image's --release build.
+[profile.dist]
+inherits = "release"
+
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
