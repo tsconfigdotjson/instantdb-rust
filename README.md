@@ -91,7 +91,7 @@ $Asset = "instant-server-x86_64-pc-windows-msvc.zip"
 $Base = "https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$Version"
 Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
 Invoke-WebRequest "$Base/$Asset.sha256" -OutFile "$Asset.sha256"
-$Expected = (Get-Content "$Asset.sha256").Split(" ")[0]
+$Expected = (Get-Content "$Asset.sha256" -TotalCount 1).Split(" ")[0]
 if ((Get-FileHash $Asset -Algorithm SHA256).Hash -ne $Expected) { throw "checksum mismatch" }
 # optional, with the GitHub CLI
 gh attestation verify $Asset --repo tsconfigdotjson/instantdb-rust
@@ -103,8 +103,9 @@ Expand-Archive $Asset -DestinationPath instant-server
 <summary>Optional: one-line installers</summary>
 
 If you're comfortable piping a script to your shell, each release also has
-installer scripts that pick the right archive, check it, and put
-`instant-server` in `~/.cargo/bin`:
+installer scripts that pick the right archive and put `instant-server` in
+`~/.cargo/bin` (the shell one also checks the archive's SHA-256; the
+PowerShell one doesn't):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.sh | sh
