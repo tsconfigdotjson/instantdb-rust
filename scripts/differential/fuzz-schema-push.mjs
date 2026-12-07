@@ -864,13 +864,19 @@ async function cliStep(label, schema) {
     if (!a) return [];
     return rename ? [["update-attr", { id: a.id, "forward-identity": [a["forward-identity"][0], e, newLabel] }]] : [["delete-attr", a.id]];
   };
+  await cliApply(`${label}/cli-${rename ? "rename" : "delete"}`, stepsFor, `${e}.${l}`);
+}
+// POST schema/steps/apply with each server's own steps (stepsFor(name)) and
+// compare the responses
+async function cliApply(label, stepsFor, request) {
   const res = await both((n) => call(n, "POST", `/dash/apps/:app/schema/steps/apply`, { steps: stepsFor(n) }));
   stats.cliSteps++;
   const view = (n) =>
     res[n].status === 200
       ? { status: 200, keys: Object.keys(res[n].body).sort(), steps: norm(n, res[n].body.steps), transactionKeys: Object.keys(res[n].body.transaction ?? {}).sort(), "indexing-jobs": res[n].body["indexing-jobs"] ?? null }
       : errView(n, res[n]);
-  compare(`${label}/cli-${rename ? "rename" : "delete"}`, { legacy: view("legacy"), rust: view("rust") }, `${e}.${l}`);
+  compare(label, { legacy: view("legacy"), rust: view("rust") }, request);
+  return res;
 }
 const lastPullBy = { legacy: null, rust: null };
 // Legacy's pull (and the plan after it) reads its attr cache, which a write's
@@ -1226,7 +1232,68 @@ async function deadlockProbe() {
   throw new Error("fixed/deadlock: no attempt made rust's remove-index batch a deadlock victim");
 }
 
+// update-attr renames onto a name that is already live, the way instant-cli
+// sends them (seed 610 round 71 cli-rename, run 47728203792: posts.title ->
+// title2 while posts.title2 existed). Legacy's update-multi! writes the attrs
+// row before the triples and the idents, so each of these fails on the attrs
+// table (its etype/label unique constraints or the trg_attrs_unique_names
+// trigger): "Record not unique: attr", never the idents' "`x` already exists
+// on `y`". The random rounds only reach this when a cli-rename happens to
+// land on a taken `<label>2`.
+async function renameCollisionProbe() {
+  const d = {
+    entities: {
+      rnm: { attrs: { a: attrDef("string", { required: false }), a2: attrDef("string", { required: false }) }, links: {} },
+      rnmPeer: { attrs: { n: attrDef("number", { required: false }) }, links: {} },
+    },
+    links: { rnmPeers: { forward: { on: "rnm", has: "one", label: "peer" }, reverse: { on: "rnmPeer", has: "many", label: "rnms" } } },
+    rooms: {},
+  };
+  await push("fixed/rename-collision/add", "dash", "apply", { schema: d, check_types: true, supports_background_updates: false });
+  await writeData("fixed/rename-collision/data", [
+    ["update", "rnm", mk(), { a: "dup" }],
+    ["update", "rnm", mk(), { a: "dup" }],
+  ]);
+  await pullBoth("fixed/rename-collision/pull");
+  const attr = (n, key) => {
+    const a = (lastPullBy[n]?.attrs ?? []).find((x) => attrKey(x) === key);
+    if (!a) throw new Error(`fixed/rename-collision: ${n} pulled no ${key}`);
+    return a;
+  };
+  const fwd = (n, key, etype, label) => {
+    const a = attr(n, key);
+    return [["update-attr", { id: a.id, "forward-identity": [a["forward-identity"][0], etype, label] }]];
+  };
+  // forward onto another live attr's forward name (the seed 610 shape)
+  await cliApply("fixed/rename-collision/forward", (n) => fwd(n, "rnm.a", "rnm", "a2"), "rnm.a -> a2");
+  // ...while also making it unique over duplicate values: the attrs row
+  // still fails before the triples' av_index
+  await cliApply(
+    "fixed/rename-collision/forward-unique",
+    (n) => {
+      const s = fwd(n, "rnm.a", "rnm", "a2");
+      s[0][1]["unique?"] = true;
+      return s;
+    },
+    "rnm.a -> a2, unique",
+  );
+  // forward onto a link's reverse name (the BEFORE trigger)
+  await cliApply("fixed/rename-collision/onto-reverse", (n) => fwd(n, "rnm.a", "rnmPeer", "rnms"), "rnm.a -> rnmPeer.rnms");
+  // a link's reverse onto a live forward name
+  await cliApply(
+    "fixed/rename-collision/reverse",
+    (n) => {
+      const a = attr(n, "rnm.peer");
+      return [["update-attr", { id: a.id, "reverse-identity": [a["reverse-identity"][0], "rnm", "a"] }]];
+    },
+    "rnmPeer.rnms -> rnm.a",
+  );
+  // nothing was renamed on either server
+  await pullBoth("fixed/rename-collision/pull-after");
+}
+
 async function fixedSuffix() {
+  await renameCollisionProbe();
   await uniqueLinkProbe();
   await deadlockProbe();
   const pulled = await pullBoth("fixed/pull-final");

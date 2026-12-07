@@ -942,8 +942,8 @@ async fn insert_with_required<'e, E: PgExecutor<'e>>(
 
 /// Update an attr in place (rename identities, toggle unique/index/cardinality,
 /// on-delete). Rewrites derived triple flags for existing rows.
-pub async fn update<'e, E: PgExecutor<'e>>(
-    exec: E,
+pub async fn update(
+    conn: &mut PgConnection,
     app_id: Uuid,
     existing: &Attr,
     patch: &Value,
@@ -987,26 +987,26 @@ pub async fn update<'e, E: PgExecutor<'e>>(
     validate_ident_names_input(app_id, patch)?;
     validate_link_values(patch, false)?;
 
+    // Legacy update-multi! (attr.clj:583-655) is one statement whose CTEs
+    // all feed its final UNION ALL: `triple-updates` reads `attr-updates`,
+    // and `ident-updates` is read last, so Postgres writes the attrs row,
+    // then the triples, then the idents. A step that breaks more than one
+    // constraint therefore always fails on the attrs row first: a rename onto
+    // a live name is `attrs_etype_label_unique` (or the
+    // `trg_attrs_unique_names` BEFORE trigger), "Record not unique: attr",
+    // never the idents table's `app_ident_uq` ("`x` already exists on `y`").
+    // Unreferenced data-modifying CTEs run in an unspecified order (Postgres
+    // ran this function's old single statement idents-first), so the three
+    // writes are separate statements in legacy's order.
+    let violation = |e: sqlx::Error| crate::triple::translate_attr_write_violation(e, &updated);
     sqlx::query(
         r#"
-        WITH attr_up AS (
-          UPDATE attrs SET value_type = $3, cardinality = $4, is_unique = $5, is_indexed = $6,
-                 is_required = COALESCE($7, is_required),
-                 on_delete = CASE WHEN $8 THEN 'cascade'::attr_on_delete END,
-                 on_delete_reverse = CASE WHEN $9 THEN 'cascade'::attr_on_delete END,
-                 etype = $10, label = $11, reverse_etype = $12, reverse_label = $13
-          WHERE app_id = $1 AND id = $2
-        ), fwd_up AS (
-          UPDATE idents SET etype = $10, label = $11
-          WHERE app_id = $1 AND attr_id = $2 AND id = $14
-        ), rev_up AS (
-          UPDATE idents SET etype = $12, label = $13
-          WHERE app_id = $1 AND attr_id = $2 AND id = $15 AND $15 IS NOT NULL
-        )
-        UPDATE triples SET ea = $16, eav = $17, av = $18, ave = $19, vae = $20
-        WHERE app_id = $1 AND attr_id = $2
-          AND (ea IS DISTINCT FROM $16 OR eav IS DISTINCT FROM $17 OR av IS DISTINCT FROM $18
-               OR ave IS DISTINCT FROM $19 OR vae IS DISTINCT FROM $20)
+        UPDATE attrs SET value_type = $3, cardinality = $4, is_unique = $5, is_indexed = $6,
+               is_required = COALESCE($7, is_required),
+               on_delete = CASE WHEN $8 THEN 'cascade'::attr_on_delete END,
+               on_delete_reverse = CASE WHEN $9 THEN 'cascade'::attr_on_delete END,
+               etype = $10, label = $11, reverse_etype = $12, reverse_label = $13
+        WHERE app_id = $1 AND id = $2
         "#,
     )
     .bind(app_id)
@@ -1024,16 +1024,52 @@ pub async fn update<'e, E: PgExecutor<'e>>(
     .bind(&updated.label)
     .bind(&updated.reverse_etype)
     .bind(&updated.reverse_label)
-    .bind(updated.forward_ident)
-    .bind(updated.reverse_ident)
+    .execute(&mut *conn)
+    .await
+    .map_err(violation)?;
+    sqlx::query(
+        r#"
+        UPDATE triples SET ea = $3, eav = $4, av = $5, ave = $6, vae = $7
+        WHERE app_id = $1 AND attr_id = $2
+          AND (ea IS DISTINCT FROM $3 OR eav IS DISTINCT FROM $4 OR av IS DISTINCT FROM $5
+               OR ave IS DISTINCT FROM $6 OR vae IS DISTINCT FROM $7)
+        "#,
+    )
+    .bind(app_id)
+    .bind(updated.id)
     .bind(updated.flags().ea)
     .bind(updated.flags().eav)
     .bind(updated.flags().av)
     .bind(updated.flags().ave)
     .bind(updated.flags().vae)
-    .execute(exec)
+    .execute(&mut *conn)
     .await
-    .map_err(|e| crate::triple::translate_attr_write_violation(e, &updated))?;
+    .map_err(violation)?;
+    sqlx::query(
+        r#"
+        WITH fwd_up AS (
+          UPDATE idents SET etype = $3, label = $4
+          WHERE app_id = $1 AND attr_id = $2 AND id = $7
+          RETURNING id
+        ), rev_up AS (
+          UPDATE idents SET etype = $5, label = $6
+          WHERE app_id = $1 AND attr_id = $2 AND id = $8 AND $8 IS NOT NULL
+          RETURNING id
+        )
+        SELECT (SELECT count(*) FROM fwd_up) + (SELECT count(*) FROM rev_up)
+        "#,
+    )
+    .bind(app_id)
+    .bind(updated.id)
+    .bind(&updated.etype)
+    .bind(&updated.label)
+    .bind(&updated.reverse_etype)
+    .bind(&updated.reverse_label)
+    .bind(updated.forward_ident)
+    .bind(updated.reverse_ident)
+    .execute(&mut *conn)
+    .await
+    .map_err(violation)?;
     Ok(updated)
 }
 
