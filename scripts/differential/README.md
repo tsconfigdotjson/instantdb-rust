@@ -891,7 +891,12 @@ rotation doesn't run it twice).
   `(entity_id, attr_id)`, so which of several invalid values it reports
   follows server-chosen attr ids) run between rounds so the indexing jobs a plan creates meet real data, and now
   and then an attr is deleted or renamed through `schema/steps/apply` (the
-  CLI's path), so plans meet renamed and soft-deleted attrs. A fixed prefix
+  CLI's path), so plans meet renamed and soft-deleted attrs; the fixed
+  `fixed/rename-collision` probe sends such renames onto names that are
+  already live (another attr's forward name, while also flipping `unique?`
+  over duplicates, a link's reverse name, and a reverse onto a forward name),
+  which legacy refuses from the attrs table ("Record not unique: attr",
+  seed 610 round 71, push run 47728203792). A fixed prefix
   per seed covers a realistic first push (pulled system namespaces plus user
   entities and links), data that breaks every job kind (duplicates under
   `unique`, a missing / null value under `required`, a string under a

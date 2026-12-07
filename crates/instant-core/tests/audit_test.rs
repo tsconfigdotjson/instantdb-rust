@@ -359,6 +359,82 @@ async fn duplicate_attr_name_is_record_not_unique() {
     assert_eq!(err.hint.unwrap()["record-type"], json!("ident"));
 }
 
+/// attr.clj:583-655 (`update-multi!`): the attrs row is written before the
+/// triples and the idents, so an update-attr that renames onto a live name
+/// fails on `attrs_etype_label_unique` / `attrs_reverse_etype_label_unique`
+/// or the `trg_attrs_unique_names` trigger ("Record not unique: attr"),
+/// never on the idents' `app_ident_uq` (CI run 47728203792, schema-push seed
+/// 610 round 71 cli-rename).
+#[tokio::test]
+async fn rename_onto_live_name_is_record_not_unique_attr() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (title, title2, owner) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(Uuid::new_v4(), "posts", "id", true, false, json!({})),
+            blob(title, "posts", "title", false, false, json!({})),
+            blob(title2, "posts", "title2", false, false, json!({})),
+            link(owner, "posts", "owner", "people", "posts", json!({})),
+        ]),
+    )
+    .await
+    .unwrap();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    transact_json(
+        &pool,
+        app,
+        json!([
+            ["add-triple", a, title, "dup"],
+            ["add-triple", b, title, "dup"],
+        ]),
+    )
+    .await
+    .unwrap();
+    let rename = |id: Uuid, fwd: Value, extra: Value| {
+        let mut patch = json!({"id": id, "forward-identity": fwd});
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                patch[k] = v;
+            }
+        }
+        json!([["update-attr", patch]])
+    };
+    let cases = [
+        // forward name of another live attr (the seed 610 shape)
+        rename(title, json!([Uuid::new_v4(), "posts", "title2"]), json!({})),
+        // ...while also making the attr unique over duplicate values: the
+        // attrs row still fails before the triples' av_index
+        rename(
+            title,
+            json!([Uuid::new_v4(), "posts", "title2"]),
+            json!({"unique?": true}),
+        ),
+        // a link's reverse name (the BEFORE trigger on attrs)
+        rename(title, json!([Uuid::new_v4(), "people", "posts"]), json!({})),
+        // a link's reverse renamed onto a live forward name
+        json!([["update-attr", {
+            "id": owner,
+            "reverse-identity": [Uuid::new_v4(), "posts", "title"]
+        }]]),
+    ];
+    for steps in cases {
+        let err = transact_json(&pool, app, steps.clone()).await.unwrap_err();
+        assert_eq!(err.error_type, "record-not-unique", "{steps}");
+        assert_eq!(err.message, "Record not unique: attr", "{steps}");
+        assert_eq!(err.hint, Some(json!({"record-type": "attr"})), "{steps}");
+    }
+    // nothing was renamed
+    let attrs = instant_core::attr::get_by_app_id(&pool, app).await.unwrap();
+    assert!(attrs.by_fwd_name("posts", "title").is_some());
+    assert_eq!(
+        attrs.by_fwd_name("posts", "title2").map(|a| a.id),
+        Some(title2)
+    );
+}
+
 /// attr.clj:334-350 (`validate-add-required!`) and :533-580
 /// (`validate-update-required!`).
 #[tokio::test]
