@@ -1282,8 +1282,10 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions, excusa
 // Only this exact shape is excusable: a refresh error typed
 // permission-evaluation-failed / 400 for a *view* rule whose CEL error is
 // OVERLOAD_NOT_FOUND, on a session that holds a subscription with a `fields`
-// projection on that rule's etype (the only path that re-reads entities
-// outside the query). The caller still requires legacyCancelledRefresh's
+// projection on a form keyed by that rule's etype (the only path that re-reads
+// entities outside the query; a nested link form is keyed by its label, which
+// this predicate can't resolve without attrs, so it is not recognised). The
+// caller still requires legacyCancelledRefresh's
 // conditions: rust has no such error, rust's session equals its fresh probes,
 // and legacy's own fresh probe explains every subscription that differs (a
 // rule that really fails on current data fails legacy's fresh probe too).

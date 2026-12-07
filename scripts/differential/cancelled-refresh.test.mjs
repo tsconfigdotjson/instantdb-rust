@@ -116,9 +116,10 @@ const preloadCheck = (l, r, lf = storageProbes(), rf = storageProbes()) =>
 const raced = storageCheckpoint({ USER: { subs: { [FILES_FIELDS]: OLD_F }, refreshErrors: [preloadErr()] } });
 assert.equal(preloadCheck(raced, storageCheckpoint()), true, "seed 104830 shape is excused");
 assert.equal(preloadCheck(storageCheckpoint({ USER: { refreshErrors: [preloadErr()] } }), storageCheckpoint()), true);
-// a nested `fields` form on the rule's etype takes the same preload path
-assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [LINKED_FIELDS]: NEW_F } }), true, "nested fields form");
 console.log("cancelled-refresh: fields-preload race shape excused");
+// a nested link form is keyed by the link label (`file`), not the etype, and
+// the predicate has no attrs to resolve it: it is not recognised (kept strict)
+assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [LINKED_FIELDS]: NEW_F } }), false, "nested link fields form");
 
 // without a `fields` projection on that etype legacy checks the rows its
 // query read (no separate preload), so the error is not this race
