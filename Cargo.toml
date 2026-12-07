@@ -6,6 +6,8 @@ members = ["crates/instant-core", "crates/instant-server", "crates/instant-loadt
 edition = "2021"
 version = "0.1.0"
 license = "MIT"
+repository = "https://github.com/tsconfigdotjson/instantdb-rust"
+homepage = "https://instantdbrust.com"
 
 [workspace.lints.clippy]
 # InstantError is intentionally a plain enum mirroring the legacy wire errors;

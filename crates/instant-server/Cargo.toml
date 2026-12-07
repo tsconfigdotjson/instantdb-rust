@@ -2,6 +2,10 @@
 name = "instant-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Self-hosted, wire-compatible InstantDB sync server on Postgres"
 
 [lints]
 workspace = true
@@ -43,3 +47,15 @@ mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
+
+# `cargo binstall --git https://github.com/tsconfigdotjson/instantdb-rust instant-server`
+# fetches the prebuilt archive the dist release workflow uploads (once a
+# version tag exists) instead of compiling. Layout matches dist's archives.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"

@@ -24,3 +24,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+
+# Not shipped by the release workflow (dist-workspace.toml); only instant-server is.
+[package.metadata.dist]
+dist = false
