@@ -698,8 +698,10 @@ fn where_scalar(x: &Value) -> bool {
 
 /// The problem legacy reports for a where args map its `::where-args-map`
 /// spec refuses, as (`expected`, `in` tail after the where path), or `None`
-/// when the spec admits it. That spec is `(s/keys :opt-un [...])` over the
-/// known operators, so every operator's own spec runs and each failure is a
+/// when the spec admits it. Legacy first renames `$ne` to `$not`
+/// (`normalize-ne-to-not`, instaql.clj:241-248: a `$not` beside it takes the
+/// `$ne` value). The spec is `(s/keys :opt-un [...])` over the known
+/// operators, so every operator's own spec runs and each failure is a
 /// problem (an unknown key fails only the later `where-value-valid-keys?`,
 /// which `s/and` doesn't reach when a key's spec failed):
 ///
@@ -708,50 +710,62 @@ fn where_scalar(x: &Value) -> bool {
 ///   problem at `[key index]` for every element that is not a string,
 ///   number, boolean or null (the unresolved predicate symbol `every`
 ///   quotes, so no namespace);
-/// - `$isNull`: `boolean?`; `$not` / `$ne`:
-///   `instant.db.instaql/where-value-valid?`; a comparator or `$like` bound:
-///   `::comparator`'s last branch, `boolean?`.
+/// - `$isNull`: `boolean?`; `$not`: `instant.db.instaql/where-value-valid?`;
+/// - a comparator or `$like` bound: `::comparator`, an `s/or` whose three
+///   branch problems each add the branch to the spec path; the last,
+///   `boolean?`, is kept.
 ///
 /// best-problem (exception.clj:543-552) sorts by `[(count path) (count in)
-/// (last in)]` and keeps the last: the problems' spec paths tie, so an
-/// element problem beats a key's, the highest index wins among elements and
-/// the greatest key (keyword order) among keys, a tie going to the later.
+/// (last in)]` and keeps the last: a comparator's problem (one more spec
+/// path segment) beats every other, then an element problem (one more `in`
+/// segment) beats a key's, the highest index wins among elements and the
+/// greatest key (keyword order) among keys, a tie going to the later.
 fn where_args_problem(m: &Map<String, Value>) -> Option<(&'static str, Vec<Value>)> {
-    let mut problems: Vec<(&'static str, Vec<Value>)> = vec![];
+    // (spec path depth beyond the key, expected, `in` tail)
+    let mut problems: Vec<(u8, &'static str, Vec<Value>)> = vec![];
+    let has_ne = m.contains_key("$ne");
     for (k, val) in m {
-        match k.as_str() {
+        let key = match k.as_str() {
+            "$not" if has_ne => continue,
+            "$ne" => "$not",
+            k => k,
+        };
+        match key {
             "$in" | "in" => match val {
                 Value::Array(a) => problems.extend(
                     a.iter()
                         .enumerate()
                         .filter(|(_, x)| !(x.is_null() || where_scalar(x)))
-                        .map(|(i, _)| ("in-value-valid?", vec![json!(k), json!(i)])),
+                        .map(|(i, _)| (0, "in-value-valid?", vec![json!(key), json!(i)])),
                 ),
-                _ => problems.push(("vector?", vec![json!(k)])),
+                _ => problems.push((0, "vector?", vec![json!(key)])),
             },
-            "$isNull" if !val.is_boolean() => problems.push(("boolean?", vec![json!(k)])),
-            "$not" | "$ne" if !where_scalar(val) => {
-                problems.push(("instant.db.instaql/where-value-valid?", vec![json!(k)]))
+            "$isNull" if !val.is_boolean() => problems.push((0, "boolean?", vec![json!(key)])),
+            "$not" if !where_scalar(val) => {
+                problems.push((0, "instant.db.instaql/where-value-valid?", vec![json!(key)]))
             }
             "$gt" | "$gte" | "$lt" | "$lte" | "$like" | "$ilike" if !where_scalar(val) => {
-                problems.push(("boolean?", vec![json!(k)]))
+                problems.push((1, "boolean?", vec![json!(key)]))
             }
             _ => {}
         }
     }
     // `max_by` keeps the last of equal maxima, like `(last (sort-by ...))`
-    problems.into_iter().max_by(|(_, a), (_, b)| {
-        a.len()
-            .cmp(&b.len())
-            .then_with(|| match (a.last(), b.last()) {
-                (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_u64().cmp(&y.as_u64()),
-                // keyword names: String.compareTo, UTF-16 code units
-                (Some(Value::String(x)), Some(Value::String(y))) => {
-                    x.encode_utf16().cmp(y.encode_utf16())
-                }
-                _ => std::cmp::Ordering::Equal,
-            })
-    })
+    problems
+        .into_iter()
+        .max_by(|(pa, _, a), (pb, _, b)| {
+            pa.cmp(pb)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| match (a.last(), b.last()) {
+                    (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_u64().cmp(&y.as_u64()),
+                    // keyword names: String.compareTo, UTF-16 code units
+                    (Some(Value::String(x)), Some(Value::String(y))) => {
+                        x.encode_utf16().cmp(y.encode_utf16())
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                })
+        })
+        .map(|(_, expected, tail)| (expected, tail))
 }
 
 // ---------------------------------------------------------------------------

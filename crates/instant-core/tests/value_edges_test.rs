@@ -534,14 +534,21 @@ fn where_spec_problems_name_legacys_best_problem() {
         problem(json!({"$in": {}})),
         (s("vector?"), at(json!(["$in"])))
     );
-    // a key's own spec, at the key
+    // a key's own spec, at the key; legacy renames `$ne` to `$not` first
+    // (normalize-ne-to-not; PR #156 run 47766226911, `$ne {"n": [...]}`)
+    let not_valid = || s("instant.db.instaql/where-value-valid?");
     assert_eq!(
         problem(json!({"$ne": null})),
-        (
-            s("instant.db.instaql/where-value-valid?"),
-            at(json!(["$ne"]))
-        )
+        (not_valid(), at(json!(["$not"])))
     );
+    assert_eq!(
+        problem(json!({"$not": 1, "$ne": [1]})),
+        (not_valid(), at(json!(["$not"])))
+    );
+    assert!(instant_core::instaql::parse_query(
+        &json!({"vd": {"$": {"where": {"a": {"$not": [1], "$ne": 1}}}}})
+    )
+    .is_ok());
     assert_eq!(
         problem(json!({"$gt": {}})),
         (s("boolean?"), at(json!(["$gt"])))
@@ -550,19 +557,31 @@ fn where_spec_problems_name_legacys_best_problem() {
         problem(json!({"$isNull": 1})),
         (s("boolean?"), at(json!(["$isNull"])))
     );
-    // keys tie on `in` length: the greatest key name wins
+    // a comparator's `s/or` branch makes its spec path one longer: it beats
+    // every other problem (legacy, PR #156 run 47766226911)
     assert_eq!(
         problem(json!({"$isNull": 1, "$gt": {}})),
-        (s("boolean?"), at(json!(["$isNull"])))
+        (s("boolean?"), at(json!(["$gt"])))
     );
     assert_eq!(
         problem(json!({"$gt": {}, "$ne": null})),
-        (
-            s("instant.db.instaql/where-value-valid?"),
-            at(json!(["$ne"]))
-        )
+        (s("boolean?"), at(json!(["$gt"])))
     );
-    // an element problem is one segment longer than any key's
+    assert_eq!(
+        problem(json!({"$in": [{}], "$lte": []})),
+        (s("boolean?"), at(json!(["$lte"])))
+    );
+    // comparators tie: the greatest key name wins
+    assert_eq!(
+        problem(json!({"$lt": {}, "$gt": {}})),
+        (s("boolean?"), at(json!(["$lt"])))
+    );
+    // other keys tie on `in` length: the greatest key name wins
+    assert_eq!(
+        problem(json!({"$not": null, "$isNull": 1})),
+        (not_valid(), at(json!(["$not"])))
+    );
+    // an element problem's `in` is one segment longer than a key's
     assert_eq!(
         problem(json!({"$ne": null, "$in": [{}]})),
         (s("in-value-valid?"), at(json!(["$in", 0])))
