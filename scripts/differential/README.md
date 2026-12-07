@@ -75,6 +75,62 @@ leg passed, `legs.sh coverage` runs `coverage.mjs --check` on the union of
 the legs' coverage records. Without `LAYERS` and `SHARD`, `run.sh` runs
 everything and checks coverage itself, as before.
 
+### Scheduled runs and fresh seeds
+
+CI's `schedule` fires four times a day, at 03:17, 09:17, 15:17 and 21:17 UTC
+(23:17, 05:17, 11:17 and 17:17 in America/Barbados, UTC-4). GitHub often
+starts scheduled runs hours late, so each scheduled run has its own
+concurrency group: a late run neither cancels nor waits on the previous one.
+The 03:17 run is the full CI, as before. The other three run only
+`build rust server`, the differential legs and their merge. The skipped jobs
+are lint, audit, tests, SDK suites and docker. Their results don't change on
+an unchanged `main`.
+
+Every scheduled run (and a manual run with `nightly`) runs the differential
+legs at nightly depth. That means the same rounds, seed counts, concurrency
+and 120-minute leg timeout as the old once-a-day nightly. What changed is
+which seeds run. A seeded layer runs its pinned regression seeds (the
+`FUZZ_*_SEEDS` lists in ci.yml, the same lists a PR runs) plus N fresh seeds
+from `FUZZ_FRESH_SEEDS`:
+
+```
+FUZZ_FRESH_SEEDS="fuzz:40 perms:12 presence:8 fuzzschema:4 storagefuzz:7 syncfuzz:7
+  streamfuzz:5 webhookfuzz:5 authfuzz:7 schemapush:7 dashfuzz:9 celerrors:7 race:7"
+fresh seeds of a layer = 100000 + FUZZ_SEED_ROTATION*N ... 100000 + FUZZ_SEED_ROTATION*N + N-1
+```
+
+CI sets `FUZZ_SEED_ROTATION` to the workflow run number. Each scheduled run
+therefore gets seeds no earlier run used, above every pinned seed. All legs
+of one run, and a re-run of it, get the same seeds. Pinned + fresh adds up to
+the old nightly seed count of every layer, so leg balance and runtime stay
+where they were. Outside CI the rotation defaults to the current UTC 6-hour
+slot (`date +%s / 21600`). `FUZZ_EXTRA_SEEDS="perms:108115 fuzz:127044"`
+appends specific seeds. Seeds already in a layer's list are skipped, so the
+inventory never sees a duplicate.
+
+`run.sh` prints the whole seed plan (rotation, every layer's seeds and rounds)
+before it boots anything. Each leg's job summary lists the runs it made, with
+their results, a local re-run command per run and the run's knobs (every
+`FUZZ_*` / `TX_CONFLICT_*` / `LAYERS` / `SHARD` / `LAYER_SHARDS` variable).
+The `differential vs legacy server` merge job's summary has the whole run's
+seed table, the failed runs and the commands that re-run them.
+
+To reproduce a failing seed:
+
+```
+# the exact seed set of scheduled run N (same legs, depth and concurrency)
+gh workflow run CI --ref main -f nightly=true -f fuzz_only=true -f seed_rotation=N
+# one seed on top of the pinned ones (no fresh seeds of its own)
+gh workflow run CI --ref main -f nightly=true -f fuzz_only=true -f seeds="perms:108115"
+# locally, with the rust server up (rounds as the summary shows)
+LAYERS=perms FUZZ_PERMS_SEEDS=108115 FUZZ_PERMS_ROUNDS=300 ./scripts/differential/run.sh
+```
+
+`fuzz_only` skips the non-differential jobs, just like the 09:17/15:17/21:17
+runs. Pin a fresh seed that found a bug by adding it to that layer's
+`FUZZ_*_SEEDS` list in ci.yml. It then runs on every PR (a replay of its old
+rotation doesn't run it twice).
+
 ## Pieces
 
 - `docker-compose.yml` — legacy postgres (host :8890), minio (host :9000,
@@ -423,9 +479,9 @@ everything and checks coverage itself, as before.
   runs twenty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141 and 32446); the nightly (`schedule` in ci.yml, or a manual run with
-  the `nightly` input) runs the same seeds at 400 rounds plus a window of 40
-  fresh seeds that moves every day (`FUZZ_SEED_WINDOW`). `run.sh` runs every
-  seed and lists the failing ones at the end.
+  the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
+  (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
+  `run.sh` runs every seed and lists the failing ones at the end.
 - `fuzz-schema.mjs` — seeded **schema evolution** interleaved with data and
   subscriptions, which no other layer generates. A fixed catalog plus
   seed-chosen values drives inline `add-attr` (blob and ref, forward and
@@ -912,7 +968,8 @@ everything and checks coverage itself, as before.
   are named, pinned exceptions in the script (`EXCEPTIONS`), each driven by
   the fixed prefix of every seed. `node fuzz-dash.mjs <app> <app> <token>
   [seed] [rounds]`; seeds 701-703 at 80 rounds per PR (`FUZZ_DASH_SEEDS` /
-  `FUZZ_DASH_ROUNDS`), 701-712 at 200 nightly on the dash leg.
+  `FUZZ_DASH_ROUNDS`), twelve at 200 nightly (701-703 + nine fresh) on the
+  dash leg.
 - `cel-errors.mjs` — seeded **CEL runtime errors in permission rules**
   (layer `celerrors`): every rule gets its own namespace and seeded entity,
   and is exercised as a guest (and as a signed-in user for `auth` rules) over

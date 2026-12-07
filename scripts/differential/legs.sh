@@ -8,11 +8,15 @@
 #                               together made each planned run exactly once
 #   ./legs.sh coverage <dir>    coverage.mjs --check over the union of the legs'
 #                               coverage records, as run.sh does for a full run
+#   ./legs.sh summary <dir>     Markdown: the run's seed plan (`seeds`), every
+#                               run's leg and result (`results`), and re-run
+#                               commands; DISPATCH (CI) is the `gh workflow run`
+#                               prefix that re-runs this workflow's depth
 set -euo pipefail
 mode="${1:-}"
 dir="${2:-}"
 if [ -z "$mode" ] || [ -z "$dir" ]; then
-  echo "usage: ./legs.sh inventory|coverage <dir>"; exit 2
+  echo "usage: ./legs.sh inventory|coverage|summary <dir>"; exit 2
 fi
 here="$(cd "$(dirname "$0")" && pwd)"
 legs=$(find "$dir" -mindepth 1 -maxdepth 1 -type d | sort)
@@ -74,7 +78,68 @@ coverage)
   echo "== legacy surface coverage (union of $(echo "$legs" | wc -l) legs) =="
   node "$here/coverage.mjs" --check "$merged"
   ;;
+summary)
+  plan=""
+  for leg in $legs; do
+    if [ -s "$leg/seeds" ]; then plan="$leg/seeds"; break; fi
+  done
+  echo "### Differential seeds"
+  echo
+  if [ -z "$plan" ]; then
+    echo "No leg wrote a seed plan (see the legs' logs)."; exit 0
+  fi
+  rotation="-" fresh="-" extra="-"
+  IFS=$'\t' read -r _ rotation fresh extra < <(grep $'^rotation\t' "$plan") || true
+  if [ "$fresh" != "-" ]; then
+    echo "Seed rotation **$rotation** (fresh seeds per layer: \`$fresh\`)."
+  else
+    echo "Fixed seeds only."
+  fi
+  if [ "$extra" != "-" ]; then echo "Extra seeds: \`$extra\`."; fi
+  if [ -n "${DISPATCH:-}" ]; then
+    echo
+    if [ "$fresh" != "-" ]; then
+      echo "- this run's whole seed set again: \`$DISPATCH -f seed_rotation=$rotation\`"
+    fi
+    echo "- one seed added to a layer: \`$DISPATCH -f seeds=<layer>:<seed>\`"
+  fi
+  echo
+  echo "| layer | rounds | seeds |"
+  echo "|---|---|---|"
+  while IFS=$'\t' read -r layer var rounds seeds; do
+    [ "$layer" = rotation ] && continue
+    echo "| $layer | \`$var=$rounds\` | $seeds |"
+  done < "$plan"
+  failed=$(for leg in $legs; do
+    [ -f "$leg/results" ] && awk -F'\t' -v leg="$(basename "$leg")" '$2 != "pass" { print $1 "\t" leg "\t" $3 }' "$leg/results" || true
+  done)
+  echo
+  if [ -n "$failed" ]; then
+    echo "#### Failed runs"
+    echo
+    echo "| run | leg | re-run in CI | re-run locally (rust server up, from the repo root) |"
+    echo "|---|---|---|---|"
+    while IFS=$'\t' read -r run leg cmd; do
+      ci="-"
+      if [[ "$run" == *:* ]] && [ -n "${DISPATCH:-}" ]; then ci="\`$DISPATCH -f seeds=$run\`"; fi
+      echo "| \`$run\` | $leg | $ci | \`$cmd\` |"
+    done <<< "$failed"
+  else
+    echo "No run failed."
+  fi
+  echo
+  echo "<details><summary>every run by leg</summary>"
+  echo
+  echo "| leg | run | result |"
+  echo "|---|---|---|"
+  for leg in $legs; do
+    [ -f "$leg/results" ] || { echo "| $(basename "$leg") | (no results) | |"; continue; }
+    awk -F'\t' -v leg="$(basename "$leg")" '{ print "| " leg " | `" $1 "` | " $2 " |" }' "$leg/results"
+  done
+  echo
+  echo "</details>"
+  ;;
 *)
-  echo "usage: ./legs.sh inventory|coverage <dir>"; exit 2
+  echo "usage: ./legs.sh inventory|coverage|summary <dir>"; exit 2
   ;;
 esac

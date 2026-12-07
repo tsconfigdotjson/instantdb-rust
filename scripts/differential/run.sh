@@ -40,7 +40,7 @@ done
 RUNS_DIR="${RUNS_DIR:-}"
 if [ -n "$RUNS_DIR" ]; then
   mkdir -p "$RUNS_DIR"
-  rm -f "$RUNS_DIR/planned" "$RUNS_DIR/ran"
+  rm -f "$RUNS_DIR/planned" "$RUNS_DIR/ran" "$RUNS_DIR/results" "$RUNS_DIR/seeds"
 fi
 declare -A RUN_COUNT=()
 # want <layer>[:<seed>]: whether this invocation makes that run
@@ -59,6 +59,128 @@ want() {
   done
   if [ $((i % n)) -ne $((k - 1)) ]; then return 1; fi
   if [ -n "$RUNS_DIR" ]; then echo "$1" >> "$RUNS_DIR/ran"; fi
+}
+
+# Seed plan. A seeded layer runs its fixed seeds (FUZZ_PERMS_SEEDS, ...: the
+# pinned regression seeds) plus, when FUZZ_FRESH_SEEDS names it, N fresh seeds:
+# FUZZ_FRESH_SEEDS="fuzz:40 perms:12 ..." gives layer L the seeds
+# 100000 + FUZZ_SEED_ROTATION*N ... + N-1, so each rotation explores seeds no
+# other rotation ran (above every fixed seed). CI's scheduled and nightly runs
+# use the workflow run number as the rotation: every scheduled run gets new
+# seeds, every leg of one run (and a re-run of it) the same ones, and a
+# dispatch with `seed_rotation=<n>` replays run n's set. FUZZ_EXTRA_SEEDS=
+# "perms:100123 fuzz:5" appends specific seeds (a manual re-run of a failing
+# seed). A seed already in a layer's list is not added again. The whole plan
+# is printed below, so every seed a run used is in its log; with RUNS_DIR set
+# it also goes to $RUNS_DIR/seeds, and each run's result and re-run command to
+# $RUNS_DIR/results (legs.sh summary).
+#   layer  seeds-var  default-seeds  rounds-var  default-rounds
+SEED_LAYERS=(
+  "conflicts TX_CONFLICT_SEEDS 1,2,3 TX_CONFLICT_TXS 60"
+  "fuzz FUZZ_SEEDS 42,99 FUZZ_ROUNDS 60"
+  "fuzzschema FUZZ_SCHEMA_SEEDS 31,32 FUZZ_SCHEMA_ROUNDS 200"
+  "perms FUZZ_PERMS_SEEDS 7,8,9 FUZZ_PERMS_ROUNDS 120"
+  "presence FUZZ_PRESENCE_SEEDS 101,102,103 FUZZ_PRESENCE_ROUNDS 100"
+  "storagefuzz FUZZ_STORAGE_SEEDS 201,202 FUZZ_STORAGE_ROUNDS 80"
+  "syncfuzz FUZZ_SYNC_SEEDS 301,302,308 FUZZ_SYNC_ROUNDS 60"
+  "streamfuzz FUZZ_STREAMS_SEEDS 401,402 FUZZ_STREAMS_ROUNDS 30"
+  "webhookfuzz FUZZ_WEBHOOKS_SEEDS 501,502 FUZZ_WEBHOOKS_ROUNDS 18"
+  "authfuzz FUZZ_AUTH_SEEDS 501,502,503 FUZZ_AUTH_ROUNDS 40"
+  "schemapush FUZZ_SCHEMAPUSH_SEEDS 601,602,603,607 FUZZ_SCHEMAPUSH_ROUNDS 30"
+  "dashfuzz FUZZ_DASH_SEEDS 701,702,703 FUZZ_DASH_ROUNDS 80"
+  "celerrors FUZZ_CELERRORS_SEEDS 801 FUZZ_CELERRORS_ROUNDS 40"
+  "race FUZZ_RACE_SEEDS 1,2,3 FUZZ_RACE_ROUNDS 30"
+)
+declare -A PLAN_SEEDS=() SEEDS_VAR=() ROUNDS_VAR=() ROUNDS=()
+SEED_ORDER=""
+for row in "${SEED_LAYERS[@]}"; do
+  read -r l sv sd rv rd <<< "$row"
+  SEED_ORDER="$SEED_ORDER $l"
+  SEEDS_VAR[$l]="$sv"
+  ROUNDS_VAR[$l]="$rv"
+  ROUNDS[$l]="${!rv:-$rd}"
+  PLAN_SEEDS[$l]="$(echo ${!sv:-${sd//,/ }})"
+done
+FUZZ_FRESH_SEEDS="${FUZZ_FRESH_SEEDS:-}"
+# (commas also separate entries: a dispatch input is easy to type that way)
+FUZZ_EXTRA_SEEDS="${FUZZ_EXTRA_SEEDS:-}"
+FUZZ_EXTRA_SEEDS="${FUZZ_EXTRA_SEEDS//,/ }"
+for spec in $FUZZ_FRESH_SEEDS $FUZZ_EXTRA_SEEDS; do
+  if [[ "$spec" != *:* ]] || [ -z "${SEEDS_VAR[${spec%%:*}]:-}" ] || ! [[ "${spec#*:}" =~ ^[0-9]+$ ]]; then
+    echo "FUZZ_FRESH_SEEDS / FUZZ_EXTRA_SEEDS entries must be <seeded layer>:<number> (layers:$SEED_ORDER), got: $spec"; exit 1
+  fi
+done
+FUZZ_SEED_ROTATION="${FUZZ_SEED_ROTATION:-}"
+if [ -n "$FUZZ_FRESH_SEEDS" ]; then
+  # outside CI: the current UTC 6-hour slot, printed below
+  FUZZ_SEED_ROTATION="${FUZZ_SEED_ROTATION:-$(( $(date -u +%s) / 21600 ))}"
+  if ! [[ "$FUZZ_SEED_ROTATION" =~ ^[0-9]+$ ]]; then
+    echo "FUZZ_SEED_ROTATION must be a non-negative integer, got: $FUZZ_SEED_ROTATION"; exit 1
+  fi
+fi
+add_seed() {
+  if [[ " ${PLAN_SEEDS[$1]} " != *" $2 "* ]]; then PLAN_SEEDS[$1]="$(echo ${PLAN_SEEDS[$1]} $2)"; fi
+}
+for spec in $FUZZ_FRESH_SEEDS; do
+  n="${spec#*:}"
+  for ((i = 0; i < n; i++)); do add_seed "${spec%%:*}" $((100000 + 10#$FUZZ_SEED_ROTATION * n + i)); done
+done
+for spec in $FUZZ_EXTRA_SEEDS; do add_seed "${spec%%:*}" "$((10#${spec#*:}))"; done
+# seed_rounds <seed> <rounds> "<seed>:<rounds> ...": the rounds for one seed,
+# so a PR run can take a nightly regression seed just past the round that
+# found it while the layer's other seeds keep the PR depth
+seed_rounds() {
+  local seed="$1" rounds="$2" spec
+  for spec in $3; do
+    if [ "${spec%%:*}" = "$seed" ]; then rounds="${spec#*:}"; fi
+  done
+  echo "$rounds"
+}
+# run_rounds <layer> <seed>: the rounds that seed runs at
+run_rounds() {
+  if [ "$1" = schemapush ]; then
+    seed_rounds "$2" "${ROUNDS[$1]}" "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}"
+  else
+    echo "${ROUNDS[$1]}"
+  fi
+}
+# rerun_cmd <run>: the local command that makes that one run again
+rerun_cmd() {
+  local l="${1%%:*}" s="${1#*:}"
+  if [ "$1" != "$l" ] && [ -n "${SEEDS_VAR[$l]:-}" ]; then
+    echo "LAYERS=$l ${SEEDS_VAR[$l]}=$s ${ROUNDS_VAR[$l]}=$(run_rounds "$l" "$s") ./scripts/differential/run.sh"
+  else
+    echo "LAYERS=$l ./scripts/differential/run.sh"
+  fi
+}
+echo "== seed plan =="
+if [ -n "$FUZZ_FRESH_SEEDS" ]; then
+  echo "seed rotation $FUZZ_SEED_ROTATION; fresh seeds per layer: $FUZZ_FRESH_SEEDS"
+else
+  echo "fixed seeds only (FUZZ_FRESH_SEEDS unset)"
+fi
+if [ -n "$FUZZ_EXTRA_SEEDS" ]; then echo "extra seeds: $FUZZ_EXTRA_SEEDS"; fi
+for l in $SEED_ORDER; do
+  printf '%-12s %s=%-4s seeds: %s\n' "$l" "${ROUNDS_VAR[$l]}" "${ROUNDS[$l]}" "${PLAN_SEEDS[$l]}"
+  if [ -n "$RUNS_DIR" ]; then
+    printf '%s\t%s\t%s\t%s\n' "$l" "${ROUNDS_VAR[$l]}" "${ROUNDS[$l]}" "${PLAN_SEEDS[$l]}" >> "$RUNS_DIR/seeds"
+  fi
+done
+if [ -n "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}" ]; then echo "schemapush per-seed rounds: $FUZZ_SCHEMAPUSH_SEED_ROUNDS"; fi
+if [ -n "$RUNS_DIR" ]; then
+  printf 'rotation\t%s\t%s\t%s\n' "${FUZZ_SEED_ROTATION:--}" "${FUZZ_FRESH_SEEDS:--}" "${FUZZ_EXTRA_SEEDS:--}" >> "$RUNS_DIR/seeds"
+fi
+# the knobs a run depends on besides its seeds (all of them non-secret)
+knobs() {
+  env | grep -E '^(FUZZ_|TX_CONFLICT_|LAYERS=|SHARD=|LAYER_SHARDS=|STRESS_TRIPLES=|VEDGE_)' | sort || true
+}
+# every run this invocation made, in order, with its result
+RESULTS=()
+record() {
+  RESULTS+=("$1 $2")
+  if [ -n "$RUNS_DIR" ]; then
+    printf '%s\t%s\t%s\n' "$1" "$2" "$(rerun_cmd "$1")" >> "$RUNS_DIR/results"
+  fi
 }
 
 echo "== legacy surface manifest =="
@@ -112,9 +234,12 @@ layer() {
     echo "(not in this leg: $name)"
     return 0
   fi
-  if ! "$@"; then
+  if "$@"; then
+    record "$name" pass
+  else
     FAILED_LAYERS="$FAILED_LAYERS $name"
     echo "LAYER FAILED: $name"
+    record "$name" FAIL
   fi
 }
 
@@ -171,71 +296,60 @@ layer stress node stress.mjs "$STRESS_APP" "$STRESS_APP" "$STRESS_TOKEN" "${STRE
 
 echo "== concurrent transact conflicts =="
 # rust-only (issue #53): overlapping concurrent transacts never get a 5xx
-for SEED in ${TX_CONFLICT_SEEDS:-1 2 3}; do
+for SEED in ${PLAN_SEEDS[conflicts]}; do
   want "conflicts:$SEED" || continue
   TC_APP=$(python3 -c "import uuid; print(uuid.uuid4())")
   TC_TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())")
   ./provision.sh "$TC_APP" "$TC_TOKEN" > /dev/null
-  if ! node tx-conflicts.mjs "$TC_APP" "$TC_TOKEN" "$SEED" "${TX_CONFLICT_TXS:-60}"; then
+  if node tx-conflicts.mjs "$TC_APP" "$TC_TOKEN" "$SEED" "${ROUNDS[conflicts]}"; then
+    record "conflicts:$SEED" pass
+  else
     FAILED_LAYERS="$FAILED_LAYERS conflicts:$SEED"
     echo "LAYER FAILED: conflicts:$SEED"
+    record "conflicts:$SEED" FAIL
   fi
 done
 
 echo "== fuzz layer =="
-# FUZZ_SEEDS: fixed seeds (every run); FUZZ_SEED_WINDOW=N adds N more seeds
-# from a window that moves every day (seeds 1000 + day*N ...), so the
-# nightly keeps exploring new scripts while any failure stays reproducible
-# from the seed it prints. Every seed runs; failures are listed at the end.
-# FUZZ_SEED_DAY pins the day (CI legs use the workflow run's creation day, so
-# legs that straddle midnight still split one window).
-SEEDS="${FUZZ_SEEDS:-42 99}"
-if [ "${FUZZ_SEED_WINDOW:-0}" -gt 0 ]; then
-  DAY="${FUZZ_SEED_DAY:-$(( $(date -u +%s) / 86400 ))}"
-  BASE=$(( 1000 + (DAY % 1000) * FUZZ_SEED_WINDOW ))
-  SEEDS="$SEEDS $(seq -s ' ' "$BASE" $(( BASE + FUZZ_SEED_WINDOW - 1 )))"
-fi
+# FUZZ_SEEDS: fixed seeds (every run); scheduled runs add fresh seeds from
+# FUZZ_FRESH_SEEDS (see the seed plan above), so they keep exploring new
+# scripts while any failure stays reproducible from the seed it prints. Every
+# seed runs; failures are listed at the end.
+SEEDS="${PLAN_SEEDS[fuzz]}"
 FUZZ_FAILED=""
 for SEED in $SEEDS; do
   want "fuzz:$SEED" || continue
   FUZZ_APP=$(python3 -c "import uuid; print(uuid.uuid4())")
   FUZZ_TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())")
   ./provision.sh "$FUZZ_APP" "$FUZZ_TOKEN" > /dev/null
-  if ! node fuzz.mjs "$FUZZ_APP" "$FUZZ_APP" "$FUZZ_TOKEN" "$SEED" "${FUZZ_ROUNDS:-60}"; then
-    FUZZ_FAILED="$FUZZ_FAILED $SEED"
+  if node fuzz.mjs "$FUZZ_APP" "$FUZZ_APP" "$FUZZ_TOKEN" "$SEED" "${ROUNDS[fuzz]}"; then
+    record "fuzz:$SEED" pass
+  else
+    FUZZ_FAILED="$FUZZ_FAILED fuzz:$SEED"
+    record "fuzz:$SEED" FAIL
   fi
 done
 # Seeded layers run on their own apps, so several seeds can run at once. Each
 # *_JOBS knob caps how many seeds of that layer run concurrently (default 1:
 # unchanged serial behaviour). Their logs are buffered and printed in seed
 # order so a failure stays readable.
-# seed_rounds <seed> <rounds> "<seed>:<rounds> ...": the rounds for one seed,
-# so a PR run can take a nightly regression seed just past the round that
-# found it while the layer's other seeds keep the PR depth
-seed_rounds() {
-  local seed="$1" rounds="$2" spec
-  for spec in $3; do
-    if [ "${spec%%:*}" = "$seed" ]; then rounds="${spec#*:}"; fi
-  done
-  echo "$rounds"
-}
 seeded_seed() {
   local layer="$1" seed="$2" app token
   app=$(python3 -c "import uuid; print(uuid.uuid4())")
   token=$(python3 -c "import uuid; print(uuid.uuid4())")
   ./provision.sh "$app" "$token" > /dev/null || return 1
   case "$layer" in
-    fuzzschema) node fuzz-schema.mjs "$app" "$app" "$token" "$seed" "${FUZZ_SCHEMA_ROUNDS:-200}" ;;
-    perms) node fuzz-perms.mjs "$app" "$app" "$token" "$seed" "${FUZZ_PERMS_ROUNDS:-120}" ;;
-    presence) node fuzz-presence.mjs "$app" "$app" "$token" "$seed" "${FUZZ_PRESENCE_ROUNDS:-100}" ;;
-    storagefuzz) node fuzz-storage.mjs "$app" "$app" "$token" "$seed" "${FUZZ_STORAGE_ROUNDS:-80}" ;;
-    syncfuzz) node fuzz-sync.mjs "$app" "$app" "$token" "$seed" "${FUZZ_SYNC_ROUNDS:-60}" ;;
-    streamfuzz) node fuzz-streams.mjs "$app" "$app" "$token" "$seed" "${FUZZ_STREAMS_ROUNDS:-30}" ;;
-    webhookfuzz) node fuzz-webhooks.mjs "$app" "$app" "$token" "$seed" "${FUZZ_WEBHOOKS_ROUNDS:-18}" ;;
-    authfuzz) node fuzz-auth.mjs "$app" "$app" "$token" "$seed" "${FUZZ_AUTH_ROUNDS:-40}" ;;
-    schemapush) node fuzz-schema-push.mjs "$app" "$app" "$token" "$seed" "$(seed_rounds "$seed" "${FUZZ_SCHEMAPUSH_ROUNDS:-30}" "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}")" ;;
-    dashfuzz) node fuzz-dash.mjs "$app" "$app" "$token" "$seed" "${FUZZ_DASH_ROUNDS:-80}" ;;
-    celerrors) node cel-errors.mjs "$app" "$app" "$token" "$seed" "${FUZZ_CELERRORS_ROUNDS:-40}" ;;
+    fuzzschema) node fuzz-schema.mjs "$app" "$app" "$token" "$seed" "$(run_rounds fuzzschema "$seed")" ;;
+    perms) node fuzz-perms.mjs "$app" "$app" "$token" "$seed" "$(run_rounds perms "$seed")" ;;
+    presence) node fuzz-presence.mjs "$app" "$app" "$token" "$seed" "$(run_rounds presence "$seed")" ;;
+    storagefuzz) node fuzz-storage.mjs "$app" "$app" "$token" "$seed" "$(run_rounds storagefuzz "$seed")" ;;
+    syncfuzz) node fuzz-sync.mjs "$app" "$app" "$token" "$seed" "$(run_rounds syncfuzz "$seed")" ;;
+    streamfuzz) node fuzz-streams.mjs "$app" "$app" "$token" "$seed" "$(run_rounds streamfuzz "$seed")" ;;
+    webhookfuzz) node fuzz-webhooks.mjs "$app" "$app" "$token" "$seed" "$(run_rounds webhookfuzz "$seed")" ;;
+    authfuzz) node fuzz-auth.mjs "$app" "$app" "$token" "$seed" "$(run_rounds authfuzz "$seed")" ;;
+    schemapush) node fuzz-schema-push.mjs "$app" "$app" "$token" "$seed" "$(run_rounds schemapush "$seed")" ;;
+    dashfuzz) node fuzz-dash.mjs "$app" "$app" "$token" "$seed" "$(run_rounds dashfuzz "$seed")" ;;
+    celerrors) node cel-errors.mjs "$app" "$app" "$token" "$seed" "$(run_rounds celerrors "$seed")" ;;
     *) echo "unknown seeded layer: $layer"; return 1 ;;
   esac
 }
@@ -261,8 +375,11 @@ run_seeded_layer() {
   wait
   for seed in $run; do
     cat "$logs/$seed.log"
-    if [ "$(cat "$logs/$seed.rc" 2>/dev/null)" != "0" ]; then
+    if [ "$(cat "$logs/$seed.rc" 2>/dev/null)" = "0" ]; then
+      record "$layer:$seed" pass
+    else
       FUZZ_FAILED="$FUZZ_FAILED $layer:$seed"
+      record "$layer:$seed" FAIL
     fi
   done
   rm -rf "$logs"
@@ -274,19 +391,19 @@ run_seeded_layer() {
 # query result, settled subscription state and the attrs seen in init-ok /
 # refresh-ok are compared; a legacy session whose cache has not caught up is
 # accepted only when a fresh legacy probe agrees with rust.
-SCHEMA_SEEDS="${FUZZ_SCHEMA_SEEDS:-31 32}"
+SCHEMA_SEEDS="${PLAN_SEEDS[fuzzschema]}"
 run_seeded_layer fuzzschema "${FUZZ_SCHEMA_JOBS:-1}" $SCHEMA_SEEDS
 # permissions + concurrency fuzz: generated rules, four concurrent sessions,
 # subscriptions compared at settled checkpoints (fuzz-perms.mjs). A seed is
 # mostly waiting for streams to go quiet, so its seeds are the most parallel
 # layer: one per CI leg at PR depth and four at a time at nightly depth.
-PERMS_SEEDS="${FUZZ_PERMS_SEEDS:-7 8 9}"
+PERMS_SEEDS="${PLAN_SEEDS[perms]}"
 run_seeded_layer perms "${FUZZ_PERMS_JOBS:-1}" $PERMS_SEEDS
 # rooms / presence fuzz: concurrent old and new clients join / leave / set
 # presence / broadcast over several rooms, with re-joins, invalid ops and
 # /admin/rooms/presence reads (fuzz-presence.mjs). Each seed folds the settled
 # client state and compares every ack / error / broadcast / admin shape.
-PRESENCE_SEEDS="${FUZZ_PRESENCE_SEEDS:-101 102 103}"
+PRESENCE_SEEDS="${PLAN_SEEDS[presence]}"
 run_seeded_layer presence "${FUZZ_PRESENCE_JOBS:-1}" $PRESENCE_SEEDS
 # storage / $files fuzz: admin and client uploads, signed upload consumption,
 # overwrites, odd / blank paths, content-type / disposition variants, deletes,
@@ -294,7 +411,7 @@ run_seeded_layer presence "${FUZZ_PRESENCE_JOBS:-1}" $PRESENCE_SEEDS
 # calls and generated $files rules (fuzz-storage.mjs). Every HTTP response,
 # query result, download fetch and settled subscription state is compared.
 # A seed is mostly waiting on uploads/downloads, so run several at once.
-STORAGE_SEEDS="${FUZZ_STORAGE_SEEDS:-201 202}"
+STORAGE_SEEDS="${PLAN_SEEDS[storagefuzz]}"
 run_seeded_layer storagefuzz "${FUZZ_STORAGE_JOBS:-1}" $STORAGE_SEEDS
 # sync-table fuzz: seeded start-sync over every supported order, random
 # creates / updates / deletes / links from several sessions, view rules,
@@ -302,7 +419,7 @@ run_seeded_layer storagefuzz "${FUZZ_STORAGE_JOBS:-1}" $STORAGE_SEEDS
 # added after a sub started, and a >100-tx burst (fuzz-sync.mjs). Every sync
 # frame, its batching and tx-id watermarks, and the folded client store are
 # compared. The three PR seeds (and all ten nightly seeds) ride the replay leg.
-SYNC_SEEDS="${FUZZ_SYNC_SEEDS:-301 302 308}"
+SYNC_SEEDS="${PLAN_SEEDS[syncfuzz]}"
 run_seeded_layer syncfuzz "${FUZZ_SYNC_JOBS:-1}" $SYNC_SEEDS
 # stream fuzz: seeded create / append / done / abort / subscribe from an
 # offset / reconnect / unsubscribe sequences over client, signed-in and admin
@@ -312,7 +429,7 @@ run_seeded_layer syncfuzz "${FUZZ_SYNC_JOBS:-1}" $SYNC_SEEDS
 # byte stream, delivery projections, writer flush watermarks and acks are
 # compared. The two cheap PR seeds (and all eight nightly seeds) ride the
 # replay leg with the sync seeds.
-STREAM_SEEDS="${FUZZ_STREAMS_SEEDS:-401 402}"
+STREAM_SEEDS="${PLAN_SEEDS[streamfuzz]}"
 run_seeded_layer streamfuzz "${FUZZ_STREAMS_JOBS:-1}" $STREAM_SEEDS
 # webhook event production: generated namespaces / action subsets, then
 # creates, updates, merges, deletes (including missing and cascades), link /
@@ -320,13 +437,13 @@ run_seeded_layer streamfuzz "${FUZZ_STREAMS_JOBS:-1}" $STREAM_SEEDS
 # transaction compares the set of events each webhook queued on legacy vs rust
 # and each new event's decoded payload records (fuzz-webhooks.mjs). The two
 # cheap PR seeds ride the seed legs; nightly spreads one per seed leg.
-WEBHOOK_SEEDS="${FUZZ_WEBHOOKS_SEEDS:-501 502}"
+WEBHOOK_SEEDS="${PLAN_SEEDS[webhookfuzz]}"
 run_seeded_layer webhookfuzz "${FUZZ_WEBHOOKS_JOBS:-1}" $WEBHOOK_SEEDS
 # auth-flow fuzz: guest / magic-code / refresh-token / signout / admin user
 # sequences under generated $users create / view rules (fuzz-auth.mjs). The
 # fixed prefix always covers wrong / reused / expired codes, guest upgrades,
 # signout by email / id / token, deleted-user tokens and malformed parameters.
-AUTH_SEEDS="${FUZZ_AUTH_SEEDS:-501 502 503}"
+AUTH_SEEDS="${PLAN_SEEDS[authfuzz]}"
 run_seeded_layer authfuzz "${FUZZ_AUTH_JOBS:-1}" $AUTH_SEEDS
 # server-side schema planner fuzz (`schema/push/{plan,apply}`, what
 # @instantdb/platform's schemaPush calls): generated schema evolutions from the
@@ -334,7 +451,7 @@ run_seeded_layer authfuzz "${FUZZ_AUTH_JOBS:-1}" $AUTH_SEEDS
 # supports_background_updates values, interleaved data writes so the indexing
 # jobs run against real data (fuzz-schema-push.mjs). The plan steps, error
 # envelopes, apply results, settled jobs and pulled schema are compared.
-SCHEMAPUSH_SEEDS="${FUZZ_SCHEMAPUSH_SEEDS:-601 602 603 607}"
+SCHEMAPUSH_SEEDS="${PLAN_SEEDS[schemapush]}"
 run_seeded_layer schemapush "${FUZZ_SCHEMAPUSH_JOBS:-1}" $SCHEMAPUSH_SEEDS
 # dashboard / platform route fuzz: several dashboard users interleave app
 # create / get / delete / rename / admin-token rotation, rules and schema
@@ -345,7 +462,7 @@ run_seeded_layer schemapush "${FUZZ_SCHEMAPUSH_JOBS:-1}" $SCHEMAPUSH_SEEDS
 # with and without a members-capable plan (fuzz-dash.mjs). Every status and
 # error envelope, the fields the dashboard / CLI read off each success, and
 # interleaved GET /dash and GET /dash/orgs/:id snapshots are compared.
-DASH_FUZZ_SEEDS="${FUZZ_DASH_SEEDS:-701 702 703}"
+DASH_FUZZ_SEEDS="${PLAN_SEEDS[dashfuzz]}"
 run_seeded_layer dashfuzz "${FUZZ_DASH_JOBS:-1}" $DASH_FUZZ_SEEDS
 # CEL runtime errors in permission rules (cel-errors.mjs): rules that throw
 # while they are evaluated (division / modulo by zero, overflow, missing map
@@ -356,23 +473,62 @@ run_seeded_layer dashfuzz "${FUZZ_DASH_JOBS:-1}" $DASH_FUZZ_SEEDS
 # and the perms-check sandbox routes; the whole envelope (hint.error.type and
 # the sandbox's CEL message included) or the success outcome is compared.
 # The fixed probes run in every seed; the seed adds generated rules.
-CELERRORS_SEEDS="${FUZZ_CELERRORS_SEEDS:-801}"
+CELERRORS_SEEDS="${PLAN_SEEDS[celerrors]}"
 run_seeded_layer celerrors "${FUZZ_CELERRORS_JOBS:-1}" $CELERRORS_SEEDS
 # subscription race fuzz (issue #51): rust-only invariants for queries
 # registered while transactions are in flight, against a rust server booted
 # with INSTANT_CHAOS_DELAY_MS (RACE_URL; defaults to RUST_URL)
-for SEED in ${FUZZ_RACE_SEEDS:-1 2 3}; do
+for SEED in ${PLAN_SEEDS[race]}; do
   want "race:$SEED" || continue
   RZ_APP=$(python3 -c "import uuid; print(uuid.uuid4())")
   RZ_TOKEN=$(python3 -c "import uuid; print(uuid.uuid4())")
   ./provision.sh "$RZ_APP" "$RZ_TOKEN" > /dev/null
-  if ! RACE_URL="${RACE_URL:-$RUST_URL}" node fuzz-race.mjs "$RZ_APP" "$RZ_TOKEN" "$SEED" "${FUZZ_RACE_ROUNDS:-30}"; then
+  if RACE_URL="${RACE_URL:-$RUST_URL}" node fuzz-race.mjs "$RZ_APP" "$RZ_TOKEN" "$SEED" "${ROUNDS[race]}"; then
+    record "race:$SEED" pass
+  else
     FUZZ_FAILED="$FUZZ_FAILED race:$SEED"
+    record "race:$SEED" FAIL
   fi
 done
+# this leg's runs, results and re-run commands in the job summary (CI)
+write_summary() {
+  local entry run cmd
+  {
+    echo "### differential leg: \`LAYERS=${LAYERS:-all} SHARD=$SHARD LAYER_SHARDS=${LAYER_SHARDS:-none}\`"
+    echo
+    if [ -n "$FUZZ_FRESH_SEEDS" ]; then
+      echo "Seed rotation **$FUZZ_SEED_ROTATION**, fresh seeds per layer: \`$FUZZ_FRESH_SEEDS\`${FUZZ_EXTRA_SEEDS:+, extra seeds: \`$FUZZ_EXTRA_SEEDS\`}"
+    else
+      echo "Fixed seeds only${FUZZ_EXTRA_SEEDS:+, extra seeds: \`$FUZZ_EXTRA_SEEDS\`}"
+    fi
+    echo
+    echo "| run | result | re-run locally (rust server up, from the repo root) |"
+    echo "|---|---|---|"
+    for entry in "${RESULTS[@]}"; do
+      run="${entry%% *}"
+      cmd="$(rerun_cmd "$run")"
+      echo "| \`$run\` | ${entry#* } | \`$cmd\` |"
+    done
+    echo
+    echo "<details><summary>knobs</summary>"
+    echo
+    echo '```'
+    knobs
+    echo '```'
+    echo
+    echo "</details>"
+  } >> "$GITHUB_STEP_SUMMARY"
+}
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then write_summary; fi
+
 if [ -n "$FUZZ_FAILED" ]; then
   echo "FUZZ FAILED for seeds:$FUZZ_FAILED"
-  echo "  (rerun a fuzz seed with FUZZ_SEEDS=<seed> FUZZ_ROUNDS=${FUZZ_ROUNDS:-60}, a presence seed with FUZZ_PRESENCE_SEEDS=<seed> FUZZ_PRESENCE_ROUNDS=${FUZZ_PRESENCE_ROUNDS:-100}, a schema seed with FUZZ_SCHEMA_SEEDS=<seed> FUZZ_SCHEMA_ROUNDS=${FUZZ_SCHEMA_ROUNDS:-200}, a storage seed with FUZZ_STORAGE_SEEDS=<seed> FUZZ_STORAGE_ROUNDS=${FUZZ_STORAGE_ROUNDS:-80}, a sync seed with FUZZ_SYNC_SEEDS=<seed> FUZZ_SYNC_ROUNDS=${FUZZ_SYNC_ROUNDS:-60}, a stream seed with FUZZ_STREAMS_SEEDS=<seed> FUZZ_STREAMS_ROUNDS=${FUZZ_STREAMS_ROUNDS:-30}, a webhook seed with FUZZ_WEBHOOKS_SEEDS=<seed> FUZZ_WEBHOOKS_ROUNDS=${FUZZ_WEBHOOKS_ROUNDS:-18}, an auth seed with FUZZ_AUTH_SEEDS=<seed> FUZZ_AUTH_ROUNDS=${FUZZ_AUTH_ROUNDS:-40}, a schema-push seed with FUZZ_SCHEMAPUSH_SEEDS=<seed> FUZZ_SCHEMAPUSH_ROUNDS=${FUZZ_SCHEMAPUSH_ROUNDS:-30}, a dashboard seed with FUZZ_DASH_SEEDS=<seed> FUZZ_DASH_ROUNDS=${FUZZ_DASH_ROUNDS:-80}, a CEL error seed with FUZZ_CELERRORS_SEEDS=<seed> FUZZ_CELERRORS_ROUNDS=${FUZZ_CELERRORS_ROUNDS:-40}; LAYERS narrows the run)"
+  echo "  re-run one seed (same rounds; the knobs below are the rest of this run's settings):"
+  for run in $FUZZ_FAILED; do
+    echo "    $(rerun_cmd "$run")"
+  done
+  echo "  knobs:"
+  knobs | sed 's/^/    /'
   FAILED_LAYERS="$FAILED_LAYERS fuzz"
 fi
 
