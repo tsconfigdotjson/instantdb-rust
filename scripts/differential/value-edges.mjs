@@ -441,6 +441,27 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
     q(`where ${label}`, where);
     aq(`admin where ${label}`, where);
   }
+  // where values legacy's spec refuses, and date `$in` lists legacy's
+  // timestamptz[] encoding can't bind: a few probes, run on every seed
+  // (nightly seeds 32741 / 32747 / 32755 / 32756 / 32758 / 32759)
+  for (const [label, where] of [
+    ["bool $in object", { bool: { $in: [false, { é: 1, "é": 2 }] } }],
+    ["str $in object array", { str: { $in: [{ é: 1 }, [[]]] } }],
+    ["num $in object first", { num: { $in: [{ 2: 4, a: 2 }, raw("-9223372036854775809")] } }],
+    ["num in nested array", { num: { in: [[1], null, "x", {}] } }],
+    ["num $in number", { num: { $in: 5 } }],
+    ["num $in object", { num: { $in: {} } }],
+    ["num $isNull 1 $gt object", { num: { $isNull: 1, $gt: {} } }],
+    ["num $ne null $in object", { num: { $ne: null, $in: [{}] } }],
+    ["date $in year 10000", { date: { $in: ["9999-12-31T23:59:59.999Z", "10000-01-01T00:00:00Z"] } }],
+    ["date $in lowercase and -271821", { date: { $in: ["2024-06-15t10:00:00z", "-271821-04-20T00:00:00.000Z"] } }],
+    ["date $in past js range and epoch", { date: { $in: [8640000000000001, "epoch"] } }],
+    ["date $in infinity", { date: { $in: [0, "infinity"] } }],
+    ["date $in year 0 padded", { date: { $in: ['"0000-01-01T00:00:00Z"', 1] } }],
+  ]) {
+    q(`where ${label}`, where);
+    aq(`admin where ${label}`, where);
+  }
   // ordered page walks following each page's own end cursor (sent back as
   // a JS client holds it)
   for (const key of ["num", "str", "date", "bool", "unum", "ustr"]) {
@@ -934,19 +955,89 @@ function dateArgs(st) {
   const w = st.q?.[VALUE_NS]?.$?.where?.date;
   return w !== null && typeof w === "object" && !Array.isArray(w) && !(w instanceof Raw) ? w : undefined;
 }
+// days since the epoch of a proleptic Gregorian date (H. Hinnant)
+function daysFromCivil(y, m, d) {
+  const yy = m <= 2 ? y - 1 : y;
+  const era = Math.floor(yy / 400);
+  const yoe = yy - era * 400;
+  const doy = Math.floor((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5) + d - 1;
+  return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719468;
+}
+// the proleptic Gregorian year of an epoch ms (any magnitude)
+function civilYear(ms) {
+  const z = Math.floor(ms / 86400000) + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  return yoe + era * 400 + (mp >= 10 ? 1 : 0);
+}
+// Postgres' timestamptz range (4714-11-24 BC to 294276-12-31 AD), epoch ms
+const PG_MIN_MS = -210866803200000;
+const PG_MAX_MS = 9224318016000000;
+// legacy's special date words (triple.clj special-str->instant): "infinity"
+// is pgjdbc's DATE_POSITIVE_INFINITY millis, the relative words the clock
+const SPECIAL_MS = { epoch: 0, infinity: 9223372036825200000, "-infinity": -9223372036832400000 };
+// the instant legacy's parse-date-value gives a date where value, as epoch
+// ms (approximate past 2^53; null: legacy can't read it or its long cast
+// throws) and whether it is a special word, which this server hands to
+// Postgres as is. Strings: the ISO forms with any year width, `T` / `Z` in
+// any case, a JSON-quoted or padded string (instaql legacy_dates.rs has the
+// full chain; the other forms only name years 1-9999 here, so Date.parse is
+// enough for them)
+function legacyDateInstant(v) {
+  if (v instanceof Raw) v = Number(v.text);
+  if (typeof v === "number") return Math.abs(v) < 9.2e18 ? { ms: Math.trunc(v), special: false } : null;
+  if (typeof v !== "string") return null;
+  if (v in SPECIAL_MS) return { ms: SPECIAL_MS[v], special: true };
+  if (["now", "today", "tomorrow", "yesterday"].includes(v)) return { ms: Date.now(), special: true };
+  let t = v.trim();
+  if (/^".*"$/.test(t)) {
+    try {
+      t = JSON.parse(t).trim();
+    } catch {
+      return null;
+    }
+  }
+  t = t.toUpperCase();
+  const iso = /^([+-]?\d{4,})-(\d\d)-(\d\d)(?:T(.*))?$/.exec(t);
+  if (iso) {
+    const [, y, m, d, time] = iso;
+    let tod = 0;
+    if (time !== undefined) {
+      tod = Date.parse(`1970-01-01T${/(Z|[+-]\d\d(:?\d\d)?)$/.test(time) ? time : `${time}Z`}`);
+      if (Number.isNaN(tod)) return null;
+    }
+    return { ms: daysFromCivil(Number(y), Number(m), Number(d)) * 86400000 + tod, special: false };
+  }
+  const ms = Date.parse(t);
+  return Number.isNaN(ms) ? null : { ms, special: false };
+}
 // a date `$in` list legacy renders as an ISO-8601 timestamptz[] literal
 // Postgres can't read: two or more distinct instants, one outside years
-// 1-9999 (`0000-...`, `+275760-...`)
+// 1-9999 (`0000-...`, `+275760-...`, `+10000-...`, `-271821-...`, and
+// "infinity" as pgjdbc's millis). Returns the list's instants, or null.
 function legacyUnreadableDateList(st) {
   const list = dateArgs(st)?.$in;
-  if (!Array.isArray(list)) return false;
-  const ms = list.map(dateMs).filter((t) => t !== null && !Number.isNaN(t));
-  if (new Set(ms).size < 2) return false;
-  return ms.some((t) => {
-    const y = new Date(t).getUTCFullYear();
+  if (!Array.isArray(list)) return null;
+  const instants = list.map(legacyDateInstant).filter((x) => x !== null);
+  if (new Set(instants.map((x) => x.ms)).size < 2) return null;
+  return instants.some((x) => {
+    const y = civilYear(x.ms);
     return !(y >= 1 && y <= 9999);
-  });
+  })
+    ? instants
+    : null;
 }
+// a where-spec problem's `in` from its first operator key on: legacy's
+// starts inside its internal coerced form, this server's at the query's
+// where path; the tail into the where value is the same
+const opTail = (at) => {
+  if (!Array.isArray(at)) return null;
+  const i = at.findIndex((x) => typeof x === "string" && WHERE_OPS.has(x));
+  return i < 0 ? [] : at.slice(i);
+};
 // entity ids of a walk's pages, in walk order
 const walkEntities = (w) => (w?.pages ?? []).flatMap((p) => [...pageEntities(p?.result).keys()]);
 
@@ -1094,16 +1185,22 @@ export const VALUE_EXCEPTIONS = [
     // a date `$in` of two or more instants: legacy binds them as one
     // timestamptz[] written with Instant.toString, which Postgres can't read
     // for a year before 1 (`0000-01-01T00:00:00Z`: datetime-field-overflow)
-    // or past 9999 (`+275760-...`: invalid-time-zone-displacement-value),
+    // or past 9999 (`+10000-...`, `-271821-...`:
+    // invalid-time-zone-displacement-value, the sign read as a zone),
     // while one such instant alone binds fine; this server binds each
-    // instant exactly
+    // instant exactly: an answer, or Postgres' own datetime-field-overflow
+    // when an instant is past Postgres' range, as for a single bound
     name: "legacy-date-in-list-iso",
     fixed: false,
-    matches: (st) => (st.k === "q" || st.k === "aq") && legacyUnreadableDateList(st),
-    allows: (l, r) =>
+    matches: (st) => (st.k === "q" || st.k === "aq") && legacyUnreadableDateList(st) !== null,
+    allows: (l, r, st) =>
       (l?.status ?? l?.error?.status) === 500 &&
       errIs(l, "sql-exception", /^SQL Exception: (datetime-field-overflow|invalid-time-zone-displacement-value)$/) &&
-      (r?.status === 200 || Boolean(r?.result)),
+      (r?.status === 200 ||
+        Boolean(r?.result) ||
+        ((r?.status ?? r?.error?.status) === 500 &&
+          errIs(r, "sql-exception", "SQL Exception: datetime-field-overflow") &&
+          legacyUnreadableDateList(st).some((x) => !x.special && (x.ms < PG_MIN_MS || x.ms > PG_MAX_MS)))),
   },
   {
     // legacy's shared datalog cache can miss an invalidation (docs/PARITY.md,
@@ -1190,15 +1287,20 @@ export const VALUE_EXCEPTIONS = [
   {
     // a where value legacy's `::where-v` spec refuses fails its coerced
     // forms: the hint's input is legacy's internal form ({k etype
-    // option-map child-forms}) and `in` its path, where this server's hint
-    // has the query and the where path (docs/PARITY.md)
+    // option-map child-forms}) and `in` starts with its path into it, where
+    // this server's hint has the query and the where path (docs/PARITY.md).
+    // The errors must still agree: the same `expected` predicate and the
+    // same `in` from the operator on (`"$in", 1`: the second element)
     name: "coerced-query-hint",
     fixed: false,
     matches: (st) => st.k === "aq",
     allows: (l, r) => {
       if (!(l?.status === 400 && errIs(l, "validation-failed", "Validation failed for coerced-query"))) return false;
       if (!(r?.status === 400 && errIs(r, "validation-failed", "Validation failed for coerced-query"))) return false;
-      const shape = (h) => [member(h, "data-type"), (member(h, "errors") ?? []).map((e) => member(e, "expected"))];
+      const shape = (h) => [
+        member(h, "data-type"),
+        (member(h, "errors") ?? []).map((e) => [member(e, "expected"), opTail(member(e, "in"))]),
+      ];
       return canon(shape(l.error.hint)) === canon(shape(r.error.hint));
     },
   },

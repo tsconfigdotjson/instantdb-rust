@@ -569,7 +569,12 @@ jobs:
           # 32141 caught legacy's set-order choice among multiple invalid
           # $in date values; 32446 caught a write through a non-id lookup in
           # that mixed rollback shape being read later (run 46234366969).
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446"
+          # 32741 32747 32755 32756 32758 32759 (scheduled run 47647828915)
+          # caught value-edge `$in` lists: an object element (legacy's
+          # in-value-valid? problem at its index) and date lists legacy's
+          # timestamptz[] encoding can't bind (fixed value-edge probes cover
+          # both shapes on every seed too).
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation

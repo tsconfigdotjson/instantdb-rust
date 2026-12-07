@@ -478,3 +478,100 @@ async fn page_flags_compare_the_edge_rows_own_extracted_value() {
         );
     }
 }
+
+/// A where value legacy's `::where-v` spec refuses names the problem its
+/// best-problem picks (exception.clj:543-552: longest `in`, then the
+/// greatest last segment), with `in` ending in legacy's own tail into the
+/// where value. A `$in` list holding an object or array fails its element
+/// predicate `in-value-valid?` at that element's index (value-edge battery,
+/// nightly seeds 32741 / 32756 / 32758), not `map?` for the whole value.
+#[test]
+fn where_spec_problems_name_legacys_best_problem() {
+    let problem = |where_v: Value| {
+        let err =
+            instant_core::instaql::parse_query(&json!({"vd": {"$": {"where": {"a": where_v}}}}))
+                .err()
+                .expect("the spec refuses it");
+        assert_eq!(err.error_type, "validation-failed");
+        assert_eq!(err.message, "Validation failed for coerced-query");
+        let hint = err.hint.unwrap();
+        assert_eq!(hint["data-type"], "coerced-query");
+        let e = &hint["errors"][0];
+        (e["expected"].as_str().unwrap().to_string(), e["in"].clone())
+    };
+    let at = |tail: Value| {
+        let mut p = vec![json!("vd"), json!("$"), json!("where"), json!("a")];
+        p.extend(tail.as_array().unwrap().iter().cloned());
+        Value::Array(p)
+    };
+    let s = |x: &str| x.to_string();
+    // seed 32741 probe 249: the object is element 1
+    assert_eq!(
+        problem(json!({"$in": [false, {"é": 1, "é": 2}]})),
+        (s("in-value-valid?"), at(json!(["$in", 1])))
+    );
+    // seed 32758 probe 252: a number past the long range is still a number
+    assert_eq!(
+        problem(json!({"$in": [{"a": 2}, raw("-9223372036854775809")]})),
+        (s("in-value-valid?"), at(json!(["$in", 0])))
+    );
+    // seed 32756 probe 257: two bad elements, the higher index wins
+    assert_eq!(
+        problem(json!({"$in": [{"é": 1}, [[]]]})),
+        (s("in-value-valid?"), at(json!(["$in", 1])))
+    );
+    assert_eq!(
+        problem(json!({"in": [[1], null, "x", {}]})),
+        (s("in-value-valid?"), at(json!(["in", 3])))
+    );
+    // not a vector: `:kind vector?`
+    assert_eq!(
+        problem(json!({"$in": 5})),
+        (s("vector?"), at(json!(["$in"])))
+    );
+    assert_eq!(
+        problem(json!({"$in": {}})),
+        (s("vector?"), at(json!(["$in"])))
+    );
+    // a key's own spec, at the key
+    assert_eq!(
+        problem(json!({"$ne": null})),
+        (
+            s("instant.db.instaql/where-value-valid?"),
+            at(json!(["$ne"]))
+        )
+    );
+    assert_eq!(
+        problem(json!({"$gt": {}})),
+        (s("boolean?"), at(json!(["$gt"])))
+    );
+    assert_eq!(
+        problem(json!({"$isNull": 1})),
+        (s("boolean?"), at(json!(["$isNull"])))
+    );
+    // keys tie on `in` length: the greatest key name wins
+    assert_eq!(
+        problem(json!({"$isNull": 1, "$gt": {}})),
+        (s("boolean?"), at(json!(["$isNull"])))
+    );
+    assert_eq!(
+        problem(json!({"$gt": {}, "$ne": null})),
+        (
+            s("instant.db.instaql/where-value-valid?"),
+            at(json!(["$ne"]))
+        )
+    );
+    // an element problem is one segment longer than any key's
+    assert_eq!(
+        problem(json!({"$ne": null, "$in": [{}]})),
+        (s("in-value-valid?"), at(json!(["$in", 0])))
+    );
+    // a bare value outside the spec: the args-map branch's `map?`
+    assert_eq!(problem(json!(null)), (s("map?"), at(json!([]))));
+    assert_eq!(problem(json!([1])), (s("map?"), at(json!([]))));
+    // an admitted `$in` still parses
+    assert!(instant_core::instaql::parse_query(
+        &json!({"vd": {"$": {"where": {"a": {"$in": [null, 1, "x", true]}}}}})
+    )
+    .is_ok());
+}
