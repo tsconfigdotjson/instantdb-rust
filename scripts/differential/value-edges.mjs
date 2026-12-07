@@ -456,6 +456,7 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
     ["date $in year 10000", { date: { $in: ["9999-12-31T23:59:59.999Z", "10000-01-01T00:00:00Z"] } }],
     ["date $in lowercase and -271821", { date: { $in: ["2024-06-15t10:00:00z", "-271821-04-20T00:00:00.000Z"] } }],
     ["date $in past js range and epoch", { date: { $in: [8640000000000001, "epoch"] } }],
+    ["date $in short offset and year 10000", { date: { $in: ["2024-06-15T10:00:00+05", "10000-01-01T00:00:00Z"] } }],
     ["date $in infinity", { date: { $in: [0, "infinity"] } }],
     ["date $in year 0 padded", { date: { $in: ['"0000-01-01T00:00:00Z"', 1] } }],
   ]) {
@@ -979,19 +980,36 @@ const PG_MAX_MS = 9224318016000000;
 // legacy's special date words (triple.clj special-str->instant): "infinity"
 // is pgjdbc's DATE_POSITIVE_INFINITY millis, the relative words the clock
 const SPECIAL_MS = { epoch: 0, infinity: 9223372036825200000, "-infinity": -9223372036832400000 };
+// milliseconds into the UTC day of an ISO time of day with its offset
+// (`10:00`, `10:00:00.5`, `24:00:00`, zone `Z` / `+05` / `+0530` /
+// `+05:30` / `+05:30:15`; none: UTC, as legacy's LocalDateTime); null for
+// any other form
+function isoTimeOfDayMs(time) {
+  const m = /^(\d\d):(\d\d)(?::(\d\d)(?:[.,](\d{1,9}))?)?(Z|[+-]\d\d(?::?\d\d){0,2})?$/.exec(time);
+  if (!m) return null;
+  const [, hh, mi, ss = "0", frac = "", zone = "Z"] = m;
+  let off = 0;
+  if (zone !== "Z") {
+    const [oh, om = "0", os = "0"] = zone.slice(1).replace(/:/g, "").match(/\d\d/g);
+    off = (zone[0] === "-" ? -1 : 1) * (Number(oh) * 3600 + Number(om) * 60 + Number(os)) * 1000;
+  }
+  return ((Number(hh) * 60 + Number(mi)) * 60 + Number(ss)) * 1000 + Math.floor(Number(`0.${frac || "0"}`) * 1000) - off;
+}
 // the instant legacy's parse-date-value gives a date where value, as epoch
-// ms (approximate past 2^53; null: legacy can't read it or its long cast
-// throws) and whether it is a special word, which this server hands to
-// Postgres as is. Strings: the ISO forms with any year width, `T` / `Z` in
-// any case, a JSON-quoted or padded string (instaql legacy_dates.rs has the
-// full chain; the other forms only name years 1-9999 here, so Date.parse is
-// enough for them)
+// ms (approximate past 2^53) and a key telling distinct instants apart, or
+// null when legacy can't read it or its long cast throws; `special` marks a
+// special word, which this server hands to Postgres as is. Strings: the
+// ISO forms with any year width, `T` / `Z` in any case, a JSON-quoted or
+// padded string (instaql legacy_dates.rs has the full chain; the other
+// forms only name years 1-9999 here, so Date.parse is enough for them). An
+// ISO date whose time of day isn't read here keeps its day for the year
+// and its text as its key
 function legacyDateInstant(v) {
   if (v instanceof Raw) v = Number(v.text);
-  if (typeof v === "number") return Math.abs(v) < 9.2e18 ? { ms: Math.trunc(v), special: false } : null;
+  if (typeof v === "number") return Math.abs(v) < 9.2e18 ? { ms: Math.trunc(v), key: Math.trunc(v), special: false } : null;
   if (typeof v !== "string") return null;
-  if (v in SPECIAL_MS) return { ms: SPECIAL_MS[v], special: true };
-  if (["now", "today", "tomorrow", "yesterday"].includes(v)) return { ms: Date.now(), special: true };
+  if (v in SPECIAL_MS) return { ms: SPECIAL_MS[v], key: SPECIAL_MS[v], special: true };
+  if (["now", "today", "tomorrow", "yesterday"].includes(v)) return { ms: Date.now(), key: v, special: true };
   let t = v.trim();
   if (/^".*"$/.test(t)) {
     try {
@@ -1004,15 +1022,12 @@ function legacyDateInstant(v) {
   const iso = /^([+-]?\d{4,})-(\d\d)-(\d\d)(?:T(.*))?$/.exec(t);
   if (iso) {
     const [, y, m, d, time] = iso;
-    let tod = 0;
-    if (time !== undefined) {
-      tod = Date.parse(`1970-01-01T${/(Z|[+-]\d\d(:?\d\d)?)$/.test(time) ? time : `${time}Z`}`);
-      if (Number.isNaN(tod)) return null;
-    }
-    return { ms: daysFromCivil(Number(y), Number(m), Number(d)) * 86400000 + tod, special: false };
+    const day = daysFromCivil(Number(y), Number(m), Number(d)) * 86400000;
+    const tod = time === undefined ? 0 : isoTimeOfDayMs(time);
+    return tod === null ? { ms: day, key: `text ${t}`, special: false } : { ms: day + tod, key: day + tod, special: false };
   }
   const ms = Date.parse(t);
-  return Number.isNaN(ms) ? null : { ms, special: false };
+  return Number.isNaN(ms) ? null : { ms, key: ms, special: false };
 }
 // a date `$in` list legacy renders as an ISO-8601 timestamptz[] literal
 // Postgres can't read: two or more distinct instants, one outside years
@@ -1022,7 +1037,7 @@ function legacyUnreadableDateList(st) {
   const list = dateArgs(st)?.$in;
   if (!Array.isArray(list)) return null;
   const instants = list.map(legacyDateInstant).filter((x) => x !== null);
-  if (new Set(instants.map((x) => x.ms)).size < 2) return null;
+  if (new Set(instants.map((x) => x.key)).size < 2) return null;
   return instants.some((x) => {
     const y = civilYear(x.ms);
     return !(y >= 1 && y <= 9999);
