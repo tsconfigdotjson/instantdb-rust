@@ -134,7 +134,10 @@ the legacy one. Its seeded fuzz layers cover transactions and queries,
 schema evolution, permissions, rooms / presence, storage / `$files`, sync
 tables and streams (`fuzz-streams.mjs`: create / append / done / abort,
 late and concurrent readers, offsets and reconnect resume, generated
-`$streams` rules and invalid parameter envelopes). CI runs all of them.
+`$streams` rules and invalid parameter envelopes). CI runs all of them: PRs
+and pushes on pinned seeds, and four scheduled runs a day at nightly depth
+with fresh seeds each time (seeds, schedule and how to re-run a failing seed:
+[scheduled runs and fresh seeds](scripts/differential/README.md#scheduled-runs-and-fresh-seeds)).
 
 | path | |
 |---|---|
