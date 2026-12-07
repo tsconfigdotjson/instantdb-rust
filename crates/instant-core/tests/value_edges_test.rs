@@ -488,10 +488,11 @@ async fn page_flags_compare_the_edge_rows_own_extracted_value() {
 #[test]
 fn where_spec_problems_name_legacys_best_problem() {
     let problem = |where_v: Value| {
-        let err =
+        let Err(err) =
             instant_core::instaql::parse_query(&json!({"vd": {"$": {"where": {"a": where_v}}}}))
-                .err()
-                .expect("the spec refuses it");
+        else {
+            panic!("the spec refuses it");
+        };
         assert_eq!(err.error_type, "validation-failed");
         assert_eq!(err.message, "Validation failed for coerced-query");
         let hint = err.hint.unwrap();
