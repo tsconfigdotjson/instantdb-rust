@@ -450,7 +450,11 @@ rotation doesn't run it twice).
   128 / 1000 levels, `+-1e400`), each on a fresh connection. The fixed
   per-value probes are split into 8 slices and a seed runs slice `seed % 8`
   (the PR seed list covers all eight; `VEDGE_SLICES=1` runs every slice), so
-  a seed adds a few hundred probes. Socket reads go through a read barrier:
+  a seed adds a few hundred probes. A short list of where values legacy's
+  spec refuses (`$in` lists holding objects / arrays, a `$in` that is no
+  array, several bad operators) and date `$in` lists legacy's array encoding
+  can't bind (years 0, 10000, -271821, `infinity`) runs on every seed,
+  unsharded. Socket reads go through a read barrier:
   a read whose add-query-ok `processed-tx-id` is behind the newest tx-id a
   socket or admin transact of the battery got back is asked again (legacy's
   `/admin/transact` answers before its invalidator evicts the shared query
@@ -467,8 +471,10 @@ rotation doesn't run it twice).
   read, pre-1582 date bounds and page cursors (legacy's Julian-calendar
   Timestamp binding), a `now` page cursor or admin order (legacy's JVM
   clock), a date `$in` holding a year outside 1-9999 (legacy's array
-  encoding), a boolean date bound (legacy's crash), the coerced-query hint
-  form, an unknown where operator, legacy's
+  encoding; this server answers, or gives a single bound's
+  datetime-field-overflow for an instant past Postgres' range), a boolean
+  date bound (legacy's crash), the coerced-query hint form (its errors'
+  `expected` and `in` from the operator on must still agree), an unknown where operator, legacy's
   hash-order tie between `0` and `0.0` in an admin order, a legacy
   subscription page its shared query cache left stale (only when legacy's
   uncached page agrees with rust), and a legacy live result that differs
@@ -476,9 +482,10 @@ rotation doesn't run it twice).
   a fixed-probe exception that stops firing fails the seed, counted only on
   a seed whose slice holds its probe.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs twenty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs twenty-eight seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
-  32139, 32141 and 32446); the nightly (`schedule` in ci.yml, or a manual run with
+  32139, 32141, 32446 and the value-edge `$in` seeds 32741, 32747, 32755,
+  32756, 32758 and 32759); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.

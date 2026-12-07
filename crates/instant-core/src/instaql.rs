@@ -499,11 +499,15 @@ fn parse_where(v: &Value, path_prefix: &[String], root: &Value) -> Result<WhereC
                 // legacy's spec failure: its hint carries legacy's internal
                 // coerced form as the input; this one carries the query
                 // (docs/PARITY.md)
-                let spec_err = |expected: &str| {
+                // `in` is the where path, then legacy's own tail into the
+                // where value (`"$in", 1` for the second element of a `$in`)
+                let spec_err = |expected: &str, tail: Vec<Value>| {
+                    let mut at = in_path(path_prefix, &["$", "where", path]);
+                    at.extend(tail);
                     InstantError::validation_failed_input(
                         "coerced-query",
                         root.clone(),
-                        json!([{"expected": expected, "in": in_path(path_prefix, &["$", "where", path])}]),
+                        json!([{"expected": expected, "in": at}]),
                     )
                 };
                 let ops = parse_where_value(val, &spec_err)?;
@@ -643,43 +647,25 @@ fn murmur3_hash_ordered(v: &Value) -> i32 {
 /// One where value, checked against legacy's `::where-v` spec
 /// (instaql.clj:39-87) first: a bare value must be a string / number /
 /// boolean, `$not` / `$ne` one too, a comparator or `$like` bound a string /
-/// number / boolean, `$isNull` a boolean and `$in` a list of those or nulls.
-/// Anything else fails the coerced forms' spec (`spec_err`, legacy's
-/// `Validation failed for coerced-query`). An unknown operator keeps this
-/// server's own message (docs/PARITY.md: unknown where operator).
-fn parse_where_value(v: &Value, spec_err: &dyn Fn(&str) -> InstantError) -> Result<Vec<WhereOp>> {
-    let scalar = |x: &Value| matches!(x, Value::String(_) | Value::Number(_) | Value::Bool(_));
+/// number / boolean, `$isNull` a boolean and `$in` a vector of those or
+/// nulls. Anything else fails the coerced forms' spec (`spec_err`, legacy's
+/// `Validation failed for coerced-query`) naming the problem legacy's
+/// best-problem picks (see [`where_args_problem`]). An unknown operator
+/// keeps this server's own message (docs/PARITY.md: unknown where operator).
+fn parse_where_value(
+    v: &Value,
+    spec_err: &dyn Fn(&str, Vec<Value>) -> InstantError,
+) -> Result<Vec<WhereOp>> {
     match v {
         Value::Object(m) => {
+            if let Some((expected, tail)) = where_args_problem(m) {
+                return Err(spec_err(expected, tail));
+            }
             let mut ops = vec![];
             for (k, val) in m {
                 let op = match k.as_str() {
-                    "$in" | "in" => match val {
-                        Value::Array(a) if a.iter().all(|x| x.is_null() || scalar(x)) => {
-                            WhereOp::In(legacy_in_order(a))
-                        }
-                        _ => return Err(spec_err("map?")),
-                    },
-                    // legacy's hint names its best problem (exception.clj
-                    // best-problem: the longest spec path), the operator's
-                    // own spec: `(s/def ::$isNull boolean?)`
-                    "$isNull" => {
-                        WhereOp::IsNull(val.as_bool().ok_or_else(|| spec_err("boolean?"))?)
-                    }
-                    // `(s/def ::$not where-value-valid?)`
-                    "$not" | "$ne" if !scalar(val) => {
-                        return Err(spec_err("instant.db.instaql/where-value-valid?"))
-                    }
-                    // `::comparator` is `(s/or :string string? :number
-                    // number? :boolean boolean?)`: its problems tie on
-                    // path length and the last, `boolean?`, is picked
-                    _ if matches!(
-                        k.as_str(),
-                        "$gt" | "$gte" | "$lt" | "$lte" | "$like" | "$ilike"
-                    ) && !scalar(val) =>
-                    {
-                        return Err(spec_err("boolean?"))
-                    }
+                    "$in" | "in" => WhereOp::In(legacy_in_order(val.as_array().unwrap())),
+                    "$isNull" => WhereOp::IsNull(val.as_bool().unwrap()),
                     "$not" | "$ne" => WhereOp::Not(val.clone()),
                     "$gt" => WhereOp::Cmp(">", val.clone()),
                     "$gte" => WhereOp::Cmp(">=", val.clone()),
@@ -699,9 +685,87 @@ fn parse_where_value(v: &Value, spec_err: &dyn Fn(&str) -> InstantError) -> Resu
             ops.truncate(1);
             Ok(ops)
         }
-        _ if scalar(v) => Ok(vec![WhereOp::Eq(v.clone())]),
-        _ => Err(spec_err("map?")),
+        _ if where_scalar(v) => Ok(vec![WhereOp::Eq(v.clone())]),
+        // the `:args-map` branch's `map?` is the longest problem path
+        _ => Err(spec_err("map?", vec![])),
     }
+}
+
+/// legacy `where-value-valid?`: a string, number or boolean
+fn where_scalar(x: &Value) -> bool {
+    matches!(x, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
+/// The problem legacy reports for a where args map its `::where-args-map`
+/// spec refuses, as (`expected`, `in` tail after the where path), or `None`
+/// when the spec admits it. Legacy first renames `$ne` to `$not`
+/// (`normalize-ne-to-not`, instaql.clj:241-248: a `$not` beside it takes the
+/// `$ne` value). The spec is `(s/keys :opt-un [...])` over the known
+/// operators, so every operator's own spec runs and each failure is a
+/// problem (an unknown key fails only the later `where-value-valid-keys?`,
+/// which `s/and` doesn't reach when a key's spec failed):
+///
+/// - `$in` / `in`: `(s/coll-of in-value-valid? :kind vector?)`, a
+///   `vector?` problem at the key for a non-array, else an `in-value-valid?`
+///   problem at `[key index]` for every element that is not a string,
+///   number, boolean or null (the unresolved predicate symbol `every`
+///   quotes, so no namespace);
+/// - `$isNull`: `boolean?`; `$not`: `instant.db.instaql/where-value-valid?`;
+/// - a comparator or `$like` bound: `::comparator`, an `s/or` whose three
+///   branch problems each add the branch to the spec path; the last,
+///   `boolean?`, is kept.
+///
+/// best-problem (exception.clj:543-552) sorts by `[(count path) (count in)
+/// (last in)]` and keeps the last: a comparator's problem (one more spec
+/// path segment) beats every other, then an element problem (one more `in`
+/// segment) beats a key's, the highest index wins among elements and the
+/// greatest key (keyword order) among keys, a tie going to the later.
+fn where_args_problem(m: &Map<String, Value>) -> Option<(&'static str, Vec<Value>)> {
+    // (spec path depth beyond the key, expected, `in` tail)
+    let mut problems: Vec<(u8, &'static str, Vec<Value>)> = vec![];
+    let has_ne = m.contains_key("$ne");
+    for (k, val) in m {
+        let key = match k.as_str() {
+            "$not" if has_ne => continue,
+            "$ne" => "$not",
+            k => k,
+        };
+        match key {
+            "$in" | "in" => match val {
+                Value::Array(a) => problems.extend(
+                    a.iter()
+                        .enumerate()
+                        .filter(|(_, x)| !(x.is_null() || where_scalar(x)))
+                        .map(|(i, _)| (0, "in-value-valid?", vec![json!(key), json!(i)])),
+                ),
+                _ => problems.push((0, "vector?", vec![json!(key)])),
+            },
+            "$isNull" if !val.is_boolean() => problems.push((0, "boolean?", vec![json!(key)])),
+            "$not" if !where_scalar(val) => {
+                problems.push((0, "instant.db.instaql/where-value-valid?", vec![json!(key)]))
+            }
+            "$gt" | "$gte" | "$lt" | "$lte" | "$like" | "$ilike" if !where_scalar(val) => {
+                problems.push((1, "boolean?", vec![json!(key)]))
+            }
+            _ => {}
+        }
+    }
+    // `max_by` keeps the last of equal maxima, like `(last (sort-by ...))`
+    problems
+        .into_iter()
+        .max_by(|(pa, _, a), (pb, _, b)| {
+            pa.cmp(pb)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| match (a.last(), b.last()) {
+                    (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_u64().cmp(&y.as_u64()),
+                    // keyword names: String.compareTo, UTF-16 code units
+                    (Some(Value::String(x)), Some(Value::String(y))) => {
+                        x.encode_utf16().cmp(y.encode_utf16())
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                })
+        })
+        .map(|(_, expected, tail)| (expected, tail))
 }
 
 // ---------------------------------------------------------------------------
