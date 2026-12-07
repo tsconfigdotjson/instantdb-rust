@@ -12,4 +12,7 @@ history for details.
 
 The Docker image also contains the InstantDB database migrations
 (LEGACY/server/resources/migrations, installed at /migrations), which are
-distributed unmodified under the Apache License, Version 2.0.
+distributed unmodified under the Apache License, Version 2.0. The
+instant-server binary embeds the same migrations, unmodified, for its
+`migrate` command; the release archives include that licence as
+LICENSE-APACHE-2.0.md.

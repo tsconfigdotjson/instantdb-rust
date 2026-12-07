@@ -3,12 +3,13 @@
 The server is configured entirely through environment variables. Everything
 has a default, so the server runs with none of them set against a local
 Postgres at `postgres://instant:instant@localhost:5432/instant`.
+[`.env.example`](../.env.example) is a commented starting point.
 
 ## Core
 
 | var | default | |
 |---|---|---|
-| `DATABASE_URL` | `postgres://instant:instant@localhost:5432/instant` | any standard Postgres 16–18 with the schema from `scripts/apply-migrations.sh` |
+| `DATABASE_URL` | `postgres://instant:instant@localhost:5432/instant` | any standard Postgres 16–18 with the InstantDB schema applied by `instant-server migrate` (or `scripts/apply-migrations.sh`) |
 | `PORT` | `8888` | |
 | `BASE_URL` | `http://localhost:$PORT` | the public URL; OAuth redirects and file URLs are built from it |
 | `SERVER_SECRET` | generated & persisted | signs storage download URLs. When unset, a random secret is generated on first boot and stored in Postgres, so every node shares it. Set it explicitly to control rotation |

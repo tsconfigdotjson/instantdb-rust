@@ -15,6 +15,8 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+# `instant-server migrate` embeds these at compile time (include_str!).
+COPY LEGACY/server/resources/migrations ./LEGACY/server/resources/migrations
 RUN cargo build --release -p instant-server
 
 FROM debian:bookworm-slim

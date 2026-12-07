@@ -5,6 +5,7 @@ mod indexing_jobs;
 mod invalidator;
 mod json_body;
 mod metrics;
+mod migrate;
 mod presence;
 mod rate_limit;
 mod routes;
@@ -51,6 +52,18 @@ const JSON_BODY_LIMIT: usize = 10 * 1024 * 1024;
 /// Request-body cap for storage uploads (matches the legacy 100MB limit).
 const STORAGE_BODY_LIMIT: usize = 100 * 1024 * 1024;
 
+const USAGE: &str = "\
+Usage: instant-server [COMMAND]
+
+Commands:
+  serve      Run the server (the default when no command is given)
+  migrate    Apply the embedded InstantDB Postgres migrations to DATABASE_URL, then exit
+  version    Print the version
+
+Configuration is read from environment variables (DATABASE_URL, PORT, BASE_URL, ...);
+see docs/CONFIGURATION.md.
+";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -60,8 +73,28 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    raise_fd_limit();
     let mut cfg = Config::from_env();
+    match std::env::args().nth(1).as_deref() {
+        None | Some("serve") => {}
+        Some("migrate") => {
+            migrate::run(&cfg.database_url).await?;
+            return Ok(());
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("instant-server {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("-h" | "--help" | "help") => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Some(other) => {
+            eprint!("unknown command `{other}`\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+
+    raise_fd_limit();
     let pool = PgPoolOptions::new()
         .max_connections(cfg.pg_pool_max)
         .min_connections(cfg.pg_pool_min.min(cfg.pg_pool_max))
@@ -76,6 +109,14 @@ async fn main() -> anyhow::Result<()> {
             .execute("SELECT pg_advisory_lock(772677321)")
             .await?;
         let result: anyhow::Result<()> = async {
+            let migrated: bool = sqlx::query_scalar("SELECT to_regclass('triples') IS NOT NULL")
+                .fetch_one(&pool)
+                .await?;
+            if !migrated {
+                anyhow::bail!(
+                    "the database has no InstantDB schema; run `instant-server migrate` first"
+                );
+            }
             instant_core::system_catalog::ensure_system_catalog(&pool)
                 .await
                 .map_err(|e| anyhow::anyhow!("system catalog bootstrap failed: {e}"))?;

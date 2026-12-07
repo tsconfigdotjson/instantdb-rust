@@ -1,0 +1,119 @@
+# `instant-server migrate` (the migrations embedded in the release binary)
+# must build exactly the schema scripts/apply-migrations.sh builds: CI, the
+# Docker image and the differential harness use the script, prebuilt-binary
+# users use the subcommand. Applies both to fresh databases and diffs them.
+name: Migrations
+
+on:
+  pull_request:
+    paths:
+      - "crates/instant-server/**"
+      - "LEGACY/server/resources/migrations/**"
+      - "LEGACY/LICENSE.md"
+      - "packaging/**"
+      - "scripts/apply-migrations.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/migrations.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/instant-server/**"
+      - "LEGACY/server/resources/migrations/**"
+      - "LEGACY/LICENSE.md"
+      - "packaging/**"
+      - "scripts/apply-migrations.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/migrations.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PG: postgres://instant:instant@localhost:5432
+
+jobs:
+  embedded-vs-script:
+    name: embedded migrations == apply-migrations.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # The release archives ship this copy as the embedded migrations' licence.
+      - name: Bundled Apache-2.0 text matches LEGACY/LICENSE.md
+        run: cmp packaging/LICENSE-APACHE-2.0.md LEGACY/LICENSE.md
+      # A container (not a service) so pg_dump runs at the server's version.
+      - name: Start Postgres
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_USER=instant -e POSTGRES_PASSWORD=instant \
+            -e POSTGRES_DB=instant postgres:17
+          for i in $(seq 1 60); do docker exec pg pg_isready -U instant && break; sleep 1; done
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build -p instant-server
+      - name: Create databases
+        run: |
+          for db in by_script by_binary empty; do docker exec pg createdb -U instant "$db"; done
+      - name: Apply with scripts/apply-migrations.sh
+        run: DATABASE_URL=$PG/by_script ./scripts/apply-migrations.sh > script.log && tail -3 script.log
+      - name: Apply with instant-server migrate
+        run: DATABASE_URL=$PG/by_binary ./target/debug/instant-server migrate > binary.log && tail -3 binary.log
+      - name: Same files in the same order
+        run: diff <(grep '^applying ' script.log) <(grep '^applying ' binary.log)
+      - name: Re-running migrate is a no-op
+        run: |
+          DATABASE_URL=$PG/by_binary ./target/debug/instant-server migrate | tee rerun.log
+          ! grep -q '^applying ' rerun.log
+      - name: Identical schema
+        run: |
+          for db in by_script by_binary; do
+            # \restrict / \unrestrict carry a random per-dump key
+            docker exec pg pg_dump -U instant --schema-only --no-owner "$db" \
+              | grep -Ev '^\\(un)?restrict ' > "schema-$db.sql"
+          done
+          wc -l schema-by_script.sql
+          diff schema-by_script.sql schema-by_binary.sql
+      - name: Identical seeded data
+        run: |
+          # schema_migrations.applied_at and any now() defaults differ by run
+          # time, so timestamps are masked; versions are compared separately.
+          for db in by_script by_binary; do
+            docker exec pg pg_dump -U instant --data-only --no-owner \
+              --exclude-table-data=schema_migrations "$db" \
+              | grep -Ev '^\\(un)?restrict ' \
+              | sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+(\+00)?/<ts>/g' > "data-$db.sql"
+            docker exec pg psql -U instant -d "$db" -tA -c \
+              "select string_agg(version::text, ',' order by version) from schema_migrations" > "versions-$db.txt"
+          done
+          wc -l data-by_script.sql
+          diff data-by_script.sql data-by_binary.sql
+          diff versions-by_script.txt versions-by_binary.txt
+          cat versions-by_binary.txt
+      - name: Server boots on the migrated database
+        run: |
+          DATABASE_URL=$PG/by_binary PORT=8888 ./target/debug/instant-server > server.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 60); do curl -sf localhost:8888/health && break; sleep 1; done
+          curl -sf localhost:8888/health
+          kill "$pid"
+      - name: Server refuses an unmigrated database with a hint
+        run: |
+          if DATABASE_URL=$PG/empty PORT=8889 timeout 60 ./target/debug/instant-server > empty.log 2>&1; then
+            echo "expected a startup error"; exit 1
+          fi
+          cat empty.log
+          grep -q 'run `instant-server migrate` first' empty.log
+      - name: Logs
+        if: always()
+        run: |
+          for f in script.log binary.log server.log; do echo "== $f"; tail -20 "$f" 2>/dev/null || true; done

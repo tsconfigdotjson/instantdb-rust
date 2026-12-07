@@ -43,13 +43,122 @@ yourself. Point `@instantdb/react`, `@instantdb/core`, `@instantdb/admin` or
 
 ## Quick start
 
+The server is one self-contained binary, `instant-server`, plus a Postgres
+16–18 database you provide. Prebuilt binaries are published on
+[GitHub Releases](https://github.com/tsconfigdotjson/instantdb-rust/releases).
+
+> **0.1.0 is upcoming.** No version has been tagged yet, so the release
+> download links below (including `releases/latest`) will 404 until v0.1.0
+> is published. Until then use [Docker](#other-ways-to-run-it) or build
+> from source.
+
+### 1. Download, verify, install
+
+Pick the archive for your platform:
+
+| platform | asset |
+|---|---|
+| Linux x86_64 (static, any distro) | `instant-server-x86_64-unknown-linux-musl.tar.xz` |
+| Linux arm64 (static, any distro) | `instant-server-aarch64-unknown-linux-musl.tar.xz` |
+| macOS Apple Silicon | `instant-server-aarch64-apple-darwin.tar.xz` |
+| macOS Intel | `instant-server-x86_64-apple-darwin.tar.xz` |
+| Windows x86_64 | `instant-server-x86_64-pc-windows-msvc.zip` |
+
+Each asset has a `<asset>.sha256` next to it, the release also has a combined
+`sha256.sum`, and every asset carries a GitHub build-provenance attestation.
+
+Linux / macOS:
+
 ```bash
-git clone https://github.com/tsconfigdotjson/instantdb-rust && cd instantdb-rust
-docker compose up --build              # Postgres + the server on :8888
-./scripts/create-app.sh "my app"       # prints app_id + admin_token (needs psql)
+VERSION=v0.1.0
+TARGET=x86_64-unknown-linux-musl   # from the table above
+BASE=https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$VERSION
+curl -fLO "$BASE/instant-server-$TARGET.tar.xz"
+curl -fLO "$BASE/instant-server-$TARGET.tar.xz.sha256"
+sha256sum -c "instant-server-$TARGET.tar.xz.sha256"   # macOS: shasum -a 256 -c ...
+# optional, with the GitHub CLI: proves the file was built by this repo's release workflow
+gh attestation verify "instant-server-$TARGET.tar.xz" --repo tsconfigdotjson/instantdb-rust
+tar -xJf "instant-server-$TARGET.tar.xz"
+sudo install "instant-server-$TARGET/instant-server" /usr/local/bin/
+instant-server --version
 ```
 
-Point your client at it:
+Windows (PowerShell):
+
+```powershell
+$Version = "v0.1.0"
+$Asset = "instant-server-x86_64-pc-windows-msvc.zip"
+$Base = "https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$Version"
+Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
+Invoke-WebRequest "$Base/$Asset.sha256" -OutFile "$Asset.sha256"
+$Expected = (Get-Content "$Asset.sha256" -TotalCount 1).Split(" ")[0]
+if ((Get-FileHash $Asset -Algorithm SHA256).Hash -ne $Expected) { throw "checksum mismatch" }
+# optional, with the GitHub CLI
+gh attestation verify $Asset --repo tsconfigdotjson/instantdb-rust
+Expand-Archive $Asset -DestinationPath instant-server
+.\instant-server\instant-server.exe --version
+```
+
+<details>
+<summary>Optional: one-line installers</summary>
+
+If you're comfortable piping a script to your shell, each release also has
+installer scripts that pick the right archive and put `instant-server` in
+`~/.cargo/bin` (the shell one also checks the archive's SHA-256; the
+PowerShell one doesn't):
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.sh | sh
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.ps1 | iex"
+```
+
+You can download either script first, read it, and
+`gh attestation verify` it like any other asset.
+</details>
+
+More detail (macOS Gatekeeper, `cargo binstall`, upgrading) is in
+[docs/INSTALL.md](docs/INSTALL.md).
+
+### 2. Point it at Postgres
+
+Any Postgres 16–18 works. Create a database and a role, then set
+`DATABASE_URL` (all settings are environment variables; see
+[`.env.example`](.env.example) and [docs/CONFIGURATION.md](docs/CONFIGURATION.md)):
+
+```bash
+createuser instant --pwprompt && createdb instant -O instant
+export DATABASE_URL=postgres://instant:<password>@localhost:5432/instant
+instant-server migrate                 # applies the InstantDB schema, then exits
+```
+
+`migrate` applies the original Instant schema (the upstream migrations are
+compiled into the binary). It's safe to run on every deploy: it applies only
+what's missing and exits, and the server won't start on a database that was
+never migrated.
+
+### 3. Run the server
+
+```bash
+instant-server                         # listens on :8888 (PORT); BASE_URL = public URL
+```
+
+Create an app (prints its id and an admin token):
+
+```bash
+psql "$DATABASE_URL" -tA <<'SQL'
+WITH u AS (INSERT INTO instant_users (id, email) VALUES (gen_random_uuid(), 'owner@example.com') RETURNING id),
+     a AS (INSERT INTO apps (id, creator_id, title) SELECT gen_random_uuid(), id, 'my app' FROM u RETURNING id),
+     t AS (INSERT INTO app_admin_tokens (app_id, token) SELECT id, gen_random_uuid() FROM a RETURNING app_id, token)
+SELECT 'app_id=' || app_id || E'\nadmin_token=' || token FROM t;
+SQL
+```
+
+(From a clone, `./scripts/create-app.sh "my app"` does the same.)
+
+### 4. Connect a client
 
 ```js
 import { init } from "@instantdb/react";
@@ -76,12 +185,25 @@ npx instant-cli@latest pull            # writes instant.schema.ts / instant.perm
 npx instant-cli@latest push
 ```
 
+For production (TLS, websockets through a proxy, scaling, monitoring) see
+[docs/DEPLOY.md](docs/DEPLOY.md).
+
+### Other ways to run it
+
+Docker Compose, Postgres included:
+
+```bash
+git clone https://github.com/tsconfigdotjson/instantdb-rust && cd instantdb-rust
+docker compose up --build              # Postgres + the server on :8888
+./scripts/create-app.sh "my app"       # prints app_id + admin_token (needs psql)
+```
+
 <details>
-<summary>Running without Docker</summary>
+<summary>From source</summary>
 
 ```bash
 createdb instant                       # and a role the server can connect as
-./scripts/apply-migrations.sh          # the original Instant schema
+cargo run --release -p instant-server -- migrate   # or ./scripts/apply-migrations.sh
 cargo run --release -p instant-server  # listens on :8888
 ```
 
@@ -108,6 +230,8 @@ reasons, in [docs/PARITY.md](docs/PARITY.md).
 
 ## Docs
 
+- **[Installing](docs/INSTALL.md)**: release assets, verification, installers,
+  upgrading, and how releases are cut.
 - **[Configuration](docs/CONFIGURATION.md)**: every environment variable.
 - **[Deploying](docs/DEPLOY.md)**: production checklist, scaling,
   monitoring, and a full Docker Compose + Caddy stack with the dashboard.
@@ -152,8 +276,10 @@ with fresh seeds each time (seeds, schedule and how to re-run a failing seed:
 This project is MIT-licensed; see [LICENSE](LICENSE). The vendored upstream code under
 [`LEGACY/`](LEGACY/) remains under Apache-2.0; see [`LEGACY/LICENSE.md`](LEGACY/LICENSE.md).
 The server is a reimplementation of the InstantDB server, which is Apache-2.0; [NOTICE](NOTICE)
-gives the attribution. The Docker image ships the upstream migrations unmodified and
-includes both licence texts under `/usr/share/licenses/instantdb-rust/`.
+gives the attribution. The release binaries embed the upstream migrations unmodified
+(for `instant-server migrate`) and their archives include `LICENSE-APACHE-2.0.md` and
+`NOTICE`; the Docker image ships the same migrations and both licence texts under
+`/usr/share/licenses/instantdb-rust/`.
 
 ---
 

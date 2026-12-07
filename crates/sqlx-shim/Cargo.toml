@@ -8,3 +8,7 @@ description = "The Postgres-only part of the sqlx facade, without its optional d
 [dependencies]
 sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "uuid", "chrono", "json", "migrate"] }
 sqlx-postgres = { version = "0.8.6", default-features = false, features = ["uuid", "chrono", "json", "migrate"] }
+
+# Not shipped by the release workflow (dist-workspace.toml); only instant-server is.
+[package.metadata.dist]
+dist = false
