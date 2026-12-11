@@ -831,9 +831,17 @@ rotation doesn't run it twice).
   `sync-update-triples` before the next op so legacy's invalidator cannot
   coalesce two fuzz transactions into a different frame grouping; a no-op
   transaction, or one changing only attrs outside that topic, emits no frame
-  and is not waited on. Start-sync order validation uses the same per-problem
+  and is not waited on. That no-op model (lib.mjs `applyTxSteps`) runs a
+  tx's steps grouped by op kind in first-appearance order with the last
+  card-one add per (entity, attr), as both servers do, so `[retract owner o]
+  [add owner o]` removes the link. Random rounds pin a card-one date write
+  that only re-encodes the held instant to the held encoding
+  (`pinSameInstantDates`): legacy sends no change for it. The fixed probe
+  `probe-date-reencode` (and `-back`, which restores the encoding before the entity is deleted) keeps that shape under exception
+  `same-instant-date-sync` (docs/PARITY.md) and fails the seed if it stops
+  hitting. Folded stores sort a date order by instant. Start-sync order validation uses the same per-problem
   messages as regular queries (`order_attr_errors`). `node fuzz-sync.mjs <app> <app>
-  <token> [seed] [rounds]`; seeds 301, 302 and 308 at 60 rounds per PR
+  <token> [seed] [rounds]`; seeds 301, 302, 308, 104943 and 104969 at 60 rounds per PR
   (`FUZZ_SYNC_SEEDS` / `FUZZ_SYNC_ROUNDS`), 10 seeds at 120 nightly through
   `run_seeded_layer` on the replay leg (`FUZZ_SYNC_JOBS` defaults to 1).
 - `fuzz-streams.mjs` — seeded **streams** over client, signed-in and admin

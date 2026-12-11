@@ -109,74 +109,118 @@ export function syncTargets(committed, subs, etypes = null) {
   return out;
 }
 
-// Annotate a fuzz plan with the attr ids each transaction actually changes in
-// a simple triple store (add triples, retract exact triples, delete an
-// entity). Start ops get the card-one attrs available at that point, matching
-// the sync-table topic freeze. This lets the harness wait only for txs that
-// can produce a sync frame: seed 308 tx-51 repeated a retraction that was
-// already gone and set the same title/rank, so it emitted no frame at all.
+// One transaction's triple steps applied to a simple store the way both
+// servers run them: steps grouped by op kind in first-appearance order
+// (legacy transaction.clj transact-without-tx-conn-impl! group-by first;
+// crates/instant-core/src/tx.rs groups the same way), and inside the
+// add-triple group one write per card-one (entity, attr), the last one
+// (triple.clj ea-triples-distinct; triple.rs dedupes keeping the last).
+// `store`: "e|a" -> Map(canon(v) -> v), updated in place. Returns the attr
+// ids of the rows the tx actually wrote (a new or replaced value, a deleted
+// one): a write of the value already held is no row. So
+// `[retract owner o] [add owner o]` deletes the link (the add runs first and
+// is a no-op), and `[add owner a] [add owner b]` holding b writes nothing.
+export function applyTxSteps(store, steps, many) {
+  const groups = new Map();
+  for (const step of steps) {
+    if (!["add-triple", "retract-triple", "delete-entity"].includes(step[0])) continue;
+    if (!groups.has(step[0])) groups.set(step[0], []);
+    groups.get(step[0]).push(step);
+  }
+  const changed = new Set();
+  for (const [kind, group] of groups) {
+    if (kind === "add-triple") {
+      const writes = new Map();
+      for (const [, e, a, v] of group) writes.set(many.has(a) ? `${e}|${a}|${canon(v)}` : `${e}|${a}`, [e, a, v]);
+      for (const [e, a, v] of writes.values()) {
+        const ea = `${e}|${a}`;
+        const cur = store.get(ea) ?? new Map();
+        const key = canon(v);
+        if (cur.has(key) && (many.has(a) || cur.size === 1)) continue;
+        if (!many.has(a)) cur.clear();
+        cur.set(key, v);
+        store.set(ea, cur);
+        changed.add(a);
+      }
+    } else if (kind === "retract-triple") {
+      for (const [, e, a, v] of group) {
+        if (store.get(`${e}|${a}`)?.delete(canon(v))) changed.add(a);
+      }
+    } else {
+      for (const [, e] of group) {
+        for (const [ea, cur] of [...store]) {
+          if (!ea.startsWith(`${e}|`)) continue;
+          if (cur.size) changed.add(ea.slice(ea.indexOf("|") + 1));
+          store.delete(ea);
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+// Annotate a fuzz plan with the attr ids each transaction actually changes
+// (applyTxSteps). Start ops get the card-one attrs available at that point,
+// matching the sync-table topic freeze. This lets the harness wait only for
+// txs that can produce a sync frame: seed 308 tx-51 repeated a retraction
+// that was already gone and set the same title/rank, so it emitted no frame
+// at all. Fresh nightly seeds 104940 / 104965 / 104994 wrote a card-one link
+// twice in one tx ending on the value it already held, and 104943 tx-20 ran
+// `[retract owner o] [add owner o]`, which both servers apply as add (no-op)
+// then retract, so tx-24's retraction of o was a no-op: a step-by-step model
+// waited on frames neither server sends (20 s timeout on legacy).
 export function annotateSyncChanges(script, manyAttrs = []) {
   const many = new Set(manyAttrs);
-  const triples = new Map(); // key -> { e, a }
-  const byEa = new Map(); // "e|a" -> Set<key>
+  const store = new Map();
   const available = new Set();
-
-  const keyOf = (e, a, v) => `${e}|${a}|${canon(v)}`;
-  const remove = (key) => {
-    const t = triples.get(key);
-    if (!t) return false;
-    triples.delete(key);
-    const ea = `${t.e}|${t.a}`;
-    const keys = byEa.get(ea);
-    if (keys) {
-      keys.delete(key);
-      if (!keys.size) byEa.delete(ea);
-    }
-    return true;
-  };
-
   for (const op of script) {
     if (op.kind === "start") {
       op.syncAttrs = [...available].filter((attrId) => !many.has(attrId));
       continue;
     }
     if (op.kind !== "tx") continue;
+    for (const step of op.steps) if (step[0] === "add-attr") available.add(step[1].id);
+    op.changedAttrs = op.etypes.length > 0 ? [...applyTxSteps(store, op.steps, many)] : [];
+  }
+}
 
-    const changed = new Set();
-    const appliesTriples = op.etypes.length > 0;
-    for (const step of op.steps) {
-      const [kind] = step;
-      if (kind === "add-attr") {
-        available.add(step[1].id);
-        continue;
-      }
-      if (!appliesTriples) continue;
+// The instant a checked date value names: an ISO string or epoch millis
+// (legacy triple-model/parse-date-value; SyncTable's comparableDate).
+export const dateInstant = (v) => (v == null ? v : new Date(v).getTime());
 
-      if (kind === "add-triple") {
-        const [, e, a, v] = step;
-        const key = keyOf(e, a, v);
-        if (triples.has(key)) continue;
-        if (!many.has(a)) {
-          const ea = `${e}|${a}`;
-          for (const oldKey of [...(byEa.get(ea) ?? [])]) remove(oldKey);
-        }
-        triples.set(key, { e, a });
-        const ea = `${e}|${a}`;
-        if (!byEa.has(ea)) byEa.set(ea, new Set());
-        byEa.get(ea).add(key);
-        changed.add(a);
-      } else if (kind === "retract-triple") {
-        const [, e, a, v] = step;
-        if (remove(keyOf(e, a, v))) changed.add(a);
-      } else if (kind === "delete-entity") {
-        const [, e] = step;
-        for (const [key, t] of [...triples]) {
-          if (t.e === e && remove(key)) changed.add(t.a);
+// Legacy drops a sync change for a checked date rewritten to another encoding
+// of the same instant (topics.clj topics-for-triple-update: parse-v turns both
+// values into instants and `(= v old-v)` yields no topic, so
+// store.clj sync-query-changes-for-wal-record skips the update), while the
+// row itself is rewritten; rust sends the removed/added pair. That is the
+// fixed `same-instant-date-sync` probe's exception, not random-round
+// material: this rewrites a random add-triple of a card-one date attr whose
+// value is a different encoding of the instant the store holds at the start
+// of its tx to the held encoding (a no-op write on both servers). Ops with
+// `pinnedDates` are left as they are. Returns the number of steps rewritten.
+export function pinSameInstantDates(script, dateAttrs, manyAttrs = []) {
+  const many = new Set(manyAttrs);
+  const dates = new Set(dateAttrs);
+  const store = new Map();
+  let rewritten = 0;
+  for (const op of script) {
+    if (op.kind !== "tx" || !op.etypes.length) continue;
+    const deleted = new Set(op.steps.filter((s) => s[0] === "delete-entity").map((s) => s[1]));
+    if (!op.pinnedDates) {
+      for (const step of op.steps) {
+        const [kind, e, a, v] = step;
+        if (kind !== "add-triple" || !dates.has(a) || many.has(a) || deleted.has(e)) continue;
+        const held = [...(store.get(`${e}|${a}`)?.values() ?? [])];
+        if (held.length !== 1 || canon(held[0]) === canon(v)) continue;
+        if (dateInstant(held[0]) === dateInstant(v)) {
+          step[3] = held[0];
+          rewritten++;
         }
       }
     }
-    op.changedAttrs = [...changed];
+    applyTxSteps(store, op.steps, many);
   }
+  return rewritten;
 }
 
 // Frames for independent client objects (one sync/stream subscription each)

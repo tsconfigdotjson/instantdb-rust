@@ -628,8 +628,11 @@ jobs:
           # 302 caught the order-by validation messages, and (nightly) the
           # harness folding a legacy combined-WAL burst tx in canonical rather
           # than server order; 308 caught frames for different subscriptions
-          # arriving in different orders.
-          FUZZ_SYNC_SEEDS: "301 302 308"
+          # arriving in different orders. 104943 and 104969 (fresh nightly)
+          # caught the harness waiting for a frame of a tx whose grouped
+          # steps wrote nothing, and legacy dropping a same-instant date
+          # re-encoding; both diverged within the first 30 ops.
+          FUZZ_SYNC_SEEDS: "301 302 308 104943 104969"
           FUZZ_SYNC_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '120' || '60' }}
           # streams: three cheap seeds ride the replay leg at PR depth, run
           # together (each ~28s alone on run 46376769940, so the leg spends
