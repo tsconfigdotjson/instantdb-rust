@@ -118,13 +118,14 @@ function buildPlan() {
   const chance = (p) => rand() < p;
   const mk = makeIdFactory(appIdLegacy);
   const attrIds = { username: mk(), displayName: mk(), tier: mk() };
-  const fixedIds = { U1: mk(), U2: mk(), U3: mk(), U4: mk() };
+  const fixedIds = { U1: mk(), U2: mk(), U3: mk(), U4: mk(), U5: mk() };
   const emailFor = (name) => `authfuzz-${seed}-${name}@fuzz.example`;
   const emails = {
     U1: emailFor("u1"),
     U2: emailFor("u2"),
     U3: emailFor("u3"),
     U4: emailFor("u4"),
+    U5: emailFor("u5"),
     M1: emailFor("m1"),
     M2: emailFor("m2"),
     M3: emailFor("m3"),
@@ -458,6 +459,19 @@ function buildPlan() {
   verifyRefresh({ tokenLabel: "tU4" });
   init({ tokenLabel: "tU4" });
 
+  // deleting a user also deletes the guests linked to it ($users
+  // .linkedPrimaryUser is on-delete cascade), and legacy's `deleted` body
+  // folds the cascaded guest's triples into the user's (exception
+  // deletedFoldsLinkedGuests; nightly seed 104831 users_delete-154). Both
+  // users carry a displayName, so the folded body can take either value.
+  adminRefresh({ email: emails.U5, id: fixedIds.U5, extraFields: { displayName: "User Five" }, assignUser: "U5", assignToken: "tU5" });
+  guest({ extraFields: { displayName: "Guest Five" }, assignUser: "G5", assignToken: "tG5" });
+  adminCode(emails.U5, "cU5");
+  verify({ email: emails.U5, codeLabel: "cU5", guestToken: "tG5", assignUser: "U5", assignToken: "tU5b" });
+  usersDelete({ by: "id", user: "U5" });
+  // the cascade itself is compared strictly: the guest's token is gone on both
+  verifyRefresh({ tokenLabel: "tG5" });
+
   // ---- random tail: mixtures and repeat visits
   for (let i = 0; i < rounds; i++) {
     const r = rand();
@@ -724,6 +738,30 @@ async function runOn(serverName, plan) {
   const markUserTokens = (label) => {
     for (const t of Object.values(state.tokens)) if (t.user === label) t.active = false;
   };
+  // Every guest linked to a primary user, as /admin/query sees it, taken just
+  // before each users_delete. Not compared as an outcome; the comparison uses
+  // it (deletedFoldsLinkedGuests) to tell legacy's folded `deleted` body
+  // apart from any other difference, and requires both servers' lists equal.
+  const linkedGuests = {};
+  const guestsByPrimary = async () => {
+    const res = await httpJson(url, "POST", "/admin/query", {
+      body: { query: { $users: { linkedPrimaryUser: {} } } },
+      headers: adminHeaders,
+    });
+    if (res.status !== 200 || !Array.isArray(res.body?.$users)) {
+      return { error: { status: res.status, body: norm(res.body ?? null) } };
+    }
+    const out = [];
+    for (const u of res.body.$users) {
+      const link = u.linkedPrimaryUser;
+      const primary = Array.isArray(link) ? link[0] : link;
+      if (!primary?.id) continue;
+      const { linkedPrimaryUser: _link, ...fields } = u;
+      out.push({ primary: norm(primary.id), fields: norm({ ...fields, linkedPrimaryUser: primary.id }) });
+    }
+    out.sort((a, b) => (canon(a) < canon(b) ? -1 : 1));
+    return out;
+  };
 
   for (const action of plan.script) {
     let outcome;
@@ -836,6 +874,7 @@ async function runOn(serverName, plan) {
       }
       case "users_get":
       case "users_delete": {
+        if (action.kind === "users_delete") linkedGuests[action.name] = await guestsByPrimary();
         let query = "";
         if (action.rawQuery) query = action.rawQuery;
         else if (action.by === "email") query = `?email=${encodeURIComponent(state.users[action.user]?.email ?? "")}`;
@@ -901,7 +940,7 @@ async function runOn(serverName, plan) {
     }
     outcomes.push({ name: action.name, ...outcome });
   }
-  return { outcomes };
+  return { outcomes, linkedGuests };
 }
 
 // ---------------------------------------------------------------------------
@@ -922,8 +961,55 @@ const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), {
 let mismatches = 0;
 let allowed = 0;
 
-function compare(p, legacyValue, rustValue) {
+// DELETE /admin/users of a user that guests were linked to. Legacy's
+// delete-by-id! returns delete-entity!'s rows folded into one map
+// (system_catalog_ops.clj delete-entity! -> triples->db-format), and those
+// rows include every entity the delete cascaded: `$users.linkedPrimaryUser` is
+// on-delete cascade (system_catalog.clj), so a guest that upgraded with the
+// user's email is deleted with it and its triples land in the same map. The
+// body then mixes two users (`type: "guest"`, `isGuest: true`, the guest's
+// `linkedPrimaryUser`, possibly its `id` / extra fields). This server returns
+// the deleted user's own record; the cascade itself is the same on both
+// (the guest's tokens die, compared strictly by the following actions).
+// Accepted only when every condition holds:
+//   - both answered 200 and everything outside `body.deleted` is identical;
+//   - both servers listed the same linked guests just before the delete, and
+//     at least one of them is linked to rust's deleted user;
+//   - rust's user is not itself a guest and has no linkedPrimaryUser, while
+//     legacy's body carries linkedPrimaryUser = rust's id (a guest's triple
+//     was folded in) and isGuest consistent with its own `type`;
+//   - every other key of legacy's body equals rust's value or the value one
+//     of those linked guests holds, and legacy keeps every key rust has.
+function deletedFoldsLinkedGuests(action, l, r) {
+  if (action?.kind !== "users_delete" || l?.status !== 200 || r?.status !== 200) return false;
+  const L = l.body?.deleted;
+  const R = r.body?.deleted;
+  if (!L || !R || typeof L !== "object" || typeof R !== "object") return false;
+  const outside = (o) => ({ ...o, body: { ...o.body, deleted: null } });
+  if (canon(outside(l)) !== canon(outside(r))) return false;
+  const lg = legacy.linkedGuests[action.name];
+  const rg = rust.linkedGuests[action.name];
+  if (!Array.isArray(lg) || canon(lg) !== canon(rg)) return false;
+  const guests = lg.filter((g) => g.primary === R.id);
+  if (!guests.length) return false;
+  if (R.linkedPrimaryUser !== undefined || R.isGuest !== false || R.type === "guest") return false;
+  if (L.linkedPrimaryUser !== R.id || L.isGuest !== (L.type === "guest")) return false;
+  for (const k of new Set([...Object.keys(L), ...Object.keys(R)])) {
+    if (k === "isGuest" || canon(L[k]) === canon(R[k])) continue;
+    if (L[k] === undefined) return false;
+    if (!guests.some((g) => g.fields[k] !== undefined && canon(g.fields[k]) === canon(L[k]))) return false;
+  }
+  return true;
+}
+const foldedDeletes = new Set();
+
+function compare(p, legacyValue, rustValue, action) {
   if (canon(legacyValue) === canon(rustValue)) return;
+  if (deletedFoldsLinkedGuests(action, legacyValue, rustValue)) {
+    foldedDeletes.add(action.name);
+    console.log(`${p}: legacy folded the cascaded linked guest's triples into the deleted user; rust returned the user's own record`);
+    return;
+  }
   const verdict = allowlist.check(p, legacyValue, rustValue);
   if (verdict.entry) {
     allowed++;
@@ -949,7 +1035,21 @@ for (let i = 0; i < n; i++) {
     console.error(`OUTCOME NAME MISMATCH at ${i}: legacy ${JSON.stringify(l?.name)} rust ${JSON.stringify(r?.name)}`);
     continue;
   }
-  compare(`authfuzz:${action?.name ?? `outcome-${i}`}`, l, r);
+  if (action?.kind === "users_delete") {
+    // the linked-guest snapshot taken before the delete is itself compared
+    compare(`authfuzz:${action.name}/linked-guests`, legacy.linkedGuests[action.name], rust.linkedGuests[action.name]);
+  }
+  compare(`authfuzz:${action?.name ?? `outcome-${i}`}`, l, r, action);
+}
+// The fixed U5 delete (a user with a linked guest) must hit the exception: if
+// legacy stops folding cascaded guests into `deleted`, the exception goes.
+const fixedCascade = plan.script.find((a) => a.kind === "users_delete" && a.by === "id" && a.user === "U5");
+if (!fixedCascade || !foldedDeletes.has(fixedCascade.name)) {
+  mismatches++;
+  console.error(
+    `authfuzz:${fixedCascade?.name ?? "users_delete U5"} did not show legacy's folded linked-guest body; ` +
+      "if legacy now returns the user's own record, drop deletedFoldsLinkedGuests and its PARITY.md row",
+  );
 }
 
 const stale = allowlist.reportStale();
@@ -960,5 +1060,5 @@ if (mismatches || stale) {
 const httpActions = plan.script.filter((a) => !["init", "expire_code"].includes(a.kind)).length;
 const inits = plan.script.filter((a) => a.kind === "init").length;
 console.log(
-  `FUZZ-AUTH PASSED: ${plan.script.length} actions (${httpActions} HTTP, ${inits} socket inits), ${allowed} allowed divergences (seed ${seed})`,
+  `FUZZ-AUTH PASSED: ${plan.script.length} actions (${httpActions} HTTP, ${inits} socket inits), ${allowed} allowed divergences, ${foldedDeletes.size} legacy folded linked-guest deletes (seed ${seed})`,
 );

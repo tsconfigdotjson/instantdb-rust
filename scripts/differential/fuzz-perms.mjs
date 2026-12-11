@@ -43,10 +43,12 @@ import {
   maskStringOrderResult,
   makeIdFactory,
   normalize,
+  pagedDisjunctOnly,
   projectAnyResult,
   projectTree,
   psql,
   settle,
+  stripDivertedSubs,
   uuid,
 } from "./lib.mjs";
 
@@ -530,11 +532,14 @@ function buildScript() {
     p1: [attrs.p1], p2: [attrs.p2], p3: [attrs.p3], tnum: [attrs.tnum], tstr: [attrs.tstr],
     owner: [attrs.owner], "owner.name": [attrs.owner, attrs.ownerName],
   };
+  // where paths whose final attr is indexed (see the schema above): legacy's
+  // `$not` coercion adds no `$isNull` branch for the full path there
+  const indexedPaths = ["id", "tnum", "tstr", "owner.id", "owner.name"];
   const linkUsers = (users) => [
     ["add-triple", entities[2], attrs.creator, users.U1.id],
     ["add-triple", entities[3], attrs.creator, users.U2.id],
   ];
-  return { rules, schema, seedData, script, pathAttrs, linkUsers };
+  return { rules, schema, seedData, script, pathAttrs, indexedPaths, linkUsers };
 }
 
 async function mintUser(url, appId, email) {
@@ -549,28 +554,16 @@ async function mintUser(url, appId, email) {
   return { token: user.refresh_token, id: user.id };
 }
 
-// A paginated form keeps one where row per entity (legacy's page cte is a
-// DISTINCT ON over its where ctes), and a top-level `or` gathers its
-// branches as disjoint rows. For an entity matching several branches, which
-// branch's row survives is up to legacy's query plan; rust keeps the first.
-// So for those queries the triples only a where row carries (a branch attr
-// the `fields` leave out, a link path's link and target triples) are left
-// out of what is compared, on both servers.
+// A paginated form keeps one where row per entity, and for an entity that
+// matches several disjuncts (an explicit `or`, or the `or` legacy coerces a
+// `$not` into) which row survives is up to legacy's query plan: the triples
+// only such a row carries are compared on neither server (lib.mjs
+// pagedDisjunctOnly; fuzz-perms seed 108282 op 473).
 function project(plan, q, result) {
   const projected = projectAnyResult(result);
-  const form = q?.pz;
-  const $ = form?.$;
-  if (!$?.where?.or || !$.limit || !Array.isArray(projected?.triples)) return projected;
-  const drop = new Set();
-  for (const branch of $.where.or) {
-    for (const path of Object.keys(branch)) {
-      (plan.pathAttrs[path] ?? []).forEach((id, k) => {
-        const kept = k === 0 ? !$.fields || $.fields.includes(path.split(".")[0]) : !!form.owner;
-        if (!kept) drop.add(id);
-      });
-    }
-  }
-  return drop.size ? { ...projected, triples: projected.triples.filter((t) => !drop.has(t[1])) } : projected;
+  if (!Array.isArray(projected?.triples)) return projected;
+  const keep = pagedDisjunctOnly(q?.pz, plan.pathAttrs, plan.indexedPaths, "owner");
+  return keep ? { ...projected, triples: projected.triples.filter(keep) } : projected;
 }
 
 // One page request of a generated walk: the order, page size, the first
@@ -816,6 +809,8 @@ async function runOn(serverName, plan) {
   };
   // op index -> the /admin/query references of an SSE walk's pages
   const sseRefs = {};
+  // op index -> the /admin/query reference of a page-subscribe's first page
+  const pageSubRefs = {};
 
   for (const steps of [plan.schema, plan.seedData]) {
     const ceid = send("ADM", { op: "transact", "tx-steps": steps });
@@ -951,6 +946,10 @@ async function runOn(serverName, plan) {
       const { r, pr } = await pageAsk(s, q0);
       outcomes.push(pageOutcome(i, 0, s, q0, r));
       if (pr !== undefined) fresh[`${i}.0`] = pr;
+      // the same first page over impersonated /admin/query, outside legacy's
+      // shared reactive cache: only read when legacy's socket page 0 was
+      // excused as stale (legacyStalePageSubscribe)
+      pageSubRefs[i] = adminPageView(await adminCall(s, "/admin/query", { query: pageForm(w, null, true, { nested: false }) }));
       const cursor = nextPage(w, pageInfoFrom(r, w.ns));
       const q = cursor ? pageForm(w, cursor, false) : q0;
       const key = canon(normalize(q));
@@ -1047,16 +1046,16 @@ async function runOn(serverName, plan) {
   }
   for (const c of all) c.close();
   if (reregistered) console.log(`[${serverName}] re-registered a removed query ${reregistered} times (asked again)`);
-  return { outcomes, fresh, sseRefs };
+  return { outcomes, fresh, sseRefs, pageSubRefs };
 }
 
 const plan = buildScript();
 console.log(`fuzz-perms: seed=${seed} rounds=${rounds} ops=${plan.script.length}`);
 console.log(`rules: ${JSON.stringify(plan.rules)}`);
 console.log("running against legacy…");
-const { outcomes: legacy, fresh: legacyFresh, sseRefs: legacySseRefs } = await runOn("legacy", plan);
+const { outcomes: legacy, fresh: legacyFresh, sseRefs: legacySseRefs, pageSubRefs: legacyPageSubRefs } = await runOn("legacy", plan);
 console.log("running against rust…");
-const { outcomes: rust, fresh: rustFresh, sseRefs: rustSseRefs } = await runOn("rust", plan);
+const { outcomes: rust, fresh: rustFresh, sseRefs: rustSseRefs, pageSubRefs: rustPageSubRefs } = await runOn("rust", plan);
 // the fresh-probe key of an outcome: its op index, or op.page for a page of
 // a walk
 const fk = (o) => o.fk ?? o.i;
@@ -1248,6 +1247,28 @@ function legacySseStale(l, r) {
   return same(rRef.result, rp.result) && same(lRef.result, rp.result) && !same(lRef.result, lp.result);
 }
 
+// A page-subscribe whose first page was excused as a stale legacy page (the
+// walk is cut at page 0, see cutAfterExcuse): each server subscribed to the
+// page its own first page's cursor pointed at, so the two `q`s differ. It is
+// accepted only when both answered the subscription alike (ok / dup / error)
+// and legacy's /admin/query of that first page, asked right after it outside
+// legacy's shared reactive cache, equals rust's: legacy's database agreed
+// with rust and only its socket page was stale. The two subscriptions are
+// then left out of later checkpoints (lib.mjs stripDivertedSubs; rust's must
+// still equal its own fresh probe). Fuzz-perms seed 108291 op 94.
+const diverted = [];
+let divertedSkips = 0;
+function legacyStalePageSubscribe(l, r) {
+  if (l?.kind !== "page-subscribe" || r?.kind !== "page-subscribe" || l.i !== r.i || l.session !== r.session) return false;
+  if (cutWalk.get(l.i) !== 0) return false;
+  if (canon({ ...l, q: undefined }) !== canon({ ...r, q: undefined })) return false;
+  const lRef = legacyPageSubRefs[l.i], rRef = rustPageSubRefs[r.i];
+  if (lRef?.status !== 200 || !same(lRef, rRef)) return false;
+  const key = (o) => (o.ok === "add-query-ok" && !o.dup ? canon(o.q) : null);
+  diverted.push({ i: l.i, session: l.session, legacyKey: key(l), rustKey: key(r) });
+  return true;
+}
+
 // Result exception `string-order-page-info-flags` (shared with fuzz.mjs, see
 // lib.mjs stringOrderFlagBranches): in a form ordered by the string attr, only the
 // boolean has-next / has-previous flags of the branches legacy computes
@@ -1316,6 +1337,16 @@ for (let [l, r] of pairs) {
   // flag on another one (their fresh probes stay unmasked: a masked
   // subscription that still differs is not excused through its probe)
   if (l && r) [l, r] = [maskStringFlags(l), maskStringFlags(r)];
+  // subscriptions that followed a stale legacy first page (see
+  // legacyStalePageSubscribe) are not compared with each other
+  {
+    const d = stripDivertedSubs(l, r, diverted, rustFresh[r?.i]);
+    if (d.stripped) {
+      [l, r] = [d.l, d.r];
+      divertedSkips += d.stripped;
+      if (canon(l) === canon(r)) continue;
+    }
+  }
   const op = plan.script[l?.i ?? r?.i];
   const p = adminPath(op);
   if (p) {
@@ -1328,6 +1359,11 @@ for (let [l, r] of pairs) {
     if (verdict.rejected.length) {
       for (const line of describeAllowVerdict(verdict)) console.error(line);
     }
+  }
+  if (legacyStalePageSubscribe(l, r)) {
+    staleLegacy++;
+    console.log(`legacy's first page at op ${l.i} (page-subscribe on ${l.session}) was stale, so the servers subscribed to different pages (legacy ${l.q ? JSON.stringify(l.q).slice(0, 300) : "-"}, rust ${r.q ? JSON.stringify(r.q).slice(0, 300) : "-"}); legacy's /admin/query of that page agreed with rust`);
+    continue;
   }
   if (legacySseStale(l, r)) {
     staleLegacy++;
@@ -1422,7 +1458,7 @@ const ssePages = legacy.filter((o) => o.kind === "admin-sse-walk").reduce((n, o)
 const pageSubsOk = legacy.filter((o) => o.kind === "page-subscribe" && o.ok === "add-query-ok").length;
 const fieldRules = [...Object.keys(plan.rules.pz.fields ?? {}).map((f) => `pz.${f}`), ...Object.keys(plan.rules.pzowner.fields ?? {}).map((f) => `pzowner.${f}`)];
 if (stringFlagHits) console.log(`string-order-page-info-flags: ${stringFlagHits} outcomes differed only in legacy's string-order flags`);
-console.log(`pagination: ${walkPages.length} socket pages (${cursorPages} after a real cursor), ${legacy.filter((o) => o.kind === "admin-page").length} impersonated /admin/query pages, ${ssePages} /admin/subscribe-query pages, ${pageSubsOk} cursor-page subscriptions; field rules: ${fieldRules.join(", ") || "none"}; ${cutPages} pages after a stale legacy page not compared`);
+console.log(`pagination: ${walkPages.length} socket pages (${cursorPages} after a real cursor), ${legacy.filter((o) => o.kind === "admin-page").length} impersonated /admin/query pages, ${ssePages} /admin/subscribe-query pages, ${pageSubsOk} cursor-page subscriptions; field rules: ${fieldRules.join(", ") || "none"}; ${cutPages} pages after a stale legacy page not compared, ${divertedSkips} checkpointed subscriptions after a stale legacy first page not compared`);
 const adminQueries = legacy.filter((o) => o.kind === "admin-query").length;
 const adminTx = legacy.filter((o) => o.kind === "admin-transact").length;
 const staleAllows = allowlist.reportStale();
