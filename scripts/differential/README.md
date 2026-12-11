@@ -783,7 +783,7 @@ rotation doesn't run it twice).
   [add owner o]` removes the link. Random rounds pin a card-one date write
   that only re-encodes the held instant to the held encoding
   (`pinSameInstantDates`): legacy sends no change for it. The fixed probe
-  `probe-date-reencode` keeps that shape under exception
+  `probe-date-reencode` (and `-back`, which restores the encoding before the entity is deleted) keeps that shape under exception
   `same-instant-date-sync` (docs/PARITY.md) and fails the seed if it stops
   hitting. Folded stores sort a date order by instant. Start-sync order validation uses the same per-problem
   messages as regular queries (`order_attr_errors`). `node fuzz-sync.mjs <app> <app>

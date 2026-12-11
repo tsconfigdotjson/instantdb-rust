@@ -569,15 +569,20 @@ function buildPlan() {
   // checked date rewritten to another encoding of the same instant. Legacy
   // rewrites the row but its topics-for-triple-update parses both values to
   // instants and finds them equal, so no sync subscription gets the change;
-  // rust sends the removed/added pair. The title write keeps a frame for the
-  // tx on both servers; the delete ends the entity before any state compare,
-  // so a legacy client's stale encoding never reaches a checkpoint. Random
-  // rounds never rewrite a date that way (pinSameInstantDates).
+  // rust sends the removed/added pair. The title writes keep a frame for
+  // each tx on both servers. The date is then re-encoded back, so every
+  // client holds the encoding the database holds again (a legacy client
+  // never saw either rewrite): deleting the entity while a legacy client
+  // still held the stale encoding would leave it there for good (the delete
+  // retracts the stored encoding, SyncTable retracts by exact value), which
+  // is the bug itself, not something to compare at every later checkpoint.
+  // Random rounds never rewrite a date that way (pinSameInstantDates).
   const probeDoc = mk();
   const probe = {
     doc: probeDoc,
     due: attrs.due,
     op: "probe-date-reencode",
+    backOp: "probe-date-reencode-back",
     from: "2024-01-01T00:00:00Z",
     to: 1704067200000,
   };
@@ -607,6 +612,18 @@ function buildPlan() {
       steps: [
         ["add-triple", probeDoc, attrs.due, probe.to],
         ["add-triple", probeDoc, attrs.title, "probe-2"],
+      ],
+    },
+    {
+      kind: "tx",
+      session: "M",
+      name: probe.backOp,
+      etypes: [DOCS],
+      sync: true,
+      pinnedDates: true,
+      steps: [
+        ["add-triple", probeDoc, attrs.due, probe.from],
+        ["add-triple", probeDoc, attrs.title, "probe-3"],
       ],
     },
     { kind: "tx", session: "M", name: "probe-date-delete", etypes: [DOCS], sync: true, steps: [["delete-entity", probeDoc, DOCS]] },
@@ -1135,18 +1152,18 @@ const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), {
 });
 let mismatches = 0;
 let allowed = 0;
-// Exception `same-instant-date-sync` (docs/PARITY.md), fixed probe op only:
-// the outcomes must be identical once the probe entity's removed
-// [due <from>] / added [due <to>] changes are left out, rust must have sent
-// that pair in a frame and legacy none of it. The seed fails if the probe
-// stops hitting (legacy started sending the pair, or rust stopped).
+// Exception `same-instant-date-sync` (docs/PARITY.md), the two fixed probe
+// re-encoding ops only: the outcomes must be identical once the probe
+// entity's removed / added `due` changes (either encoding of the instant) are
+// left out, rust must have sent such pairs and legacy none. The seed fails
+// unless both ops hit (legacy started sending the pair, or rust stopped).
 const probeFrom = norm(plan.probe.from);
 const probeTo = norm(plan.probe.to);
 const isProbePair = (c) =>
   c.triple?.[0] === plan.probe.doc &&
   c.triple?.[1] === plan.probe.due &&
-  ((c.action === "removed" && canon(c.triple[2]) === canon(probeFrom)) ||
-    (c.action === "added" && canon(c.triple[2]) === canon(probeTo)));
+  (c.action === "removed" || c.action === "added") &&
+  [canon(probeFrom), canon(probeTo)].includes(canon(c.triple[2]));
 const stripProbePair = (o) => {
   let n = 0;
   const frames = Object.fromEntries(
@@ -1181,7 +1198,7 @@ for (let i = 0; i < maxOutcomes; i++) {
     mismatches++;
     continue;
   }
-  if (a.name === plan.probe.op) {
+  if (a.name === plan.probe.op || a.name === plan.probe.backOp) {
     const la = stripProbePair(a), rb = stripProbePair(b);
     if (la.n === 0 && rb.n > 0 && rb.n % 2 === 0 && canon(la.o) === canon(rb.o)) {
       probeHits++;
@@ -1206,7 +1223,7 @@ for (let i = 0; i < maxOutcomes; i++) {
 }
 
 const stale = allowlist.reportStale();
-if (!probeHits) {
+if (probeHits < 2) {
   console.error(`\nDIVERGENCE syncfuzz:${plan.probe.op}: the same-instant-date-sync exception was not hit (legacy now sends the pair, or rust stopped); revisit docs/PARITY.md`);
   mismatches++;
 }
