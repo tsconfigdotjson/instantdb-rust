@@ -1173,7 +1173,25 @@ export const VALUE_EXCEPTIONS = [
       if (missing.length === 0) return true;
       const capped = l.pages.length === WALK_MAX_PAGES && r.pages.length === WALK_MAX_PAGES;
       const legacyReached = new Set(lw);
-      const skipped = new Set(rw.filter((e) => !legacyReached.has(e))).size;
+      // rows legacy skipped, plus rows this server's walk repeated right
+      // after a page ending on a fractional-millisecond number date: both
+      // servers read such a cursor as legacy's Instant/ofEpochMilli does
+      // (truncated), so the rows tied with it come again on either; with
+      // the pages shifted, only this server's walk landed on one (seed
+      // 128258: page 22 ended on a `1.5` row and page 23 repeated two rows)
+      let repeated = 0;
+      const seen = new Set();
+      for (let k = 0; k < r.pages.length; k++) {
+        const ents = [...pageEntities(r.pages[k]?.result).keys()];
+        const again = ents.filter((e) => seen.has(e)).length;
+        if (again) {
+          const prevEnd = r.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"]?.[2];
+          if (typeof prevEnd !== "number" || Number.isInteger(prevEnd)) return false;
+          repeated += again;
+        }
+        for (const e of ents) seen.add(e);
+      }
+      const skipped = new Set(rw.filter((e) => !legacyReached.has(e))).size + repeated;
       // a page's entities come in triple order, not cursor order: the
       // missing rows must lie on legacy's last page
       const lastPage = pageEntities(l.pages[l.pages.length - 1]?.result);
