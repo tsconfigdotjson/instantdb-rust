@@ -679,6 +679,11 @@ rotation doesn't run it twice).
     session equal to its fresh probe excuse it (seeds 108432 op 77, 108455
     op 453). The summary line counts the witnesses asked and the checkpoints
     excused this way.
+  Fuzz-perms mints its fixed ids with `makeIdFactory(..., { mixed: true })`
+  (`<prefix>-0000-4000-8000-<10 mixed hex><2-digit sequence>`): zero-padded
+  ids make id sets with equal Clojure hashes routine, and legacy's datalog
+  cache treats two queries differing only in such a set as one (seed 108500,
+  docs/PARITY.md; pinned by `id-hash.test.mjs`).
   - an explicit empty nested link in an impersonated admin query. Legacy's
     permission filter drops the nested form when it has no viewable rows,
     while this server answers `[]`; the probe runs for all three

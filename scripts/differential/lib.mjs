@@ -10,6 +10,7 @@
 // says otherwise.
 
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { noteHttp, noteCel, noteWsFrame, noteWsMessage } from "./coverage-hook.mjs";
 
@@ -36,12 +37,31 @@ export const isHandlerTimeout = (reply) =>
 // so ids must be fresh per provisioned app) — but identical between the two
 // servers, which share the app id.
 let fixedPrefix = "00000000";
-export function makeIdFactory(appId) {
+//
+// `mixed`: the last 12 hex digits are 10 well-mixed ones and then the
+// sequence number's last two decimal digits (still readable in logs), instead
+// of the zero-padded number. Legacy keys its shared datalog cache on the
+// datascript tuple [app-id datalog-query] (reactive/store.clj
+// swap-datalog-cache!), and datascript orders two sets in a tuple by their
+// hash alone (db.cljc value-compare at legacy's pinned sha: not Comparable,
+// same class -> (int-compare (ihash x) (ihash y))), so two datalog queries
+// that differ only in a set of ids with equal Clojure hashes are one cache
+// key: the second is served the first one's result. java.util.UUID's hash of
+// a zero-padded id is a constant xor its last byte, so sets like
+// {..01 ..05 ..06} and {..01 ..04 ..07} always collide (fuzz-perms seed
+// 108500: `fields: ["tnum", "tstr"]` answered with the attrs of
+// `fields: ["p3", "owner"]`). Random uuids collide with odds of ~2^-32, so a
+// real client never sees it; mixed ids keep the harness from manufacturing
+// that legacy bug.
+export function makeIdFactory(appId, { mixed = false } = {}) {
   if (appId) fixedPrefix = appId.replaceAll("-", "").slice(0, 8);
   let n = 0;
   return () => {
     n++;
-    return `${fixedPrefix}-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const tail = mixed
+      ? `${createHash("sha256").update(`fixed-id-${n}`).digest("hex").slice(0, 10)}${String(n % 100).padStart(2, "0")}`
+      : String(n).padStart(12, "0");
+    return `${fixedPrefix}-0000-4000-8000-${tail}`;
   };
 }
 

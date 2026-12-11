@@ -123,7 +123,9 @@ function buildScript() {
   const rand2 = prng(seed * 104729 + 71);
   const pick2 = (arr) => arr[Math.floor(rand2() * arr.length)];
   const chance2 = (p) => rand2() < p;
-  const mk = makeIdFactory(appIdLegacy);
+  // mixed ids: sequential ones make legacy's datalog cache confuse two
+  // queries whose id sets hash alike (lib.mjs makeIdFactory, seed 108500)
+  const mk = makeIdFactory(appIdLegacy, { mixed: true });
   const NS = "pz";
   const OWNER = "pzowner";
   const attrs = {
