@@ -1230,7 +1230,12 @@ export const isLegacyCancelledRefreshError = (err, message) =>
 // l / r: the checkpoint outcomes ({ i, kind, state: { [s]: { subs,
 // refreshErrors } } }); lf / rf: fresh probes ({ [s]: { [key]: answer } });
 // messageOf: the error frame's message for a refreshErrors entry.
-export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
+//
+// `excusable(err, message, sessionState)` decides which legacy refresh errors
+// the rule may drop; it defaults to the cancelled-computation shapes above. A
+// layer can pass another legacy race of the same consequence (the failed
+// query is removed from the session), e.g. isLegacyPreloadRaceRefreshError.
+export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions, excusable = isLegacyCancelledRefreshError) {
   if (!l || !r || l.i !== r.i || l.kind !== "checkpoint" || r.kind !== "checkpoint") return false;
   const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
   let excused = 0;
@@ -1238,7 +1243,7 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     const ls = l.state?.[s], rs = r.state?.[s];
     if (!ls || !rs) return false;
     const le = ls.refreshErrors ?? [], re = rs.refreshErrors ?? [];
-    const kept = le.filter((e) => !isLegacyCancelledRefreshError(e, messageOf(e)));
+    const kept = le.filter((e) => !excusable(e, messageOf(e), ls));
     if (canon(kept) !== canon(re)) return false;
     const crashed = kept.length !== le.length;
     excused += le.length - kept.length;
@@ -1252,6 +1257,59 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     }
   }
   return excused > 0;
+}
+
+// ---------------------------------------------------------------------------
+// legacy view-rule failures from its non-snapshot `fields` preload
+//
+// A query with a `fields` projection only fetches the projected attrs, so
+// legacy's permission check re-reads every result entity in full with a
+// separate datalog query (db/instaql.clj preload-entity-maps, then entity-map
+// falls back to one more query per missing entity). Those reads are separate
+// statements outside the query's snapshot: when a transaction deletes a result
+// entity between the main query and the preload, the rule sees `data = {}` and
+// a rule such as `data.path.startsWith('secret/')` throws CEL's
+// OVERLOAD_NOT_FOUND (a null receiver). The refresh answers
+// `permission-evaluation-failed` and instaql-query-reactive! removes the query
+// from the session (reactive/query.clj catch -> remove-query!), so the client
+// keeps its last result for good. Rust runs the query and its permission
+// checks in one REPEATABLE READ snapshot (service.rs; docs/PARITY.md "query +
+// permission checks share one snapshot"), so it never sees the half-deleted
+// entity. Nightly storagefuzz seed 104830 (run 47770264863, periodic-50: an
+// upload of `u/rand-...-1.txt` deleted again by the next op while the USER
+// session held a `fields` subscription on `$files`).
+//
+// Only this exact shape is excusable: a refresh error typed
+// permission-evaluation-failed / 400 for a *view* rule whose CEL error is
+// OVERLOAD_NOT_FOUND, on a session that holds a subscription with a `fields`
+// projection on a form keyed by that rule's etype (the only path that re-reads
+// entities outside the query; a nested link form is keyed by its label, which
+// this predicate can't resolve without attrs, so it is not recognised). The
+// caller still requires legacyCancelledRefresh's
+// conditions: rust has no such error, rust's session equals its fresh probes,
+// and legacy's own fresh probe explains every subscription that differs (a
+// rule that really fails on current data fails legacy's fresh probe too).
+const queryHasFieldsOn = (q, etype) => {
+  if (!q || typeof q !== "object" || Array.isArray(q)) return false;
+  for (const [k, form] of Object.entries(q)) {
+    if (k === "$" || k.startsWith("$$") || !form || typeof form !== "object") continue;
+    if (k === etype && Array.isArray(form.$?.fields)) return true;
+    if (queryHasFieldsOn(form, etype)) return true;
+  }
+  return false;
+};
+export function isLegacyPreloadRaceRefreshError(err, sessionState) {
+  if (!err || err.type !== "permission-evaluation-failed" || err.status !== 400) return false;
+  const rule = err.hint?.rule;
+  if (!Array.isArray(rule) || rule.length !== 2 || rule[1] !== "view") return false;
+  if (err.hint?.error?.type !== "OVERLOAD_NOT_FOUND") return false;
+  return Object.keys(sessionState?.subs ?? {}).some((key) => {
+    try {
+      return queryHasFieldsOn(JSON.parse(key), rule[0]);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // The page-info flags legacy computes wrongly for a string order. Its

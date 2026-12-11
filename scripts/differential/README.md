@@ -540,6 +540,17 @@ rotation doesn't run it twice).
   both sessions. Raw `update-attr` checked-type changes are no-ops in legacy
   and here (they go through indexing jobs instead), and the layer pins that
   instead of applying a type unchecked.
+  A `date` value rewritten to the same instant in another encoding (an ISO
+  string, then the same instant in epoch ms) is "unchanged" to legacy's
+  invalidator (topics.clj compares parse-v'd values), so its shared datalog
+  cache keeps the old encoding for every session and one-shot read of a
+  subscribed query (nightly seed 102763 i=386). A one-shot query of a query
+  some session holds also records a cache-bypassing probe on each server
+  (not compared itself); a difference is accepted only when both probes
+  equal rust's result and every differing slot is one entity's date attr
+  holding two encodings of one instant (`sameInstantDateCache`, docs/PARITY.md).
+  A fixed rewrite + `{sch: {}}` read right after the subscriptions start
+  hits it on every seed, and the seed fails if it stops doing so.
   After every transact with a schema step, each server's cached catalog (a
   fresh `init-ok`, the same per-app cache its transactions read) is compared
   with its own `attrs` rows over psql (identity, value type, cardinality,
@@ -725,10 +736,19 @@ rotation doesn't run it twice).
   topics matched, so file subscriptions always see lookup-created path/id
   rows. The query and its permission checks share one repeatable-read
   snapshot, so a file delete racing a refresh cannot turn a result row into a
-  missing entity and fail the view rule. A checkpoint mismatch also names the differing rows per subscription
+  missing entity and fail the view rule. Legacy has no such snapshot: a
+  `fields` query re-reads result entities for its rules in separate
+  statements, so a delete in between fails the view rule with
+  `OVERLOAD_NOT_FOUND` and legacy drops the query from the session (nightly
+  seed 104830). That legacy refresh error alone is excused through
+  `legacyCancelledRefresh`'s conditions with `isLegacyPreloadRaceRefreshError`
+  (lib.mjs, pinned by `cancelled-refresh.test.mjs`). Session states and fresh
+  probes are compared for staleness in the same url-shape-stripped view as the
+  outcomes (before seed 104830 a stale legacy session holding a download url
+  was never recognised). A checkpoint mismatch also names the differing rows per subscription
   (legacy-only / rust-only triples) and both fresh probes, since the full
   state dump is too large to reach them. `node fuzz-storage.mjs <app> <app> <token>
-  [seed] [rounds]`; seeds 201-203 at 80 rounds per PR
+  [seed] [rounds]`; seeds 201-203 and 104830 at 80 rounds per PR
   (`FUZZ_STORAGE_SEEDS` / `FUZZ_STORAGE_ROUNDS`), 10 seeds at 160 nightly,
   `FUZZ_STORAGE_JOBS` (4 nightly) at a time per leg.
 - `fuzz-sync.mjs` — seeded **sync tables**: random `start-sync` subscriptions
@@ -852,9 +872,20 @@ rotation doesn't run it twice).
   `versions` and a non-string core version; legacy fails the last one with an
   untyped 500 (`init-versions-non-string` in allowed-divergences.json, this
   server answers init-ok with no version-gated features).
-  `node fuzz-auth.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-503 at
-  30 rounds per PR (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`), 10 seeds at 80
-  nightly through `run_seeded_layer` on the replay leg.
+  Before every `/admin/users` DELETE each server lists the guests linked to
+  a primary user (`/admin/query` over `$users.linkedPrimaryUser`), compared
+  as `<action>/linked-guests`. Deleting a user cascades its linked guests
+  (on-delete cascade) on both servers, but legacy's `deleted` body folds the
+  cascaded guest's triples into the user's (`type: "guest"`, `isGuest`, the
+  guest's `linkedPrimaryUser`, maybe its id / extra fields; nightly seed
+  104831 `users_delete-154`). `deletedFoldsLinkedGuests` accepts only a legacy
+  body that keeps every key of rust's record and differs from it only by
+  values one of those linked guests holds, with `linkedPrimaryUser` = the
+  user's id; a fixed U5 user + linked guest G5 delete hits it on every seed
+  (the seed fails if it stops), and the guest's token is checked dead after.
+  `node fuzz-auth.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-503 and
+  104831 at 30 rounds per PR (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`), 10
+  seeds at 80 nightly through `run_seeded_layer` on the replay leg.
 - `fuzz-schema-push.mjs` — seeded **server-side schema planner**: the
   `POST /dash/apps/:id/schema/push/{plan,apply}` routes and their
   `/superadmin` twins, which `@instantdb/platform`'s `schemaPush` /
