@@ -2256,23 +2256,41 @@ impl<'a> PermsFilter<'a> {
                 .map(|t| (t.e, memo.triple_ok(attrs, t)))
                 .collect();
             let root_ok = |row: &Vec<crate::instaql::TripleOut>| {
-                if page_ok.is_empty() {
-                    return true;
-                }
-                row.iter()
-                    .find_map(|t| {
-                        page_ok.get(&t.e).or_else(|| {
-                            t.v.as_str()
-                                .and_then(|s| Uuid::parse_str(s).ok())
-                                .and_then(|v| page_ok.get(&v))
-                        })
-                    })
-                    .copied()
+                page_row_root(row, &page_ok)
+                    .map(|e| page_ok[&e])
                     .unwrap_or(true)
             };
+            // a `fields` projection that leaves out the order attr does not
+            // fetch it with the entity (instaql.clj etype-attr-ids): the
+            // client gets it only from the page triple of the entity's root
+            // join row, so it goes with that row when a field rule drops it
+            let unprojected_order_attr = forms
+                .iter()
+                .find(|f| f.k == form.k)
+                .filter(|_| !page_ok.is_empty())
+                .and_then(|f| {
+                    let order = f.opts.order.as_ref()?;
+                    let fields = f.opts.fields.as_ref()?;
+                    if fields.contains(&order.key) {
+                        return None;
+                    }
+                    attrs.by_fwd_name(&form.etype, &order.key).map(|a| a.id)
+                });
             let had_where = !form.where_rows.is_empty();
             form.where_rows
                 .retain(|row| row.iter().all(|t| memo.triple_ok(attrs, t)) && root_ok(row));
+            if let (Some(order_attr), true) = (unprojected_order_attr, had_where) {
+                let kept: HashSet<Uuid> = form
+                    .where_rows
+                    .iter()
+                    .filter_map(|row| page_row_root(row, &page_ok))
+                    .collect();
+                for node in &mut form.entities {
+                    if !kept.contains(&node.eid) {
+                        node.triples.retain(|t| t.a != order_attr);
+                    }
+                }
+            }
             let dropped_all = if had_where {
                 form.where_rows.is_empty()
             } else {
@@ -2682,6 +2700,19 @@ fn note_node(
 /// of its own; the node survives while one does, and a child form's rows
 /// (link triple + the child's where rows) are dropped whole. A child form
 /// left without rows loses its entities.
+/// The page entity a top-level join row belongs to: the first triple whose
+/// entity, or whose ref value, is one of the page's entities.
+fn page_row_root(row: &[crate::instaql::TripleOut], page: &HashMap<Uuid, bool>) -> Option<Uuid> {
+    row.iter().find_map(|t| {
+        if page.contains_key(&t.e) {
+            return Some(t.e);
+        }
+        t.v.as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .filter(|v| page.contains_key(v))
+    })
+}
+
 fn prune_node(attrs: &AttrMap, memo: &CheckMemo, node: &mut crate::instaql::EntityNode) -> bool {
     node.triples.retain(|t| memo.triple_ok(attrs, t));
     if node.triples.is_empty() {

@@ -1639,6 +1639,99 @@ async fn field_rule_on_the_order_attr_drops_the_page_row() {
     assert!(eids.contains(&c) && eids.contains(&b));
 }
 
+/// A `fields` projection that leaves out the order attr does not fetch it
+/// with the entity (instaql.clj etype-attr-ids): the order value reaches the
+/// client only as the page triple of the entity's root join row (datalog.clj
+/// add-page-info joins the page pattern onto the where patterns), so when a
+/// field rule on a where triple drops that row the order value goes with it
+/// while the entity itself stays (fuzz-perms seed 108765).
+#[tokio::test]
+async fn unprojected_order_value_goes_with_a_dropped_where_row() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (schema, ids) = todo_schema_steps();
+    transact_json(&pool, app, schema).await.unwrap();
+    let rank = Uuid::new_v4();
+    transact_json(
+        &pool,
+        app,
+        json!([["add-attr", {"id": rank, "forward-identity": [Uuid::new_v4(), "todos", "rank"],
+          "value-type": "blob", "cardinality": "one", "unique?": false, "index?": true,
+          "checked-data-type": "number"}]]),
+    )
+    .await
+    .unwrap();
+    set_rules(
+        &pool,
+        app,
+        json!({"todos": {"fields": {"title": "data.rank > 0"}}}),
+    )
+    .await;
+    let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let mut steps = vec![];
+    for (e, r) in [(a, -1), (b, 1), (c, 2)] {
+        steps.push(json!(["add-triple", e, ids.todos_id, e]));
+        steps.push(json!(["add-triple", e, ids.todos_title, "t"]));
+        steps.push(json!(["add-triple", e, ids.todos_done, true]));
+        steps.push(json!(["add-triple", e, rank, r]));
+    }
+    transact_json(&pool, app, Value::Array(steps))
+        .await
+        .unwrap();
+    let auth = AuthCtx::default();
+    let attrs = attrs_of(&pool, app).await;
+    let run = |q: Value| {
+        let (pool, attrs, auth) = (&pool, &attrs, &auth);
+        async move {
+            let forms = instant_core::instaql::parse_query(&q).unwrap();
+            let ctx = QueryCtx {
+                app_id: app,
+                attrs,
+                admin: true,
+            };
+            let mut conn = pool.acquire().await.unwrap();
+            let mut result = query(&mut conn, &ctx, &q).await.unwrap();
+            let rules = Rules::load(&mut conn, app).await.unwrap();
+            PermsFilter {
+                rules: &rules,
+                auth,
+                rule_params: json!({}),
+            }
+            .filter_with_forms(&mut conn, app, attrs, &mut result, &forms)
+            .await
+            .unwrap();
+            result
+        }
+    };
+    let has_rank = |res: &instant_core::instaql::QueryResult, e: Uuid| {
+        let node = res.forms[0].entities.iter().find(|n| n.eid == e).unwrap();
+        node.triples.iter().any(|t| t.a == rank)
+    };
+
+    // a's title is hidden, so its where row (and the page triple on it) goes;
+    // a stays, with what the projection fetched for it
+    let q = |fields: Value| {
+        json!({"todos": {"$": {"where": {"title": "t"}, "order": {"rank": "asc"},
+                               "limit": 3, "fields": fields}}})
+    };
+    let res = run(q(json!(["done"]))).await;
+    assert_eq!(res.forms[0].entities.len(), 3);
+    assert_eq!(res.forms[0].where_rows.len(), 2);
+    assert!(!has_rank(&res, a));
+    assert!(has_rank(&res, b) && has_rank(&res, c));
+    let a_node = res.forms[0].entities.iter().find(|n| n.eid == a).unwrap();
+    assert!(a_node.triples.iter().any(|t| t.a == ids.todos_done));
+
+    // projected (or no projection): the entity map carries the order value
+    for q in [
+        q(json!(["done", "rank"])),
+        json!({"todos": {"$": {"where": {"title": "t"}, "order": {"rank": "asc"}, "limit": 3}}}),
+    ] {
+        let res = run(q.clone()).await;
+        assert!(has_rank(&res, a), "{q}");
+    }
+}
+
 /// Legacy coerce-value-uuids runs over every step before the pre-checks
 /// (permissioned_transaction.clj:684-687): a link to a non-uuid is a
 /// validation error even in a tx whose attr steps would be denied.
