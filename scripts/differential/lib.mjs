@@ -10,6 +10,7 @@
 // says otherwise.
 
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { noteHttp, noteCel, noteWsFrame, noteWsMessage } from "./coverage-hook.mjs";
 
@@ -36,12 +37,31 @@ export const isHandlerTimeout = (reply) =>
 // so ids must be fresh per provisioned app) — but identical between the two
 // servers, which share the app id.
 let fixedPrefix = "00000000";
-export function makeIdFactory(appId) {
+//
+// `mixed`: the last 12 hex digits are 10 well-mixed ones and then the
+// sequence number's last two decimal digits (still readable in logs), instead
+// of the zero-padded number. Legacy keys its shared datalog cache on the
+// datascript tuple [app-id datalog-query] (reactive/store.clj
+// swap-datalog-cache!), and datascript orders two sets in a tuple by their
+// hash alone (db.cljc value-compare at legacy's pinned sha: not Comparable,
+// same class -> (int-compare (ihash x) (ihash y))), so two datalog queries
+// that differ only in a set of ids with equal Clojure hashes are one cache
+// key: the second is served the first one's result. java.util.UUID's hash of
+// a zero-padded id is a constant xor its last byte, so sets like
+// {..01 ..05 ..06} and {..01 ..04 ..07} always collide (fuzz-perms seed
+// 108500: `fields: ["tnum", "tstr"]` answered with the attrs of
+// `fields: ["p3", "owner"]`). Random uuids collide with odds of ~2^-32, so a
+// real client never sees it; mixed ids keep the harness from manufacturing
+// that legacy bug.
+export function makeIdFactory(appId, { mixed = false } = {}) {
   if (appId) fixedPrefix = appId.replaceAll("-", "").slice(0, 8);
   let n = 0;
   return () => {
     n++;
-    return `${fixedPrefix}-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const tail = mixed
+      ? `${createHash("sha256").update(`fixed-id-${n}`).digest("hex").slice(0, 10)}${String(n % 100).padStart(2, "0")}`
+      : String(n).padStart(12, "0");
+    return `${fixedPrefix}-0000-4000-8000-${tail}`;
   };
 }
 
@@ -1371,6 +1391,42 @@ const maskResult = (v, q, ns, key) => {
 // ordinary subscription and stays compared). Rust's diverted subscription
 // must still equal rust's own fresh probe of it at that checkpoint
 // (`rustFresh`: session -> key -> answer), else it stays and fails.
+// fuzz-perms checkpoint excuses, judged one subscription at a time. Each of
+// fuzz-perms' stale-legacy excuses (a fresh legacy session agreed with rust;
+// legacy only omitted rows rust has; legacy's view-rule cache kept an old
+// page slot; legacy's uncached /admin/query agreed with rust) is a claim
+// about one subscription, but each was only accepted when it explained every
+// differing subscription of the checkpoint. Legacy's shared datalog cache
+// goes stale per query, so after one link write a checkpoint can hold one
+// subscription whose fresh probe already agrees with rust next to another
+// whose probe still misses the link (fuzz-perms seeds 108414 op 231, 108494
+// op 219, 108500 op 230, 108533 op 418: 4 nightly failures with no other
+// difference).
+//
+// Returns [{ session, key, kind }] naming the excuse of every differing
+// subscription, or null when the checkpoints' refresh errors differ, a
+// subscription is held by one server only, or any differing subscription has
+// no excuse. `excuses`: kind -> (session, key, legacyValue, rustValue) =>
+// boolean, tried in order; each one keeps its own conditions (rust's
+// session must equal its own fresh probe, and so on).
+export function excuseCheckpointSubs(l, r, sessions, excuses) {
+  if (l?.kind !== "checkpoint" || r?.kind !== "checkpoint" || l.i !== r.i) return null;
+  const out = [];
+  for (const s of sessions) {
+    const ls = l.state?.[s], rs = r.state?.[s];
+    if (canon(ls?.refreshErrors ?? []) !== canon(rs?.refreshErrors ?? [])) return null;
+    for (const key of new Set([...Object.keys(ls?.subs ?? {}), ...Object.keys(rs?.subs ?? {})])) {
+      const lv = ls?.subs?.[key], rv = rs?.subs?.[key];
+      if (canon(lv) === canon(rv)) continue;
+      if (lv === undefined || rv === undefined) return null;
+      const kind = Object.keys(excuses).find((k) => excuses[k](s, key, lv, rv));
+      if (!kind) return null;
+      out.push({ session: s, key, kind });
+    }
+  }
+  return out.length ? out : null;
+}
+
 export function stripDivertedSubs(l, r, diverted, rustFresh) {
   if (l?.kind !== "checkpoint" || r?.kind !== "checkpoint" || !diverted?.length) return { l, r, stripped: 0 };
   let stripped = 0;
