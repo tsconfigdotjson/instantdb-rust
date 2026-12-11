@@ -1154,8 +1154,8 @@ export const VALUE_EXCEPTIONS = [
     // the page cap, the rows legacy skipped leave this server's walk as many
     // rows short of legacy's end (core fuzz seed 128258: a size-3 date walk
     // whose page 21 ended on one of two year-1 rows; legacy skipped the
-    // other and reached one row further by page 25): only legacy's last
-    // that-many rows may be missing.
+    // other and reached one row further by page 25): only rows of legacy's
+    // last page, no more of them than legacy skipped, may be missing.
     name: "legacy-date-cursor-bound",
     fixed: false,
     matches: (st) => st.k === "walk" && st.key === "date",
@@ -1174,7 +1174,10 @@ export const VALUE_EXCEPTIONS = [
       const capped = l.pages.length === WALK_MAX_PAGES && r.pages.length === WALK_MAX_PAGES;
       const legacyReached = new Set(lw);
       const skipped = new Set(rw.filter((e) => !legacyReached.has(e))).size;
-      return capped && missing.length <= skipped && lw.slice(-missing.length).every((e) => !reached.has(e));
+      // a page's entities come in triple order, not cursor order: the
+      // missing rows must lie on legacy's last page
+      const lastPage = pageEntities(l.pages[l.pages.length - 1]?.result);
+      return capped && missing.length <= skipped && missing.every((e) => lastPage.has(e));
     },
   },
   {
