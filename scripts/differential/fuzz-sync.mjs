@@ -44,6 +44,7 @@ import {
   canon,
   canonicalSyncChanges,
   connect,
+  dateInstant,
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
@@ -51,6 +52,7 @@ import {
   loadAllowlist,
   makeIdFactory,
   normalize,
+  pinSameInstantDates,
   psql,
   settle,
   sortFramesByKey,
@@ -349,6 +351,9 @@ function buildPlan() {
   reconnect("S1");
   reconnect("S2");
   checkpoint("after-dyn-resync");
+  // the same-instant-date-sync probe goes here (spliced in below, once its
+  // entity id is drawn after every other id, so no seed's ids shift)
+  const probeAt = script.length;
 
   const validQueries = [
     { q: { [DOCS]: {} }, label: "docs-default" },
@@ -559,6 +564,55 @@ function buildPlan() {
   burst(burstItems);
   stateCheckpoint("after-burst");
   checkpoint("final-checkpoint");
+
+  // Fixed probe, exception `same-instant-date-sync` (docs/PARITY.md): a
+  // checked date rewritten to another encoding of the same instant. Legacy
+  // rewrites the row but its topics-for-triple-update parses both values to
+  // instants and finds them equal, so no sync subscription gets the change;
+  // rust sends the removed/added pair. The title write keeps a frame for the
+  // tx on both servers; the delete ends the entity before any state compare,
+  // so a legacy client's stale encoding never reaches a checkpoint. Random
+  // rounds never rewrite a date that way (pinSameInstantDates).
+  const probeDoc = mk();
+  const probe = {
+    doc: probeDoc,
+    due: attrs.due,
+    op: "probe-date-reencode",
+    from: "2024-01-01T00:00:00Z",
+    to: 1704067200000,
+  };
+  script.splice(
+    probeAt,
+    0,
+    {
+      kind: "tx",
+      session: "M",
+      name: "probe-date-create",
+      etypes: [DOCS],
+      sync: true,
+      pinnedDates: true,
+      steps: [
+        ["add-triple", probeDoc, attrs.docsId, probeDoc],
+        ["add-triple", probeDoc, attrs.title, "probe-1"],
+        ["add-triple", probeDoc, attrs.due, probe.from],
+      ],
+    },
+    {
+      kind: "tx",
+      session: "M",
+      name: probe.op,
+      etypes: [DOCS],
+      sync: true,
+      pinnedDates: true,
+      steps: [
+        ["add-triple", probeDoc, attrs.due, probe.to],
+        ["add-triple", probeDoc, attrs.title, "probe-2"],
+      ],
+    },
+    { kind: "tx", session: "M", name: "probe-date-delete", etypes: [DOCS], sync: true, steps: [["delete-entity", probeDoc, DOCS]] },
+    { kind: "checkpoint", name: "after-probe-date" },
+  );
+  pinSameInstantDates(script, [attrs.due, attrs.noteDue], [attrs.tags]);
   annotateSyncChanges(script, [attrs.tags]);
   return {
     rules,
@@ -566,6 +620,7 @@ function buildPlan() {
     attrDefs,
     labelByAttr,
     byLabel,
+    probe,
     user: { id: mk(), email: `sync-fuzz-${seed}@fuzz.example` },
   };
 }
@@ -666,13 +721,21 @@ function compareOrder(idA, vA, idB, vB, dataType) {
   return vA > vB ? 1 : -1;
 }
 
+// A date order compares instants. SyncTable.ts compareOrder compares the raw
+// values with `>`, and an epoch-millis number and an ISO string are never
+// greater than each other either way, so a client's order of two mixed
+// encodings depends on its fold history; legacy's invalidator folds a burst
+// into fewer txes (combine-wal-records), so the same data sorted differently
+// (fuzz-sync seed 301 burst-125: `due: 0` vs `due: "2022-05-05T05:05:05Z"`
+// under q-64-docs-due-asc). Instants are what a useDateObjects client sorts.
 function sortEntities(model) {
   const attrId = model.order.key === "serverCreatedAt" ? null : model.byLabel[model.order.key];
   const type = attrId ? model.attrDefs[attrId]?.type : "number";
   const dir = model.order.dir === "desc" ? -1 : 1;
+  const key = type === "date" ? dateInstant : (v) => v;
   model.entities.sort((a, b) => {
-    const va = attrId ? valueFor(a.triples, attrId) : a.serverCreatedAt;
-    const vb = attrId ? valueFor(b.triples, attrId) : b.serverCreatedAt;
+    const va = attrId ? key(valueFor(a.triples, attrId)) : a.serverCreatedAt;
+    const vb = attrId ? key(valueFor(b.triples, attrId)) : b.serverCreatedAt;
     const c = compareOrder(a.eid, va, b.eid, vb, type);
     return dir * c;
   });
@@ -1072,6 +1135,39 @@ const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), {
 });
 let mismatches = 0;
 let allowed = 0;
+// Exception `same-instant-date-sync` (docs/PARITY.md), fixed probe op only:
+// the outcomes must be identical once the probe entity's removed
+// [due <from>] / added [due <to>] changes are left out, rust must have sent
+// that pair in a frame and legacy none of it. The seed fails if the probe
+// stops hitting (legacy started sending the pair, or rust stopped).
+const probeFrom = norm(plan.probe.from);
+const probeTo = norm(plan.probe.to);
+const isProbePair = (c) =>
+  c.triple?.[0] === plan.probe.doc &&
+  c.triple?.[1] === plan.probe.due &&
+  ((c.action === "removed" && canon(c.triple[2]) === canon(probeFrom)) ||
+    (c.action === "added" && canon(c.triple[2]) === canon(probeTo)));
+const stripProbePair = (o) => {
+  let n = 0;
+  const frames = Object.fromEntries(
+    Object.entries(o.frames ?? {}).map(([role, fs]) => [
+      role,
+      fs.map((f) =>
+        f.op !== "sync-update-triples"
+          ? f
+          : {
+              ...f,
+              txes: f.txes.map((tx) => ({
+                ...tx,
+                changes: tx.changes.filter((c) => !(isProbePair(c) && ++n)),
+              })),
+            },
+      ),
+    ]),
+  );
+  return { o: { ...o, frames }, n };
+};
+let probeHits = 0;
 const maxOutcomes = Math.max(legacy.outcomes.length, rust.outcomes.length);
 for (let i = 0; i < maxOutcomes; i++) {
   const a = legacy.outcomes[i];
@@ -1084,6 +1180,14 @@ for (let i = 0; i < maxOutcomes; i++) {
     console.error(" rust:  ", JSON.stringify(b)?.slice(0, 600));
     mismatches++;
     continue;
+  }
+  if (a.name === plan.probe.op) {
+    const la = stripProbePair(a), rb = stripProbePair(b);
+    if (la.n === 0 && rb.n > 0 && rb.n % 2 === 0 && canon(la.o) === canon(rb.o)) {
+      probeHits++;
+      console.log(`[EXCEPTION same-instant-date-sync] ${p}: rust sent ${rb.n / 2} removed/added due pair(s) for a same-instant re-encoding; legacy sent none`);
+      continue;
+    }
   }
   if (canon(a) === canon(b)) continue;
   const verdict = allowlist.check(p, a, b);
@@ -1102,6 +1206,10 @@ for (let i = 0; i < maxOutcomes; i++) {
 }
 
 const stale = allowlist.reportStale();
+if (!probeHits) {
+  console.error(`\nDIVERGENCE syncfuzz:${plan.probe.op}: the same-instant-date-sync exception was not hit (legacy now sends the pair, or rust stopped); revisit docs/PARITY.md`);
+  mismatches++;
+}
 console.log(
   `\nfuzz-sync seed ${seed}: ${legacy.outcomes.length} checkpoints, max txes/frame legacy=${legacy.maxTxPerFrame} rust=${rust.maxTxPerFrame}, ` +
     `${mismatches} mismatch(es), ${allowed} allowed`,
