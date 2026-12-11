@@ -1274,7 +1274,12 @@ export const isLegacyCancelledRefreshError = (err, message) =>
 // l / r: the checkpoint outcomes ({ i, kind, state: { [s]: { subs,
 // refreshErrors } } }); lf / rf: fresh probes ({ [s]: { [key]: answer } });
 // messageOf: the error frame's message for a refreshErrors entry.
-export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
+//
+// `excusable(err, message, sessionState)` decides which legacy refresh errors
+// the rule may drop; it defaults to the cancelled-computation shapes above. A
+// layer can pass another legacy race of the same consequence (the failed
+// query is removed from the session), e.g. isLegacyPreloadRaceRefreshError.
+export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions, excusable = isLegacyCancelledRefreshError) {
   if (!l || !r || l.i !== r.i || l.kind !== "checkpoint" || r.kind !== "checkpoint") return false;
   const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
   let excused = 0;
@@ -1282,7 +1287,7 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     const ls = l.state?.[s], rs = r.state?.[s];
     if (!ls || !rs) return false;
     const le = ls.refreshErrors ?? [], re = rs.refreshErrors ?? [];
-    const kept = le.filter((e) => !isLegacyCancelledRefreshError(e, messageOf(e)));
+    const kept = le.filter((e) => !excusable(e, messageOf(e), ls));
     if (canon(kept) !== canon(re)) return false;
     const crashed = kept.length !== le.length;
     excused += le.length - kept.length;
@@ -1296,6 +1301,59 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     }
   }
   return excused > 0;
+}
+
+// ---------------------------------------------------------------------------
+// legacy view-rule failures from its non-snapshot `fields` preload
+//
+// A query with a `fields` projection only fetches the projected attrs, so
+// legacy's permission check re-reads every result entity in full with a
+// separate datalog query (db/instaql.clj preload-entity-maps, then entity-map
+// falls back to one more query per missing entity). Those reads are separate
+// statements outside the query's snapshot: when a transaction deletes a result
+// entity between the main query and the preload, the rule sees `data = {}` and
+// a rule such as `data.path.startsWith('secret/')` throws CEL's
+// OVERLOAD_NOT_FOUND (a null receiver). The refresh answers
+// `permission-evaluation-failed` and instaql-query-reactive! removes the query
+// from the session (reactive/query.clj catch -> remove-query!), so the client
+// keeps its last result for good. Rust runs the query and its permission
+// checks in one REPEATABLE READ snapshot (service.rs; docs/PARITY.md "query +
+// permission checks share one snapshot"), so it never sees the half-deleted
+// entity. Nightly storagefuzz seed 104830 (run 47770264863, periodic-50: an
+// upload of `u/rand-...-1.txt` deleted again by the next op while the USER
+// session held a `fields` subscription on `$files`).
+//
+// Only this exact shape is excusable: a refresh error typed
+// permission-evaluation-failed / 400 for a *view* rule whose CEL error is
+// OVERLOAD_NOT_FOUND, on a session that holds a subscription with a `fields`
+// projection on a form keyed by that rule's etype (the only path that re-reads
+// entities outside the query; a nested link form is keyed by its label, which
+// this predicate can't resolve without attrs, so it is not recognised). The
+// caller still requires legacyCancelledRefresh's
+// conditions: rust has no such error, rust's session equals its fresh probes,
+// and legacy's own fresh probe explains every subscription that differs (a
+// rule that really fails on current data fails legacy's fresh probe too).
+const queryHasFieldsOn = (q, etype) => {
+  if (!q || typeof q !== "object" || Array.isArray(q)) return false;
+  for (const [k, form] of Object.entries(q)) {
+    if (k === "$" || k.startsWith("$$") || !form || typeof form !== "object") continue;
+    if (k === etype && Array.isArray(form.$?.fields)) return true;
+    if (queryHasFieldsOn(form, etype)) return true;
+  }
+  return false;
+};
+export function isLegacyPreloadRaceRefreshError(err, sessionState) {
+  if (!err || err.type !== "permission-evaluation-failed" || err.status !== 400) return false;
+  const rule = err.hint?.rule;
+  if (!Array.isArray(rule) || rule.length !== 2 || rule[1] !== "view") return false;
+  if (err.hint?.error?.type !== "OVERLOAD_NOT_FOUND") return false;
+  return Object.keys(sessionState?.subs ?? {}).some((key) => {
+    try {
+      return queryHasFieldsOn(JSON.parse(key), rule[0]);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // The page-info flags legacy computes wrongly for a string order. Its
@@ -1335,6 +1393,112 @@ const maskResult = (v, q, ns, key) => {
   if (!info) return v;
   return { ...v, "page-info": { ...v["page-info"], [ns]: maskInfo(info, q?.[ns]?.$, key) } };
 };
+
+// fuzz-perms `page-subscribe`: a session asks a walk's first page, then
+// subscribes to the page that page's real cursor points at. When legacy's
+// first page was excused as stale (its shared datalog cache hid rows rust
+// served, and its uncached /admin/query of that page agreed with rust's),
+// the two servers subscribed to different pages: legacy's key is the form
+// its own (stale) cursor led to, rust's the one rust's cursor led to. Like a
+// walk's later pages after a stale page, those two subscriptions are not
+// compared with each other at later checkpoints (fuzz-perms seed 108291 op
+// 94: legacy's page 0 under `size(data.ref('owner.id')) > 0` came back empty
+// with no cursor, so it subscribed to page 0 again while rust subscribed to
+// the page after entity 18, and 56 checkpoint mismatches followed; the same
+// script on a rerun had legacy agree with rust at op 94).
+//
+// `diverted`: [{ i, session, legacyKey, rustKey }] from those page-subscribe
+// ops (a key is null when that side added no subscription). For checkpoint
+// outcomes `l` / `r` taken after op `i`, returns copies without the legacy
+// key on legacy's side and the rust key on rust's side, each only when the
+// other server holds no subscription under that key (a key both hold is an
+// ordinary subscription and stays compared). Rust's diverted subscription
+// must still equal rust's own fresh probe of it at that checkpoint
+// (`rustFresh`: session -> key -> answer), else it stays and fails.
+export function stripDivertedSubs(l, r, diverted, rustFresh) {
+  if (l?.kind !== "checkpoint" || r?.kind !== "checkpoint" || !diverted?.length) return { l, r, stripped: 0 };
+  let stripped = 0;
+  const ls = structuredClone(l.state ?? {});
+  const rs = structuredClone(r.state ?? {});
+  for (const d of diverted) {
+    if (!(d.i < l.i)) continue;
+    const lsubs = ls[d.session]?.subs, rsubs = rs[d.session]?.subs;
+    if (!lsubs || !rsubs) continue;
+    const lHas = (k) => Object.prototype.hasOwnProperty.call(lsubs, k);
+    const rHas = (k) => Object.prototype.hasOwnProperty.call(rsubs, k);
+    if (d.legacyKey && lHas(d.legacyKey) && !rHas(d.legacyKey)) {
+      delete lsubs[d.legacyKey];
+      stripped++;
+    }
+    if (d.rustKey && rHas(d.rustKey) && !lHas(d.rustKey)) {
+      const fresh = rustFresh?.[d.session]?.[d.rustKey];
+      if (fresh !== undefined && canon(fresh) === canon(rsubs[d.rustKey])) {
+        delete rsubs[d.rustKey];
+        stripped++;
+      }
+    }
+  }
+  return stripped ? { l: { ...l, state: ls }, r: { ...r, state: rs }, stripped } : { l, r, stripped: 0 };
+}
+
+// A paginated form (any of order / limit / first / last / offset / before /
+// after: instaql.clj page-info-of-form) keeps one where row per entity:
+// legacy's page cte is a SELECT DISTINCT ON (order-val, order-eid) over its
+// where ctes (datalog.clj add-page-info), and a disjunction gathers its
+// branches as disjoint rows. For an entity matching several branches, which
+// row survives is up to legacy's query plan (nothing orders the rows of one
+// entity); this server keeps the first. A disjunction is an explicit `or`,
+// or one legacy's coercion makes (instaql.clj coerce-where-cond): `$not` /
+// `$ne` becomes `{or [[path {$not v}] [prefix {$isNull true}] ...]}` over
+// every prefix of the path, the full path included unless its attr is
+// indexed; a multi-segment `$isNull: true` one `$isNull` branch per prefix.
+// So `{p2: {$not: x}}` on an unindexed p2 matches an entity whose p2 is a
+// stored null through both branches: the `$not` row carries the null p2
+// triple, the `$isNull` row only the id triple (fuzz-perms seed 108282 op
+// 473, where legacy kept the `$isNull` row on every page of a `last` walk).
+//
+// Returns a triple filter that leaves out, on both servers, the triples only
+// such a row carries (a disjunct path's attrs the `fields` leave out, or a
+// link hop's triples when the form doesn't nest that link), or null when the
+// form has nothing to leave out. A one-segment `$not` / `$ne` is narrower:
+// its two branches overlap only on a stored null (a cardinality-one attr
+// holding any other value has no `$isNull` match), so only that attr's null
+// triple is left out. Every entity, its other triples and the page-info are
+// still compared.
+//   form: the top-level form ({$: {...}, <link>: {...}})
+//   pathAttrs: where path -> the attr ids along it ("owner.name" -> [link, name])
+//   indexedPaths: where paths whose final attr is indexed
+//   link: the label of the one link a nested form can follow
+export function pagedDisjunctOnly(form, pathAttrs, indexedPaths, link) {
+  const $ = form?.$;
+  const paginated = ["order", "limit", "first", "last", "offset", "before", "after"].some((k) => $?.[k] !== undefined);
+  if (!$?.where || !paginated) return null;
+  const drop = new Set();
+  const dropNull = new Set();
+  const kept = (path, k) => (k === 0 ? !$.fields || $.fields.includes(path.split(".")[0]) : !!form[link]);
+  const visit = (where, inOr) => {
+    for (const [path, v] of Object.entries(where ?? {})) {
+      if (path === "or" || path === "and") {
+        if (Array.isArray(v)) v.forEach((branch) => visit(branch, inOr || path === "or"));
+        continue;
+      }
+      const op = v && typeof v === "object" && !Array.isArray(v) ? v : {};
+      const not = "$not" in op || "$ne" in op;
+      const multi = path.includes(".");
+      if (inOr || (multi && (not || op.$isNull === true))) {
+        (pathAttrs[path] ?? []).forEach((id, k) => {
+          if (!kept(path, k)) drop.add(id);
+        });
+      } else if (not && !multi && !indexedPaths.includes(path) && !kept(path, 0)) {
+        for (const id of pathAttrs[path] ?? []) dropNull.add(id);
+      }
+    }
+  };
+  visit($.where, false);
+  if (!drop.size && !dropNull.size) return null;
+  return (t) => !drop.has(t[1]) && !(dropNull.has(t[1]) && t[2] === null);
+}
+
 // An outcome of fuzz-perms (one-shot / walk page `query`, `admin-sse-walk`,
 // `checkpoint`) with the flags of stringOrderFlagBranches replaced by a
 // marker in namespace `ns`'s page-info; booleans only.

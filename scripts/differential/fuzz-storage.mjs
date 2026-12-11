@@ -48,6 +48,8 @@ import {
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
+  isLegacyPreloadRaceRefreshError,
+  legacyCancelledRefresh,
   loadAllowlist,
   makeIdFactory,
   normalize,
@@ -1082,7 +1084,13 @@ async function runOn(serverName, plan) {
         // still invalidating under load. Let the sessions catch up, then
         // compare the settled state (the same rule fuzz-schema uses).
         await settle(allConns, CHECKPOINT_RESETTLE_MS);
+        // snapshot() drains each session's refresh errors: keep the ones the
+        // earlier snapshot already took, or a retry would drop them unseen
+        const earlier = state;
         state = await snapshot();
+        for (const s of ["ADMIN", "GUEST", "USER"]) {
+          state[s].refreshErrors = [...earlier[s].refreshErrors, ...state[s].refreshErrors];
+        }
         probed = await probe();
       }
       fresh[i] = probed.answers;
@@ -1117,10 +1125,19 @@ console.log(rustPresigns ? "rust presigns S3 urls: url shapes are compared" : "r
 
 const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), { prefixes: DIVERGENCE_PREFIXES.storagefuzz });
 const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
+// Session states and fresh probes are compared in the same view as the
+// outcomes themselves: without URL shapes unless rust presigns. Comparing the
+// raw values made every subscription carrying a download url (legacy's
+// presigned S3 shape vs rust's /storage/serve) count as different from its
+// own server's probe, so a stale legacy session was never recognised and a
+// later checkpoint failed even though both fresh probes agreed with rust
+// (nightly seed 104830 random-70, run 47770264863).
+const urlView = (v) => (rustPresigns ? v : stripUrlShapes(v));
+const freshView = (side, index) => (side.fresh[index] === undefined ? undefined : urlView(side.fresh[index]));
 function legacyStale(l, r, index) {
   if (!l || !r || l.i !== r.i || l.kind !== "checkpoint" || r.kind !== "checkpoint") return false;
-  const lf = legacy.fresh[index];
-  const rf = rust.fresh[index];
+  const lf = freshView(legacy, index);
+  const rf = freshView(rust, index);
   let stale = false;
   for (const s of ["ADMIN", "GUEST", "USER"]) {
     const ls = l.state?.[s]?.subs ?? {};
@@ -1191,6 +1208,7 @@ function printCheckpointDiff(lv, rv, index) {
 let allowed = 0;
 let mismatches = 0;
 let staleLegacy = 0;
+let preloadRace = 0;
 const n = Math.max(legacy.outcomes.length, rust.outcomes.length);
 for (let i = 0; i < n; i++) {
   const l = legacy.outcomes[i];
@@ -1205,9 +1223,27 @@ for (let i = 0; i < n; i++) {
   if (canon(lv) === canon(rv)) continue;
   const op = plan.script[l.i];
   const p = outcomePath(op, l.i);
-  if (legacyStale(l, r, l.i)) {
+  if (legacyStale(lv, rv, l.i)) {
     staleLegacy++;
     console.log(`legacy session state was stale at ${p}; a fresh legacy probe agreed with rust`);
+    continue;
+  }
+  // A legacy view rule that failed on an entity deleted between its query and
+  // the `fields` preload (lib.mjs isLegacyPreloadRaceRefreshError); legacy
+  // then drops the query, so later checkpoints are plain stale sessions.
+  if (
+    legacyCancelledRefresh(
+      lv,
+      rv,
+      freshView(legacy, l.i),
+      freshView(rust, l.i),
+      (e) => e.message,
+      ["ADMIN", "GUEST", "USER"],
+      (e, _message, sessionState) => isLegacyPreloadRaceRefreshError(e, sessionState),
+    )
+  ) {
+    preloadRace++;
+    console.log(`legacy refresh failed a view rule on an entity deleted under its fields preload at ${p}; rust and both fresh probes agree`);
     continue;
   }
   const verdict = allowlist.check(p, lv, rv);
@@ -1265,5 +1301,5 @@ if (mismatches || stale || !floorOk) {
   process.exit(1);
 }
 console.log(
-  `FUZZ-STORAGE PASSED: ${plan.script.length} ops, ${allowed} allowed differences, ${staleLegacy} stale legacy sessions, ${uploadsOk(legacy)} uploads, ${queriesWithData(legacy)} data queries (seed ${seed})`,
+  `FUZZ-STORAGE PASSED: ${plan.script.length} ops, ${allowed} allowed differences, ${staleLegacy} stale legacy sessions, ${preloadRace} legacy fields-preload refresh races, ${uploadsOk(legacy)} uploads, ${queriesWithData(legacy)} data queries (seed ${seed})`,
 );
