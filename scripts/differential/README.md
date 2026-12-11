@@ -667,6 +667,18 @@ rotation doesn't run it twice).
     diverted subscriptions are left out of later checkpoints; rust's must
     still equal its own fresh probe (seed 108291 op 94; lib.mjs
     `stripDivertedSubs`, pinned by `diverted-subs.test.mjs`).
+  - a checkpoint that mixes those stale subscriptions: legacy's shared cache
+    goes stale per query, so each differing subscription is judged on its
+    own (fresh legacy agreed / legacy omitted rows / stale page slot, each
+    with its own conditions; lib.mjs `excuseCheckpointSubs`, pinned by
+    `checkpoint-subs.test.mjs`; seeds 108414, 108494, 108500, 108533). One
+    more kind needs a witness: where legacy's settled session and its fresh
+    probe disagree with each other, both servers also ask the subscription's
+    query over impersonated `/admin/query` (legacy's plain `d/query`, outside
+    the shared cache); under a `.ref(` rule, equal admin answers and a rust
+    session equal to its fresh probe excuse it (seeds 108432 op 77, 108455
+    op 453). The summary line counts the witnesses asked and the checkpoints
+    excused this way.
   - an explicit empty nested link in an impersonated admin query. Legacy's
     permission filter drops the nested form when it has no viewable rows,
     while this server answers `[]`; the probe runs for all three
@@ -690,9 +702,9 @@ rotation doesn't run it twice).
   among an entity's own (cardinality-one) triples, so only the where row or
   a nested form ships them.
   `node fuzz-perms.mjs <app> <app> <token> [seed] [rounds]`; seeds 7, 8, 9,
-  17, 108282 and 108291 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
+  17, 108282, 108291 and 108432 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
   `FUZZ_PERMS_ROUNDS`), those plus 12 fresh seeds at 300 nightly,
-  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its six seeds
+  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its seven seeds
   over four legs, nightly runs four per leg per wave).
 - `fuzz-presence.mjs` — seeded rooms / presence sequences over several
   concurrent sessions: two old clients (`@instantdb/core` 0.17.5), two modern
