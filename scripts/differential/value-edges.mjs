@@ -908,7 +908,12 @@ const NESTING = "The message is nested too deeply to read (JSON nesting is limit
 const GREGORIAN_START_MS = -12219292800000; // 1582-10-15T00:00:00Z
 // epoch ms of a stored / queried date value as JS reads it (null: unknown)
 function dateMs(v) {
-  if (v && typeof v === "object" && "#num" in v) return Number(v.src ?? NaN);
+  if (v && typeof v === "object" && "#num" in v) {
+    // its source text, or (once copied, without the non-enumerable src) its
+    // token: "d:1.5" for a double, "-621355968e5" for an integer
+    const tok = String(v["#num"]);
+    return Number(v.src ?? (tok.startsWith("d:") ? tok.slice(2) : tok));
+  }
   if (typeof v === "number") return v;
   if (v instanceof Raw) return Number(v.text);
   if (typeof v === "string") {
@@ -1186,7 +1191,11 @@ export const VALUE_EXCEPTIONS = [
         const again = ents.filter((e) => seen.has(e)).length;
         if (again) {
           const prevEnd = r.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"]?.[2];
-          if (typeof prevEnd !== "number" || Number.isInteger(prevEnd)) return false;
+          // a number cursor value is a lossless projection: {"#num":
+          // "d:1.5", "#int": false} for a non-integer token
+          const num = prevEnd !== null && typeof prevEnd === "object" ? prevEnd["#num"] : undefined;
+          const ms = typeof num === "string" && num.startsWith("d:") ? Number(num.slice(2)) : NaN;
+          if (prevEnd?.["#int"] !== false || !Number.isFinite(ms) || Number.isInteger(ms)) return false;
           repeated += again;
         }
         for (const e of ents) seen.add(e);
