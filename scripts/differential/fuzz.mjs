@@ -1024,6 +1024,13 @@ function buildScript() {
     regression: true,
     steps: [["deep-merge-triple", staleRetractId, attrs.labels.p3, { k2: null }]],
   });
+  // a retract of another value in between matches nothing on either server
+  // (nightly seed 128465 retracted `1` and `[1,2]` before the stale value)
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [["retract-triple", staleRetractId, attrs.labels.p3, [1, 2]]],
+  });
   script.push({
     kind: "tx",
     regression: true,
@@ -1043,6 +1050,47 @@ function buildScript() {
     kind: "tx",
     regression: true,
     steps: [["delete-entity", staleRetractId, NS]],
+  });
+  // Fixed regression from nightly seed 128235: an item with no `id` triple
+  // (link steps alone made it; the seed's item lost its id to a delete and
+  // was linked again) under a nested where on another link. Legacy's child
+  // where patterns join the link pattern without the id attr, so it
+  // matches; a `$isNull` leaf, which legacy anchors on the item's own id
+  // triple, must not. Then delete all three so the final reads agree.
+  const idlessOwner = mk();
+  const idlessTag = mk();
+  const idlessItem = mk();
+  const idlessLabel = `idless-${seed}`;
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["add-triple", idlessOwner, attrs.ownerId, idlessOwner],
+      ["add-triple", idlessOwner, attrs.ownerName, idlessLabel],
+      ["add-triple", idlessTag, attrs.tagId, idlessTag],
+      ["add-triple", idlessTag, attrs.tagLabel, idlessLabel],
+      ["add-triple", idlessItem, attrs.owner, idlessOwner],
+      ["add-triple", idlessItem, attrs.tags, idlessTag],
+    ],
+  });
+  script.push({
+    kind: "query",
+    regression: true,
+    q: { [OWNER]: { $: { where: { id: idlessOwner } }, items: { $: { where: { "tags.label": idlessLabel } } } } },
+  });
+  script.push({
+    kind: "query",
+    regression: true,
+    q: { [OWNER]: { $: { where: { id: idlessOwner } }, items: { $: { where: { tags: { $isNull: false } } } } } },
+  });
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["delete-entity", idlessItem, NS],
+      ["delete-entity", idlessOwner, OWNER],
+      ["delete-entity", idlessTag, TAG],
+    ],
   });
   // final full queries on every namespace, both directions of every link
   script.push({ kind: "query", q: { [TAG]: { fuzzes: {} } } });
@@ -2041,6 +2089,10 @@ function staleRetractExpectation(slot, e, a) {
   const post = []; // deep-merge patches after the latest retract, chronological
   let retractValue;
   let originPatches = null;
+  // retracts of another value between the origin and the latest retract
+  // (seed 128465: `1` and `[1,2]` before the `{"k":1}` retract): they match
+  // nothing on either server as long as none is the merged value
+  const otherRetracts = [];
   for (let i = slot - 1; i >= 0; i--) {
     const tx = script[i];
     if (tx?.kind !== "tx" || !committedTx(i)) continue;
@@ -2070,7 +2122,7 @@ function staleRetractExpectation(slot, e, a) {
       }
       return null;
     }
-    if (retracts.some((w) => canon(w.value) !== canon(retractValue))) return null;
+    otherRetracts.push(...retracts.filter((w) => canon(w.value) !== canon(retractValue)).map((w) => w.value));
     if (deep.length) {
       originPatches = deep.map((w) => w.value);
       break;
@@ -2079,6 +2131,7 @@ function staleRetractExpectation(slot, e, a) {
   }
   if (retractValue === undefined || !originPatches) return null;
   const merged = legacyDeepMerges(retractValue, originPatches);
+  if (otherRetracts.some((v) => canon(v) === canon(merged))) return null;
   const legacyValue = legacyDeepMerges(merged, post);
   // Rust's canonical retract removes the triple only when the merge left the
   // retracted value unchanged; otherwise both servers keep the merged value.

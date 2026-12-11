@@ -459,6 +459,18 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
     ["date $in short offset and year 10000", { date: { $in: ["2024-06-15T10:00:00+05", "10000-01-01T00:00:00Z"] } }],
     ["date $in infinity", { date: { $in: [0, "infinity"] } }],
     ["date $in year 0 padded", { date: { $in: ['"0000-01-01T00:00:00Z"', 1] } }],
+    // fresh seeds 128258-128588 (scheduled runs Dec 8-11): `{}` is legacy's
+    // value `{nil nil}` (typed: a data-type error, untyped: an equality),
+    // a raw object with duplicate keys is an unknown operator, a BigInteger
+    // sorts before a bad date string in legacy's `$in` set (its error names
+    // the number), and a four-digit negative year breaks legacy's
+    // timestamptz[] literal (invalid-datetime-format)
+    ["num empty object", { num: {} }],
+    ["date empty object", { date: {} }],
+    ["any empty object", { any: {} }],
+    ["str raw duplicate keys", { str: raw('{"a":1,"a":2}') }],
+    ["date $in bad string and big integer", { date: { $in: ["2024-06-15T10:00:00 PST", raw("100000000000000000000")] } }],
+    ["date $in year -1", { date: { $in: ["-000001-01-01T00:00:00.000Z", "1970-01-01T00:00:00Z"] } }],
   ]) {
     q(`where ${label}`, where);
     aq(`admin where ${label}`, where);
@@ -737,10 +749,12 @@ function settledResult(conn, q) {
   return null;
 }
 
+// a walk stops after this many pages
+const WALK_MAX_PAGES = 25;
 async function walk(conn, ns, { key, dir, size }) {
   const pages = [];
   let cursor = null;
-  for (let p = 0; p < 25; p++) {
+  for (let p = 0; p < WALK_MAX_PAGES; p++) {
     const $ = { order: { [key]: dir }, first: size };
     if (cursor) $.after = cursor;
     const r = await socketQuery(conn, { [ns]: { $ } });
@@ -932,24 +946,39 @@ function pageEntities(res) {
 // whether `page` (limit n) is the first n rows of `longer` (limit n + 1):
 // each of its entities is there with the same triples, and the one row
 // `longer` may add is its last (its end-cursor's entity); triples arrive in
-// join order, so the row order itself comes from the cursor
-function prefixOf(page, longer, ns) {
+// join order, so the row order itself comes from the cursor. A page holding
+// fewer than its `limit` rows had no next row, so `longer` may add none
+// (core fuzz seeds 128362 / 128522 / 128530: legacy's live and fresh page 25
+// held 8 of the 9 rows its uncached page 26 returned, the 9th stored by a tx
+// whose date string legacy's invalidator could not parse)
+function prefixOf(page, longer, ns, limit) {
   const a = pageEntities(page);
   const b = pageEntities(longer);
   if (![...a].every(([e, ts]) => b.get(e) === ts)) return false;
   const extra = [...b.keys()].filter((e) => !a.has(e));
   if (extra.length === 0) return true;
+  if (limit !== undefined && a.size < limit) return false;
   return extra.length === 1 && longer?.pageInfo?.[ns]?.["end-cursor"]?.[0] === extra[0];
 }
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
 const WHERE_OPS = new Set(["in", "$in", "$not", "$ne", "$isNull", "$gt", "$gte", "$lt", "$lte", "$like", "$ilike", "$entityIdStartsWith"]);
-// a where probe whose args map holds a key that is no operator
+// a where probe whose args map holds a key that is no operator; a raw JSON
+// object (duplicate keys, odd whitespace: core fuzz seeds 128180 / 128200 /
+// 128368 / 128532 / 128559 / 128588) is read the way both servers' parsers
+// read it, the last duplicate winning
 function hasUnknownOperator(st) {
   const where = st.q?.[VALUE_NS]?.$?.where;
   if (!where || typeof where !== "object") return false;
-  return Object.values(where).some(
-    (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Raw) && Object.keys(v).some((k) => !WHERE_OPS.has(k)),
-  );
+  return Object.values(where).some((v) => {
+    if (v instanceof Raw) {
+      try {
+        v = JSON.parse(v.text);
+      } catch {
+        return false;
+      }
+    }
+    return v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).some((k) => !WHERE_OPS.has(k));
+  });
 }
 // the where args map of a probe's `date` leaf (undefined: none)
 function dateArgs(st) {
@@ -1121,7 +1150,12 @@ export const VALUE_EXCEPTIONS = [
     // Postgres' now(). Past such a cursor legacy's walk skips or repeats the
     // rows tied with it; this server ties them and pages on by id. Every
     // page up to that cursor is compared whole, and this server's walk must
-    // reach every entity legacy's did.
+    // reach every entity legacy's did, except that when both walks stop at
+    // the page cap, the rows legacy skipped leave this server's walk as many
+    // rows short of legacy's end (core fuzz seed 128258: a size-3 date walk
+    // whose page 21 ended on one of two year-1 rows; legacy skipped the
+    // other and reached one row further by page 25): only legacy's last
+    // that-many rows may be missing.
     name: "legacy-date-cursor-bound",
     fixed: false,
     matches: (st) => st.k === "walk" && st.key === "date",
@@ -1132,8 +1166,15 @@ export const VALUE_EXCEPTIONS = [
       if (k === 0 || k === Math.max(l.pages.length, r.pages.length)) return false;
       const end = l.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"];
       if (!Array.isArray(end) || !(preGregorian(end[2]) || end[2] === "now")) return false;
-      const reached = new Set(walkEntities(r));
-      return walkEntities(l).every((e) => reached.has(e));
+      const lw = walkEntities(l);
+      const rw = walkEntities(r);
+      const reached = new Set(rw);
+      const missing = lw.filter((e) => !reached.has(e));
+      if (missing.length === 0) return true;
+      const capped = l.pages.length === WALK_MAX_PAGES && r.pages.length === WALK_MAX_PAGES;
+      const legacyReached = new Set(lw);
+      const skipped = new Set(rw.filter((e) => !legacyReached.has(e))).size;
+      return capped && missing.length <= skipped && lw.slice(-missing.length).every((e) => !reached.has(e));
     },
   },
   {
@@ -1179,7 +1220,7 @@ export const VALUE_EXCEPTIONS = [
     allows: (l, r, st, plan) => {
       if (l?.freshMatches !== false || !r?.freshMatches || !l.fresh) return false;
       if (canon(r.settled) !== canon(l.fresh)) return false;
-      return st.q[plan.ns].$?.limit === undefined || Boolean(r.cold && prefixOf(r.settled, r.cold, plan.ns));
+      return st.q[plan.ns].$?.limit === undefined || Boolean(r.cold && prefixOf(r.settled, r.cold, plan.ns, st.q[plan.ns].$?.limit));
     },
   },
   {
@@ -1199,18 +1240,25 @@ export const VALUE_EXCEPTIONS = [
   {
     // a date `$in` of two or more instants: legacy binds them as one
     // timestamptz[] written with Instant.toString, which Postgres can't read
-    // for a year before 1 (`0000-01-01T00:00:00Z`: datetime-field-overflow)
-    // or past 9999 (`+10000-...`, `-271821-...`:
-    // invalid-time-zone-displacement-value, the sign read as a zone),
-    // while one such instant alone binds fine; this server binds each
-    // instant exactly: an answer, or Postgres' own datetime-field-overflow
-    // when an instant is past Postgres' range, as for a single bound
+    // for a year before 1 (`0000-01-01T00:00:00Z`: datetime-field-overflow;
+    // a four-digit negative year, `-0001-01-01T00:00:00Z`:
+    // invalid-datetime-format, core fuzz seed 128393) or past 9999
+    // (`+10000-...`, `-271821-...`: invalid-time-zone-displacement-value,
+    // the sign read as a zone), while one such instant alone binds fine;
+    // this server binds each instant exactly: an answer, or Postgres' own
+    // datetime-field-overflow when an instant is past Postgres' range, as
+    // for a single bound
     name: "legacy-date-in-list-iso",
     fixed: false,
     matches: (st) => (st.k === "q" || st.k === "aq") && legacyUnreadableDateList(st) !== null,
     allows: (l, r, st) =>
       (l?.status ?? l?.error?.status) === 500 &&
-      errIs(l, "sql-exception", /^SQL Exception: (datetime-field-overflow|invalid-time-zone-displacement-value)$/) &&
+      (errIs(l, "sql-exception", /^SQL Exception: (datetime-field-overflow|invalid-time-zone-displacement-value)$/) ||
+        (errIs(l, "sql-exception", "SQL Exception: invalid-datetime-format") &&
+          legacyUnreadableDateList(st).some((x) => {
+            const y = civilYear(x.ms);
+            return y >= -9999 && y <= -1;
+          }))) &&
       (r?.status === 200 ||
         Boolean(r?.result) ||
         ((r?.status ?? r?.error?.status) === 500 &&
@@ -1228,7 +1276,8 @@ export const VALUE_EXCEPTIONS = [
     matches: (st) => st.k === "sub-final",
     allows: (l, r, st, plan) => {
       if (st.q[plan.ns].$?.limit === undefined || !l?.freshMatches || !r?.freshMatches || !l.cold || !r.cold) return false;
-      return prefixOf(r.settled, r.cold, plan.ns) && prefixOf(r.settled, l.cold, plan.ns) && !prefixOf(l.settled, l.cold, plan.ns);
+      const limit = st.q[plan.ns].$.limit;
+      return prefixOf(r.settled, r.cold, plan.ns, limit) && prefixOf(r.settled, l.cold, plan.ns, limit) && !prefixOf(l.settled, l.cold, plan.ns, limit);
     },
   },
   {
@@ -1349,7 +1398,7 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
     const l = legacyOut[i];
     const r = rustOut[i];
     // a settled subscription must also equal this server's uncached page
-    const rustColdOk = st.k !== "sub-final" || st.q[plan.ns].$?.limit === undefined || (r?.cold && prefixOf(r.settled, r.cold, plan.ns));
+    const rustColdOk = st.k !== "sub-final" || st.q[plan.ns].$?.limit === undefined || (r?.cold && prefixOf(r.settled, r.cold, plan.ns, st.q[plan.ns].$?.limit));
     if (canon(l) === canon(r) && rustColdOk && (st.k !== "sub-final" || (l?.freshMatches && r?.freshMatches))) continue;
     const ex = VALUE_EXCEPTIONS.find((x) => x.matches(st) && x.allows(l, r, st, plan));
     if (ex) {
@@ -1359,7 +1408,7 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
     mismatches++;
     log(`\nVALUE-EDGE MISMATCH at probe ${i} (${st.label}, ${st.k})`);
     if (st.k === "sub-final") {
-      const coldSame = (o) => (!o?.cold ? "n/a" : prefixOf(o.settled, o.cold, plan.ns));
+      const coldSame = (o) => (!o?.cold ? "n/a" : prefixOf(o.settled, o.cold, plan.ns, st.q[plan.ns].$?.limit));
       log(`  settled == fresh query: legacy ${l?.freshMatches} / rust ${r?.freshMatches}; settled == uncached page: legacy ${coldSame(l)} / rust ${coldSame(r)}`);
       for (const [name, o] of [["legacy", l], ["rust", r]]) {
         log(`  ${name}: settled ${pageEntities(o?.settled).size} entities, uncached ${pageEntities(o?.cold).size}; uncached page-info ${readable(o?.cold?.pageInfo ?? null)}`);

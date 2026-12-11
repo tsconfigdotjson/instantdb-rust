@@ -1083,13 +1083,20 @@ pub async fn transact(
                         _ => value,
                     };
                     report.touched.push((eid, attr.etype.clone()));
-                    required_touched.push((eid, attr.etype.clone()));
                     if attr.label == "id" {
                         report.id_retracted.push((eid, attr.etype.clone()));
                     }
                     dels.push((eid, attr_id, value));
                 }
-                delete_triples(&mut *conn, app_id, &dels).await?;
+                // legacy validates only the rows delete-multi! removed: a
+                // retract that matched nothing (an unlink of a link that
+                // isn't there) leaves a partial entity unchecked (schema-push
+                // seeds 104928 / 610)
+                for (eid, aid) in delete_triples(&mut *conn, app_id, &dels).await? {
+                    if let Some(a) = attrs.get(&aid) {
+                        required_touched.push((eid, a.etype.clone()));
+                    }
+                }
             }
             "delete-entity" => {
                 let mut seed: Vec<(Uuid, String)> = vec![];

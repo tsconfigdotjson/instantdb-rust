@@ -1138,6 +1138,21 @@ for (let k = 0; k < n; k++) {
   console.error(`mismatch at ${p} (${op?.label ?? l?.kind ?? r?.kind}):`);
   const first = firstDifference(l, r);
   if (first) console.error(`  first differing sub-path: ${first.p || "(whole value)"} legacy=${JSON.stringify(first.a)?.slice(0, 800)} rust=${JSON.stringify(first.b)?.slice(0, 800)}`);
+  // why the inferred-types race rule did not excuse a checkpoint (seed
+  // 102818's setup checkpoint: the session dumps below are truncated long
+  // before the fresh probes or any second difference)
+  if (["checkpoint", "final-state"].includes(l?.kind ?? r?.kind)) {
+    if (race) {
+      const rest = firstDifference(race.left, race.right);
+      console.error(`  inferred-types race masked ${race.masked.join(", ")}; next differing sub-path: ${rest?.p} legacy=${JSON.stringify(rest?.a)?.slice(0, 400)} rust=${JSON.stringify(rest?.b)?.slice(0, 400)}`);
+    }
+    for (const s of SESSIONS) {
+      for (const key of INFERRED_RACE_ATTRS) {
+        const at = (o) => JSON.stringify(o?.[s]?.attrs?.[key]?.[INFERRED]);
+        console.error(`  ${s} ${key} inferred-types: session legacy=${at(l?.state)} rust=${at(r?.state)}, fresh legacy=${at(legacy.freshCheckpoints[l?.i])} rust=${at(rust.freshCheckpoints[r?.i])}`);
+      }
+    }
+  }
   console.error(`  legacy: ${JSON.stringify(l)?.slice(0, 3000)}`);
   console.error(`  rust:   ${JSON.stringify(r)?.slice(0, 3000)}`);
   for (const line of describeAllowVerdict(verdict)) console.error(line);

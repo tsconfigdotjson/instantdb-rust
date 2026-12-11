@@ -574,7 +574,14 @@ jobs:
           # in-value-valid? problem at its index) and date lists legacy's
           # timestamptz[] encoding can't bind (fixed value-edge probes cover
           # both shapes on every seed too).
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759"
+          # 128235 128258 128362 128465 (scheduled runs Dec 8-11) caught a
+          # nested where skipping a linked child with no id triple, a date
+          # walk past legacy's pre-Gregorian cursor hitting the page cap, a
+          # short stale page legacy's dropped WAL record left, and no-op
+          # retracts between a deep-merge and its stale retract; the other
+          # fresh core seeds of that batch were value-edge where shapes the
+          # fixed probes now run on every seed.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
