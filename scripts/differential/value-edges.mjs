@@ -1433,6 +1433,9 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
       const n = Math.max(l.pages.length, r.pages.length);
       const p = [...Array(n).keys()].find((k) => canon(l.pages[k] ?? null) !== canon(r.pages[k] ?? null));
       log(`  ${l.pages.length} legacy / ${r.pages.length} rust pages; first difference on page ${p}`);
+      // each walk's pages as entity-id tails, to see where they part
+      const tails = (w) => (w.pages ?? []).map((pg) => [...pageEntities(pg?.result).keys()].map((e) => String(e).slice(-3)).join(",")).join(" | ");
+      log(`  legacy walk: ${tails(l)}\n  rust walk:   ${tails(r)}`);
       const lt2 = l.pages[p]?.result?.triples;
       const rt2 = r.pages[p]?.result?.triples;
       if (lt2 && rt2) {

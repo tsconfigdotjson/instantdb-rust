@@ -56,6 +56,7 @@ import {
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
+  isFixedId,
   loadAllowlist,
   makeIdFactory,
   normalize,
@@ -88,6 +89,15 @@ const SERVERS = {
   },
 };
 const SESSIONS = ["ADMIN", "USER"];
+// A held query's key in a session's state: the query as sent, only a
+// non-fixed uuid masked. Not `normalize`, which folds every number past 1e12
+// to "<ts>": two subscriptions on different epoch-ms `when` values then
+// shared one slot, filled by whichever query's frame landed last (fuzzschema
+// seed 102923, scheduled run 48737953888: legacy showed the 1718445600000
+// page, rust the 1704067200000 one, under one key).
+const subKey = (q) =>
+  canon(JSON.parse(JSON.stringify(q), (_k, v) => (typeof v === "string" && UUID_KEY_RE.test(v) && !isFixedId(v) ? "<uuid>" : v)));
+const UUID_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHECKPOINT_QUIET_MS = 2000;
 
 // init `versions` shapes per legacy feature class (semver.clj: the whole
@@ -717,7 +727,7 @@ async function runOn(serverName, plan) {
       cursors[s] = conns[s].frames.length;
       for (const m of frames) {
         if (m.op === "add-query-ok") {
-          const k = canon(normalize(m.q));
+          const k = subKey(m.q);
           if (subs[s].has(k)) subs[s].set(k, projectQueryResult(m.result, m.q));
         } else if (m.op === "refresh-ok") {
           refreshKeys[s].add(Object.keys(m).sort().join(","));
@@ -732,7 +742,7 @@ async function runOn(serverName, plan) {
             emptyRefreshes[s]++;
           }
           for (const comp of m.computations ?? []) {
-            const k = canon(normalize(comp["instaql-query"]));
+            const k = subKey(comp["instaql-query"]);
             if (subs[s].has(k)) subs[s].set(k, projectQueryResult(comp["instaql-result"], comp["instaql-query"]));
           }
           if (m.attrs) state[s].attrs = projectAttrs(m.attrs);
@@ -824,7 +834,7 @@ async function runOn(serverName, plan) {
   // fuzz-perms handles: remove the stray query and ask again.
   const held = Object.fromEntries(SESSIONS.map((s) => [s, new Set()]));
   const addQuery = async (session, q) => {
-    const key = canon(normalize(q));
+    const key = subKey(q);
     const ask = async () => {
       fold();
       subs[session].set(key, null);
@@ -853,7 +863,7 @@ async function runOn(serverName, plan) {
   };
   const removeQuery = async (session, q) => {
     fold();
-    const key = canon(normalize(q));
+    const key = subKey(q);
     subs[session].delete(key);
     subQ[session].delete(key);
     held[session].delete(key);
