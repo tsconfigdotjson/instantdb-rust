@@ -195,6 +195,10 @@ echo "== differential attr-cache drift self-test =="
 node attr-cache-stale.test.mjs
 echo "== differential string-order page flags self-test =="
 node string-order-flags.test.mjs
+echo "== differential paged disjunct where-row self-test =="
+node paged-disjunct.test.mjs
+echo "== differential diverted page-subscribe self-test =="
+node diverted-subs.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 

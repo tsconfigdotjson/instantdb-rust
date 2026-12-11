@@ -18,8 +18,9 @@ Prerequisites: docker, node ≥ 20, psql, and the rust server already running on
 CI's `differential` job runs `run.sh` as a fourteen-leg matrix. Each leg boots
 its own legacy stack and rust servers and runs part of the harness. The
 unseeded replay layers have a leg each, and the dash/storage/rulewheres/errors
-layers share a leg; the four PR `perms` seeds get a leg each (the nightly's 16
-run four at a time per leg) because a perms seed is ~2.5-3 minutes on its own.
+layers share a leg; the six PR `perms` seeds spread over four legs (one or two
+each, run at once; the nightly's 18 run four at a time per leg) because a
+perms seed is ~2.5-3 minutes on its own.
 The storage/`$files` fuzz seeds also have their own leg: `storagefuzz` takes
 shard 1/2 (~137s at PR depth) while the dash leg takes the complementary 2/2
 (one ~72s seed), so neither stacks all three; the nightly's ten storage seeds
@@ -658,25 +659,41 @@ rotation doesn't run it twice).
     legacy's own `/admin/query` of the same page disagrees with its SSE
     answer and equals rust's SSE page, which equals rust's `/admin/query`;
     that walk stops being compared there.
+  - a stale first page of a `page-subscribe`: the two servers then subscribe
+    to different pages (each follows its own first page's cursor), so the
+    subscription and its later checkpoints would differ by key alone. When
+    legacy's uncached `/admin/query` of that first page (asked right after
+    it) equals rust's and both answered the subscription alike, the two
+    diverted subscriptions are left out of later checkpoints; rust's must
+    still equal its own fresh probe (seed 108291 op 94; lib.mjs
+    `stripDivertedSubs`, pinned by `diverted-subs.test.mjs`).
   - an explicit empty nested link in an impersonated admin query. Legacy's
     permission filter drops the nested form when it has no viewable rows,
     while this server answers `[]`; the probe runs for all three
     impersonation headers and allowed-divergences.json pins both complete
     results (legacy's missing key, this server's `[]`). No other admin
     result or error is allowed to differ.
-  For a paginated top-level `or`, the triples only a where row carries are
-  left out of the comparison in both fuzz layers. Legacy keeps one where row
-  per entity (DISTINCT ON), and which branch survives for an entity matching
-  several branches depends on its query plan. `fuzz.mjs` (`pagedWhereOnly`)
+  For a paginated form (any of order / limit / first / last / offset /
+  before / after) whose where has a disjunction, the triples only a
+  disjunct's where row carries are left out of the comparison in both fuzz
+  layers. Legacy keeps one where row per entity (DISTINCT ON), and which
+  branch survives for an entity matching several branches depends on its
+  query plan. In fuzz-perms (lib.mjs `pagedDisjunctOnly`, pinned by
+  `paged-disjunct.test.mjs`) that covers an explicit `or` and the `or`
+  legacy coerces `$not` / `$ne` into (the `$not` branch plus `$isNull`
+  branches): `{p2: {$not: x}}` on the unindexed p2 matches a stored-null p2
+  through both, so only that null p2 triple is left out (seed 108282 op 473,
+  a `last` walk with `fields: ["p1"]`). `fuzz.mjs` (`pagedWhereOnly`)
   treats a paginated where path through a link that reaches several
   entities (has-many, or a reverse link) the same way, since the entity
   then has a where row per linked entity; a has-many link's triples aren't
   among an entity's own (cardinality-one) triples, so only the where row or
   a nested form ships them.
-  `node fuzz-perms.mjs <app> <app> <token> [seed] [rounds]`; seeds 7-9 at 120
-  rounds per PR (`FUZZ_PERMS_SEEDS` / `FUZZ_PERMS_ROUNDS`), 16 seeds at 300
-  nightly, `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR puts its four
-  seeds on four legs, nightly runs four per leg).
+  `node fuzz-perms.mjs <app> <app> <token> [seed] [rounds]`; seeds 7, 8, 9,
+  17, 108282 and 108291 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
+  `FUZZ_PERMS_ROUNDS`), those plus 12 fresh seeds at 300 nightly,
+  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its six seeds
+  over four legs, nightly runs four per leg per wave).
 - `fuzz-presence.mjs` — seeded rooms / presence sequences over several
   concurrent sessions: two old clients (`@instantdb/core` 0.17.5), two modern
   clients (0.21.0 / 0.22.76, the latter also exercising array frames), two
