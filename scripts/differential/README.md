@@ -32,8 +32,8 @@ seeds ride the same leg (eight nightly, two at a time with
 `FUZZ_STREAMS_JOBS`): streams are mostly short append / subscribe round trips,
 so this only adds a few tens of seconds to the replay leg instead of a new
 leg. The webhook event-production seeds use `SHARD 1/7` on the seven seed
-legs: the two PR seeds land on the first two legs and the seven nightly seeds
-spread one per leg, so no leg gets a new job. The auth-flow seeds also ride
+legs: the three PR seeds land on the first three legs and the eight nightly
+seeds spread one per leg (two on one), so no leg gets a new job. The auth-flow seeds also ride
 the replay leg (three PR seeds, ten nightly): they are cheap HTTP/socket round
 trips behind a generated setup, so they add no leg to the inventory while still
 getting their own seed list (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`). The
@@ -882,14 +882,19 @@ rotation doesn't run it twice).
   namespace and a link, pure link / unlink (which must queue nothing), cascade
   deletes across two hooked namespaces, and id / unique-lookup upserts; the
   random rounds add more of the same against live state. After every
-  transaction, each webhook's event list is read and every new event's payload
+  transaction, a sentinel transaction on a namespace only a dedicated barrier
+  webhook watches is sent, and the layer waits for that hook's new event:
+  legacy writes `webhook_events` rows after `transact-ok`, from a FIFO
+  save-history queue, so a quiet window alone missed late rows (seed 103775,
+  nightly run 48919476557; `awaitWebhookBarrier`, `webhook-barrier.test.mjs`).
+  Then each webhook's event list is read and every new event's payload
   is fetched from `/webhooks/payload/...` (the sink URL only has to validate;
   no receiver is needed). The compared projection is the event count plus every
   payload record's namespace / action / entity id / before / after labels;
   only ISNs and the payload idempotency keys derived from them are normalized.
-  `node fuzz-webhooks.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-502
-  at 18 rounds per PR (`FUZZ_WEBHOOKS_SEEDS` / `FUZZ_WEBHOOKS_ROUNDS`), 7
-  seeds at 36 nightly through `run_seeded_layer` on the seed legs.
+  `node fuzz-webhooks.mjs <app> <app> <token> [seed] [rounds]`; seeds 501, 502
+  and 103775 at 18 rounds per PR (`FUZZ_WEBHOOKS_SEEDS` / `FUZZ_WEBHOOKS_ROUNDS`),
+  8 seeds at 36 nightly through `run_seeded_layer` on the seed legs.
 - `fuzz-auth.mjs` — seeded **auth-flow** sequences over the client and admin
   auth surface: guest sign-in (runtime and admin), magic-code send + verify
   (codes read through `/admin/magic_code`), wrong / reused / expired-shaped

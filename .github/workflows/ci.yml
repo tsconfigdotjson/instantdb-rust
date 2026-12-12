@@ -359,8 +359,8 @@ jobs:
   # seeds-1/5/6, the legs without presence. Schema seeds on the two-seed legs
   # run concurrently (FUZZ_SCHEMA_JOBS=2), so no leg stacks
   # two serial schema seeds behind a presence seed. Webhook event-production
-  # seeds share the same SHARD 7, so PR seeds land on seeds-1/2 and nightly
-  # seeds one per leg (~20s each), adding no new leg.
+  # seeds share the same SHARD 7, so PR seeds land on seeds-1/2/3 and nightly
+  # seeds one per leg (seeds-1 two; ~40-60s each), adding no new leg.
   differential:
     name: differential vs legacy (${{ matrix.leg }})
     needs: build-server
@@ -645,9 +645,13 @@ jobs:
           FUZZ_STREAMS_SEEDS: "401 402 407"
           FUZZ_STREAMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '60' || '30' }}
           FUZZ_STREAMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '2' || '3' }}
-          # webhook event production: two cheap seeds per PR (one on each of
-          # the first two seed legs via SHARD), one per seed leg nightly.
-          FUZZ_WEBHOOKS_SEEDS: "501 502"
+          # webhook event production: three cheap seeds per PR (one on each of
+          # the first three seed legs via SHARD), one per seed leg nightly.
+          # 103775 (nightly run 48919476557) hooks the child namespace with
+          # create-only webhooks; legacy queued create-cascade-child's events
+          # after the old quiet window, so every step now waits on a sentinel
+          # barrier webhook before its events are compared.
+          FUZZ_WEBHOOKS_SEEDS: "501 502 103775"
           FUZZ_WEBHOOKS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '36' || '18' }}
           FUZZ_WEBHOOKS_JOBS: "1"
           # auth flows are cheap HTTP/socket round trips: four seeds on the
