@@ -212,7 +212,41 @@ async fn dash_authed(
 /// :117-131): the app's admin token (with the admin-token-mismatch error),
 /// or a dashboard refresh token of a member with at least `least` role
 /// (`get-app-with-role!`, util/roles.clj:75-125).
+///
+/// Legacy runs the superadmin / admin-token branch inside a `try` and, for
+/// any failure but `admin-token-mismatch`, answers from
+/// `req->app-and-user!` (util/http.clj:72-79) instead, which reads the
+/// `app_id` path param before the bearer. So a malformed app id wins over a
+/// missing or malformed bearer (or any other failure of that branch): both
+/// answer `param-malformed` `["params" "app_id"]` (differential fuzz-dash
+/// seeds 106339 / 106420 / 106434 and others, `actor: none` / `malformed`
+/// on app `nope`). With a well-formed app id the error is this server's
+/// own, as before.
 pub(crate) async fn dash_authed_with_role(
+    state: &AppState,
+    headers: &HeaderMap,
+    app_id_raw: &str,
+    least: DashRole,
+    scope: Scope,
+) -> Result<AppRow> {
+    match superadmin_or_ref_token_app(state, headers, app_id_raw, least, scope).await {
+        Err(e) if !is_admin_token_mismatch(&e) => {
+            parse_app_id(app_id_raw)?;
+            Err(e)
+        }
+        r => r,
+    }
+}
+
+fn is_admin_token_mismatch(e: &InstantError) -> bool {
+    e.hint
+        .as_ref()
+        .and_then(|h| h.get("reason"))
+        .and_then(|r| r.as_str())
+        == Some("admin-token-mismatch")
+}
+
+async fn superadmin_or_ref_token_app(
     state: &AppState,
     headers: &HeaderMap,
     app_id_raw: &str,

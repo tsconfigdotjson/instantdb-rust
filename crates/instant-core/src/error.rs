@@ -243,6 +243,23 @@ impl From<sqlx::Error> for InstantError {
                 }
                 _ => {}
             }
+            // legacy psql-throw! :check-violation (util/exception.clj:709-714):
+            // the orgs title length check has its own message, wherever the
+            // org row is written (POST /dash/orgs, the org rename);
+            // differential fuzz-dash seeds 106380 / 106392
+            if db.code().as_deref() == Some("23514") && db.constraint() == Some("orgs_title_check")
+            {
+                return InstantError::new(
+                    "validation-failed",
+                    400,
+                    "The title for the org is too long. The maximum length is 140 characters.",
+                    Some(json!({
+                        "table": db.table(),
+                        "condition": "check-violation",
+                        "constraint": "orgs_title_check",
+                    })),
+                );
+            }
             // legacy psql-throw! :raise-exception (util/exception.clj:753-775):
             // the trigger that keeps required attrs off `$` namespaces
             // (migration 92) has its own message, any other RAISE is a

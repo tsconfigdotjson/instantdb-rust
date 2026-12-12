@@ -10,6 +10,7 @@
 // says otherwise.
 
 import { execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { noteHttp, noteCel, noteWsFrame, noteWsMessage } from "./coverage-hook.mjs";
 
@@ -36,12 +37,31 @@ export const isHandlerTimeout = (reply) =>
 // so ids must be fresh per provisioned app) — but identical between the two
 // servers, which share the app id.
 let fixedPrefix = "00000000";
-export function makeIdFactory(appId) {
+//
+// `mixed`: the last 12 hex digits are 10 well-mixed ones and then the
+// sequence number's last two decimal digits (still readable in logs), instead
+// of the zero-padded number. Legacy keys its shared datalog cache on the
+// datascript tuple [app-id datalog-query] (reactive/store.clj
+// swap-datalog-cache!), and datascript orders two sets in a tuple by their
+// hash alone (db.cljc value-compare at legacy's pinned sha: not Comparable,
+// same class -> (int-compare (ihash x) (ihash y))), so two datalog queries
+// that differ only in a set of ids with equal Clojure hashes are one cache
+// key: the second is served the first one's result. java.util.UUID's hash of
+// a zero-padded id is a constant xor its last byte, so sets like
+// {..01 ..05 ..06} and {..01 ..04 ..07} always collide (fuzz-perms seed
+// 108500: `fields: ["tnum", "tstr"]` answered with the attrs of
+// `fields: ["p3", "owner"]`). Random uuids collide with odds of ~2^-32, so a
+// real client never sees it; mixed ids keep the harness from manufacturing
+// that legacy bug.
+export function makeIdFactory(appId, { mixed = false } = {}) {
   if (appId) fixedPrefix = appId.replaceAll("-", "").slice(0, 8);
   let n = 0;
   return () => {
     n++;
-    return `${fixedPrefix}-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const tail = mixed
+      ? `${createHash("sha256").update(`fixed-id-${n}`).digest("hex").slice(0, 10)}${String(n % 100).padStart(2, "0")}`
+      : String(n).padStart(12, "0");
+    return `${fixedPrefix}-0000-4000-8000-${tail}`;
   };
 }
 
@@ -89,74 +109,118 @@ export function syncTargets(committed, subs, etypes = null) {
   return out;
 }
 
-// Annotate a fuzz plan with the attr ids each transaction actually changes in
-// a simple triple store (add triples, retract exact triples, delete an
-// entity). Start ops get the card-one attrs available at that point, matching
-// the sync-table topic freeze. This lets the harness wait only for txs that
-// can produce a sync frame: seed 308 tx-51 repeated a retraction that was
-// already gone and set the same title/rank, so it emitted no frame at all.
+// One transaction's triple steps applied to a simple store the way both
+// servers run them: steps grouped by op kind in first-appearance order
+// (legacy transaction.clj transact-without-tx-conn-impl! group-by first;
+// crates/instant-core/src/tx.rs groups the same way), and inside the
+// add-triple group one write per card-one (entity, attr), the last one
+// (triple.clj ea-triples-distinct; triple.rs dedupes keeping the last).
+// `store`: "e|a" -> Map(canon(v) -> v), updated in place. Returns the attr
+// ids of the rows the tx actually wrote (a new or replaced value, a deleted
+// one): a write of the value already held is no row. So
+// `[retract owner o] [add owner o]` deletes the link (the add runs first and
+// is a no-op), and `[add owner a] [add owner b]` holding b writes nothing.
+export function applyTxSteps(store, steps, many) {
+  const groups = new Map();
+  for (const step of steps) {
+    if (!["add-triple", "retract-triple", "delete-entity"].includes(step[0])) continue;
+    if (!groups.has(step[0])) groups.set(step[0], []);
+    groups.get(step[0]).push(step);
+  }
+  const changed = new Set();
+  for (const [kind, group] of groups) {
+    if (kind === "add-triple") {
+      const writes = new Map();
+      for (const [, e, a, v] of group) writes.set(many.has(a) ? `${e}|${a}|${canon(v)}` : `${e}|${a}`, [e, a, v]);
+      for (const [e, a, v] of writes.values()) {
+        const ea = `${e}|${a}`;
+        const cur = store.get(ea) ?? new Map();
+        const key = canon(v);
+        if (cur.has(key) && (many.has(a) || cur.size === 1)) continue;
+        if (!many.has(a)) cur.clear();
+        cur.set(key, v);
+        store.set(ea, cur);
+        changed.add(a);
+      }
+    } else if (kind === "retract-triple") {
+      for (const [, e, a, v] of group) {
+        if (store.get(`${e}|${a}`)?.delete(canon(v))) changed.add(a);
+      }
+    } else {
+      for (const [, e] of group) {
+        for (const [ea, cur] of [...store]) {
+          if (!ea.startsWith(`${e}|`)) continue;
+          if (cur.size) changed.add(ea.slice(ea.indexOf("|") + 1));
+          store.delete(ea);
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+// Annotate a fuzz plan with the attr ids each transaction actually changes
+// (applyTxSteps). Start ops get the card-one attrs available at that point,
+// matching the sync-table topic freeze. This lets the harness wait only for
+// txs that can produce a sync frame: seed 308 tx-51 repeated a retraction
+// that was already gone and set the same title/rank, so it emitted no frame
+// at all. Fresh nightly seeds 104940 / 104965 / 104994 wrote a card-one link
+// twice in one tx ending on the value it already held, and 104943 tx-20 ran
+// `[retract owner o] [add owner o]`, which both servers apply as add (no-op)
+// then retract, so tx-24's retraction of o was a no-op: a step-by-step model
+// waited on frames neither server sends (20 s timeout on legacy).
 export function annotateSyncChanges(script, manyAttrs = []) {
   const many = new Set(manyAttrs);
-  const triples = new Map(); // key -> { e, a }
-  const byEa = new Map(); // "e|a" -> Set<key>
+  const store = new Map();
   const available = new Set();
-
-  const keyOf = (e, a, v) => `${e}|${a}|${canon(v)}`;
-  const remove = (key) => {
-    const t = triples.get(key);
-    if (!t) return false;
-    triples.delete(key);
-    const ea = `${t.e}|${t.a}`;
-    const keys = byEa.get(ea);
-    if (keys) {
-      keys.delete(key);
-      if (!keys.size) byEa.delete(ea);
-    }
-    return true;
-  };
-
   for (const op of script) {
     if (op.kind === "start") {
       op.syncAttrs = [...available].filter((attrId) => !many.has(attrId));
       continue;
     }
     if (op.kind !== "tx") continue;
+    for (const step of op.steps) if (step[0] === "add-attr") available.add(step[1].id);
+    op.changedAttrs = op.etypes.length > 0 ? [...applyTxSteps(store, op.steps, many)] : [];
+  }
+}
 
-    const changed = new Set();
-    const appliesTriples = op.etypes.length > 0;
-    for (const step of op.steps) {
-      const [kind] = step;
-      if (kind === "add-attr") {
-        available.add(step[1].id);
-        continue;
-      }
-      if (!appliesTriples) continue;
+// The instant a checked date value names: an ISO string or epoch millis
+// (legacy triple-model/parse-date-value; SyncTable's comparableDate).
+export const dateInstant = (v) => (v == null ? v : new Date(v).getTime());
 
-      if (kind === "add-triple") {
-        const [, e, a, v] = step;
-        const key = keyOf(e, a, v);
-        if (triples.has(key)) continue;
-        if (!many.has(a)) {
-          const ea = `${e}|${a}`;
-          for (const oldKey of [...(byEa.get(ea) ?? [])]) remove(oldKey);
-        }
-        triples.set(key, { e, a });
-        const ea = `${e}|${a}`;
-        if (!byEa.has(ea)) byEa.set(ea, new Set());
-        byEa.get(ea).add(key);
-        changed.add(a);
-      } else if (kind === "retract-triple") {
-        const [, e, a, v] = step;
-        if (remove(keyOf(e, a, v))) changed.add(a);
-      } else if (kind === "delete-entity") {
-        const [, e] = step;
-        for (const [key, t] of [...triples]) {
-          if (t.e === e && remove(key)) changed.add(t.a);
+// Legacy drops a sync change for a checked date rewritten to another encoding
+// of the same instant (topics.clj topics-for-triple-update: parse-v turns both
+// values into instants and `(= v old-v)` yields no topic, so
+// store.clj sync-query-changes-for-wal-record skips the update), while the
+// row itself is rewritten; rust sends the removed/added pair. That is the
+// fixed `same-instant-date-sync` probe's exception, not random-round
+// material: this rewrites a random add-triple of a card-one date attr whose
+// value is a different encoding of the instant the store holds at the start
+// of its tx to the held encoding (a no-op write on both servers). Ops with
+// `pinnedDates` are left as they are. Returns the number of steps rewritten.
+export function pinSameInstantDates(script, dateAttrs, manyAttrs = []) {
+  const many = new Set(manyAttrs);
+  const dates = new Set(dateAttrs);
+  const store = new Map();
+  let rewritten = 0;
+  for (const op of script) {
+    if (op.kind !== "tx" || !op.etypes.length) continue;
+    const deleted = new Set(op.steps.filter((s) => s[0] === "delete-entity").map((s) => s[1]));
+    if (!op.pinnedDates) {
+      for (const step of op.steps) {
+        const [kind, e, a, v] = step;
+        if (kind !== "add-triple" || !dates.has(a) || many.has(a) || deleted.has(e)) continue;
+        const held = [...(store.get(`${e}|${a}`)?.values() ?? [])];
+        if (held.length !== 1 || canon(held[0]) === canon(v)) continue;
+        if (dateInstant(held[0]) === dateInstant(v)) {
+          step[3] = held[0];
+          rewritten++;
         }
       }
     }
-    op.changedAttrs = [...changed];
+    applyTxSteps(store, op.steps, many);
   }
+  return rewritten;
 }
 
 // Frames for independent client objects (one sync/stream subscription each)
@@ -1230,7 +1294,12 @@ export const isLegacyCancelledRefreshError = (err, message) =>
 // l / r: the checkpoint outcomes ({ i, kind, state: { [s]: { subs,
 // refreshErrors } } }); lf / rf: fresh probes ({ [s]: { [key]: answer } });
 // messageOf: the error frame's message for a refreshErrors entry.
-export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
+//
+// `excusable(err, message, sessionState)` decides which legacy refresh errors
+// the rule may drop; it defaults to the cancelled-computation shapes above. A
+// layer can pass another legacy race of the same consequence (the failed
+// query is removed from the session), e.g. isLegacyPreloadRaceRefreshError.
+export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions, excusable = isLegacyCancelledRefreshError) {
   if (!l || !r || l.i !== r.i || l.kind !== "checkpoint" || r.kind !== "checkpoint") return false;
   const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
   let excused = 0;
@@ -1238,7 +1307,7 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     const ls = l.state?.[s], rs = r.state?.[s];
     if (!ls || !rs) return false;
     const le = ls.refreshErrors ?? [], re = rs.refreshErrors ?? [];
-    const kept = le.filter((e) => !isLegacyCancelledRefreshError(e, messageOf(e)));
+    const kept = le.filter((e) => !excusable(e, messageOf(e), ls));
     if (canon(kept) !== canon(re)) return false;
     const crashed = kept.length !== le.length;
     excused += le.length - kept.length;
@@ -1252,6 +1321,59 @@ export function legacyCancelledRefresh(l, r, lf, rf, messageOf, sessions) {
     }
   }
   return excused > 0;
+}
+
+// ---------------------------------------------------------------------------
+// legacy view-rule failures from its non-snapshot `fields` preload
+//
+// A query with a `fields` projection only fetches the projected attrs, so
+// legacy's permission check re-reads every result entity in full with a
+// separate datalog query (db/instaql.clj preload-entity-maps, then entity-map
+// falls back to one more query per missing entity). Those reads are separate
+// statements outside the query's snapshot: when a transaction deletes a result
+// entity between the main query and the preload, the rule sees `data = {}` and
+// a rule such as `data.path.startsWith('secret/')` throws CEL's
+// OVERLOAD_NOT_FOUND (a null receiver). The refresh answers
+// `permission-evaluation-failed` and instaql-query-reactive! removes the query
+// from the session (reactive/query.clj catch -> remove-query!), so the client
+// keeps its last result for good. Rust runs the query and its permission
+// checks in one REPEATABLE READ snapshot (service.rs; docs/PARITY.md "query +
+// permission checks share one snapshot"), so it never sees the half-deleted
+// entity. Nightly storagefuzz seed 104830 (run 47770264863, periodic-50: an
+// upload of `u/rand-...-1.txt` deleted again by the next op while the USER
+// session held a `fields` subscription on `$files`).
+//
+// Only this exact shape is excusable: a refresh error typed
+// permission-evaluation-failed / 400 for a *view* rule whose CEL error is
+// OVERLOAD_NOT_FOUND, on a session that holds a subscription with a `fields`
+// projection on a form keyed by that rule's etype (the only path that re-reads
+// entities outside the query; a nested link form is keyed by its label, which
+// this predicate can't resolve without attrs, so it is not recognised). The
+// caller still requires legacyCancelledRefresh's
+// conditions: rust has no such error, rust's session equals its fresh probes,
+// and legacy's own fresh probe explains every subscription that differs (a
+// rule that really fails on current data fails legacy's fresh probe too).
+const queryHasFieldsOn = (q, etype) => {
+  if (!q || typeof q !== "object" || Array.isArray(q)) return false;
+  for (const [k, form] of Object.entries(q)) {
+    if (k === "$" || k.startsWith("$$") || !form || typeof form !== "object") continue;
+    if (k === etype && Array.isArray(form.$?.fields)) return true;
+    if (queryHasFieldsOn(form, etype)) return true;
+  }
+  return false;
+};
+export function isLegacyPreloadRaceRefreshError(err, sessionState) {
+  if (!err || err.type !== "permission-evaluation-failed" || err.status !== 400) return false;
+  const rule = err.hint?.rule;
+  if (!Array.isArray(rule) || rule.length !== 2 || rule[1] !== "view") return false;
+  if (err.hint?.error?.type !== "OVERLOAD_NOT_FOUND") return false;
+  return Object.keys(sessionState?.subs ?? {}).some((key) => {
+    try {
+      return queryHasFieldsOn(JSON.parse(key), rule[0]);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // The page-info flags legacy computes wrongly for a string order. Its
@@ -1291,6 +1413,148 @@ const maskResult = (v, q, ns, key) => {
   if (!info) return v;
   return { ...v, "page-info": { ...v["page-info"], [ns]: maskInfo(info, q?.[ns]?.$, key) } };
 };
+
+// fuzz-perms `page-subscribe`: a session asks a walk's first page, then
+// subscribes to the page that page's real cursor points at. When legacy's
+// first page was excused as stale (its shared datalog cache hid rows rust
+// served, and its uncached /admin/query of that page agreed with rust's),
+// the two servers subscribed to different pages: legacy's key is the form
+// its own (stale) cursor led to, rust's the one rust's cursor led to. Like a
+// walk's later pages after a stale page, those two subscriptions are not
+// compared with each other at later checkpoints (fuzz-perms seed 108291 op
+// 94: legacy's page 0 under `size(data.ref('owner.id')) > 0` came back empty
+// with no cursor, so it subscribed to page 0 again while rust subscribed to
+// the page after entity 18, and 56 checkpoint mismatches followed; the same
+// script on a rerun had legacy agree with rust at op 94).
+//
+// `diverted`: [{ i, session, legacyKey, rustKey }] from those page-subscribe
+// ops (a key is null when that side added no subscription). For checkpoint
+// outcomes `l` / `r` taken after op `i`, returns copies without the legacy
+// key on legacy's side and the rust key on rust's side, each only when the
+// other server holds no subscription under that key (a key both hold is an
+// ordinary subscription and stays compared). Rust's diverted subscription
+// must still equal rust's own fresh probe of it at that checkpoint
+// (`rustFresh`: session -> key -> answer), else it stays and fails.
+// fuzz-perms checkpoint excuses, judged one subscription at a time. Each of
+// fuzz-perms' stale-legacy excuses (a fresh legacy session agreed with rust;
+// legacy only omitted rows rust has; legacy's view-rule cache kept an old
+// page slot; legacy's uncached /admin/query agreed with rust) is a claim
+// about one subscription, but each was only accepted when it explained every
+// differing subscription of the checkpoint. Legacy's shared datalog cache
+// goes stale per query, so after one link write a checkpoint can hold one
+// subscription whose fresh probe already agrees with rust next to another
+// whose probe still misses the link (fuzz-perms seeds 108414 op 231, 108494
+// op 219, 108500 op 230, 108533 op 418: 4 nightly failures with no other
+// difference).
+//
+// Returns [{ session, key, kind }] naming the excuse of every differing
+// subscription, or null when the checkpoints' refresh errors differ, a
+// subscription is held by one server only, or any differing subscription has
+// no excuse. `excuses`: kind -> (session, key, legacyValue, rustValue) =>
+// boolean, tried in order; each one keeps its own conditions (rust's
+// session must equal its own fresh probe, and so on).
+export function excuseCheckpointSubs(l, r, sessions, excuses) {
+  if (l?.kind !== "checkpoint" || r?.kind !== "checkpoint" || l.i !== r.i) return null;
+  const out = [];
+  for (const s of sessions) {
+    const ls = l.state?.[s], rs = r.state?.[s];
+    if (canon(ls?.refreshErrors ?? []) !== canon(rs?.refreshErrors ?? [])) return null;
+    for (const key of new Set([...Object.keys(ls?.subs ?? {}), ...Object.keys(rs?.subs ?? {})])) {
+      const lv = ls?.subs?.[key], rv = rs?.subs?.[key];
+      if (canon(lv) === canon(rv)) continue;
+      if (lv === undefined || rv === undefined) return null;
+      const kind = Object.keys(excuses).find((k) => excuses[k](s, key, lv, rv));
+      if (!kind) return null;
+      out.push({ session: s, key, kind });
+    }
+  }
+  return out.length ? out : null;
+}
+
+export function stripDivertedSubs(l, r, diverted, rustFresh) {
+  if (l?.kind !== "checkpoint" || r?.kind !== "checkpoint" || !diverted?.length) return { l, r, stripped: 0 };
+  let stripped = 0;
+  const ls = structuredClone(l.state ?? {});
+  const rs = structuredClone(r.state ?? {});
+  for (const d of diverted) {
+    if (!(d.i < l.i)) continue;
+    const lsubs = ls[d.session]?.subs, rsubs = rs[d.session]?.subs;
+    if (!lsubs || !rsubs) continue;
+    const lHas = (k) => Object.prototype.hasOwnProperty.call(lsubs, k);
+    const rHas = (k) => Object.prototype.hasOwnProperty.call(rsubs, k);
+    if (d.legacyKey && lHas(d.legacyKey) && !rHas(d.legacyKey)) {
+      delete lsubs[d.legacyKey];
+      stripped++;
+    }
+    if (d.rustKey && rHas(d.rustKey) && !lHas(d.rustKey)) {
+      const fresh = rustFresh?.[d.session]?.[d.rustKey];
+      if (fresh !== undefined && canon(fresh) === canon(rsubs[d.rustKey])) {
+        delete rsubs[d.rustKey];
+        stripped++;
+      }
+    }
+  }
+  return stripped ? { l: { ...l, state: ls }, r: { ...r, state: rs }, stripped } : { l, r, stripped: 0 };
+}
+
+// A paginated form (any of order / limit / first / last / offset / before /
+// after: instaql.clj page-info-of-form) keeps one where row per entity:
+// legacy's page cte is a SELECT DISTINCT ON (order-val, order-eid) over its
+// where ctes (datalog.clj add-page-info), and a disjunction gathers its
+// branches as disjoint rows. For an entity matching several branches, which
+// row survives is up to legacy's query plan (nothing orders the rows of one
+// entity); this server keeps the first. A disjunction is an explicit `or`,
+// or one legacy's coercion makes (instaql.clj coerce-where-cond): `$not` /
+// `$ne` becomes `{or [[path {$not v}] [prefix {$isNull true}] ...]}` over
+// every prefix of the path, the full path included unless its attr is
+// indexed; a multi-segment `$isNull: true` one `$isNull` branch per prefix.
+// So `{p2: {$not: x}}` on an unindexed p2 matches an entity whose p2 is a
+// stored null through both branches: the `$not` row carries the null p2
+// triple, the `$isNull` row only the id triple (fuzz-perms seed 108282 op
+// 473, where legacy kept the `$isNull` row on every page of a `last` walk).
+//
+// Returns a triple filter that leaves out, on both servers, the triples only
+// such a row carries (a disjunct path's attrs the `fields` leave out, or a
+// link hop's triples when the form doesn't nest that link), or null when the
+// form has nothing to leave out. A one-segment `$not` / `$ne` is narrower:
+// its two branches overlap only on a stored null (a cardinality-one attr
+// holding any other value has no `$isNull` match), so only that attr's null
+// triple is left out. Every entity, its other triples and the page-info are
+// still compared.
+//   form: the top-level form ({$: {...}, <link>: {...}})
+//   pathAttrs: where path -> the attr ids along it ("owner.name" -> [link, name])
+//   indexedPaths: where paths whose final attr is indexed
+//   link: the label of the one link a nested form can follow
+export function pagedDisjunctOnly(form, pathAttrs, indexedPaths, link) {
+  const $ = form?.$;
+  const paginated = ["order", "limit", "first", "last", "offset", "before", "after"].some((k) => $?.[k] !== undefined);
+  if (!$?.where || !paginated) return null;
+  const drop = new Set();
+  const dropNull = new Set();
+  const kept = (path, k) => (k === 0 ? !$.fields || $.fields.includes(path.split(".")[0]) : !!form[link]);
+  const visit = (where, inOr) => {
+    for (const [path, v] of Object.entries(where ?? {})) {
+      if (path === "or" || path === "and") {
+        if (Array.isArray(v)) v.forEach((branch) => visit(branch, inOr || path === "or"));
+        continue;
+      }
+      const op = v && typeof v === "object" && !Array.isArray(v) ? v : {};
+      const not = "$not" in op || "$ne" in op;
+      const multi = path.includes(".");
+      if (inOr || (multi && (not || op.$isNull === true))) {
+        (pathAttrs[path] ?? []).forEach((id, k) => {
+          if (!kept(path, k)) drop.add(id);
+        });
+      } else if (not && !multi && !indexedPaths.includes(path) && !kept(path, 0)) {
+        for (const id of pathAttrs[path] ?? []) dropNull.add(id);
+      }
+    }
+  };
+  visit($.where, false);
+  if (!drop.size && !dropNull.size) return null;
+  return (t) => !drop.has(t[1]) && !(dropNull.has(t[1]) && t[2] === null);
+}
+
 // An outcome of fuzz-perms (one-shot / walk page `query`, `admin-sse-walk`,
 // `checkpoint`) with the flags of stringOrderFlagBranches replaced by a
 // marker in namespace `ns`'s page-info; booleans only.

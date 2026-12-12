@@ -287,6 +287,16 @@ function buildPlan() {
   push({ kind: "inviteSend", actor: "pat:u0", side: "app", target: "A1", email: "u2", role: "collaborator" });
   push({ kind: "appGet", actor: "pat:u0", target: "X" });
   push({ kind: "rulesPost", actor: "u0", target: "A2", code: "not-an-object" });
+  // a malformed app id outranks a missing or malformed bearer on the app
+  // routes: legacy answers the failed superadmin branch from
+  // req->app-and-user!, which reads the app_id param first (seeds 106339,
+  // 106412, 106420, 106434 and others); an org title over 140 characters is
+  // legacy's validation-failed orgs_title_check message on create too (seeds
+  // 106380, 106392)
+  push({ kind: "appGet", actor: "none", target: "nope" });
+  push({ kind: "permsPull", actor: "malformed", target: "nope" });
+  push({ kind: "schemaPlan", actor: "bad", target: "nope", variant: "bad" });
+  push({ kind: "orgCreate", actor: "u0", title: "x".repeat(141), label: null });
   for (const u of ["u0", "u1"]) push({ kind: "dash", actor: u });
   const fixedInvite = (kind, fk, who, r, by = "u0") => {
     push({ kind: "inviteSend", actor: by, side: kind, target: fk, email: who, role: r });
