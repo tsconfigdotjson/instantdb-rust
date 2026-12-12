@@ -2276,8 +2276,8 @@ const maskRolledBack = (entry) => {
 //   - page by page: the same page count, the same non-triple fields, and
 //     every entity both sides return (root or nested) has identical
 //     triples unless it is a recorded rolled-back entity;
-//   - root entities (those with the namespace's id attr, recorded ones
-//     excluded) only one side holds: at most |movers| per side per page
+//   - root entities (those with the namespace's id attr) only one side
+//     holds, recorded ones not counted: at most |movers| per side per page
 //     (each mover enters or leaves the window once, pushing one row out or
 //     in);
 //   - the same number of roots on both sides, and then the same page flags,
@@ -2352,12 +2352,13 @@ function rolledBackWindowShift(l, r) {
     for (const [e, ts] of ea) {
       if (eb.has(e) && canon(ts) !== canon(eb.get(e)) && !rolledBackEntities.has(e)) return false;
     }
-    const roots = (triples) =>
-      new Set((triples ?? []).filter((t) => t[1] === idAttr && !rolledBackEntities.has(canon(t[0]))).map((t) => canon(t[0])));
+    // the window's size counts every root; the one-sided count leaves the
+    // recorded entities out (masked like everywhere else)
+    const roots = (triples) => new Set((triples ?? []).filter((t) => t[1] === idAttr).map((t) => canon(t[0])));
     const ra = roots(a.triples);
     const rb = roots(b.triples);
-    const onlyA = [...ra].filter((e) => !rb.has(e)).length;
-    const onlyB = [...rb].filter((e) => !ra.has(e)).length;
+    const onlyA = [...ra].filter((e) => !rb.has(e) && !rolledBackEntities.has(e)).length;
+    const onlyB = [...rb].filter((e) => !ra.has(e) && !rolledBackEntities.has(e)).length;
     if (onlyA > moved || onlyB > moved) return false;
     if (ra.size !== rb.size && !filterMoved) return false;
     if (ra.size === rb.size && canon(flags(a.pageInfo)) !== canon(flags(b.pageInfo))) return false;
