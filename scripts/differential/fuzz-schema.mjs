@@ -56,6 +56,7 @@ import {
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
+  isFixedId,
   loadAllowlist,
   makeIdFactory,
   normalize,
@@ -88,6 +89,15 @@ const SERVERS = {
   },
 };
 const SESSIONS = ["ADMIN", "USER"];
+// A held query's key in a session's state: the query as sent, only a
+// non-fixed uuid masked. Not `normalize`, which folds every number past 1e12
+// to "<ts>": two subscriptions on different epoch-ms `when` values then
+// shared one slot, filled by whichever query's frame landed last (fuzzschema
+// seed 102923, scheduled run 48737953888: legacy showed the 1718445600000
+// page, rust the 1704067200000 one, under one key).
+const subKey = (q) =>
+  canon(JSON.parse(JSON.stringify(q), (_k, v) => (typeof v === "string" && UUID_KEY_RE.test(v) && !isFixedId(v) ? "<uuid>" : v)));
+const UUID_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHECKPOINT_QUIET_MS = 2000;
 
 // init `versions` shapes per legacy feature class (semver.clj: the whole
@@ -735,7 +745,7 @@ async function runOn(serverName, plan) {
       cursors[s] = conns[s].frames.length;
       for (const m of frames) {
         if (m.op === "add-query-ok") {
-          const k = canon(normalize(m.q));
+          const k = subKey(m.q);
           if (subs[s].has(k)) subs[s].set(k, projectQueryResult(m.result, m.q));
         } else if (m.op === "refresh-ok") {
           refreshKeys[s].add(Object.keys(m).sort().join(","));
@@ -750,7 +760,7 @@ async function runOn(serverName, plan) {
             emptyRefreshes[s]++;
           }
           for (const comp of m.computations ?? []) {
-            const k = canon(normalize(comp["instaql-query"]));
+            const k = subKey(comp["instaql-query"]);
             if (subs[s].has(k)) subs[s].set(k, projectQueryResult(comp["instaql-result"], comp["instaql-query"]));
           }
           if (m.attrs) state[s].attrs = projectAttrs(m.attrs);
@@ -842,7 +852,7 @@ async function runOn(serverName, plan) {
   // fuzz-perms handles: remove the stray query and ask again.
   const held = Object.fromEntries(SESSIONS.map((s) => [s, new Set()]));
   const addQuery = async (session, q) => {
-    const key = canon(normalize(q));
+    const key = subKey(q);
     const ask = async () => {
       fold();
       subs[session].set(key, null);
@@ -871,7 +881,7 @@ async function runOn(serverName, plan) {
   };
   const removeQuery = async (session, q) => {
     fold();
-    const key = canon(normalize(q));
+    const key = subKey(q);
     subs[session].delete(key);
     subQ[session].delete(key);
     held[session].delete(key);
@@ -922,8 +932,10 @@ async function runOn(serverName, plan) {
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, label: op.label, ...(r.error ? { error: r.error } : { result: r.result }) });
       // A query some session subscribes to can be answered from legacy's
       // shared datalog cache: keep a cache-bypassing answer beside it (not
-      // compared itself) for sameInstantDateCache.
-      const key = canon(normalize(op.q));
+      // compared itself) for sameInstantDateCache. Keyed like the held
+      // queries (subKey): normalize() would fold its epoch-ms values to
+      // "<ts>" and match a subscription on a different instant.
+      const key = subKey(op.q);
       if (!r.error && SESSIONS.some((s) => subQ[s].has(key))) {
         const f = await oneShot(op.session, variant(op.q));
         freshQueries[i] = f.error ? { error: f.error } : f.result;
@@ -1214,6 +1226,21 @@ for (let k = 0; k < n; k++) {
   console.error(`mismatch at ${p} (${op?.label ?? l?.kind ?? r?.kind}):`);
   const first = firstDifference(l, r);
   if (first) console.error(`  first differing sub-path: ${first.p || "(whole value)"} legacy=${JSON.stringify(first.a)?.slice(0, 800)} rust=${JSON.stringify(first.b)?.slice(0, 800)}`);
+  // why the inferred-types race rule did not excuse a checkpoint (seed
+  // 102818's setup checkpoint: the session dumps below are truncated long
+  // before the fresh probes or any second difference)
+  if (["checkpoint", "final-state"].includes(l?.kind ?? r?.kind)) {
+    if (race) {
+      const rest = firstDifference(race.left, race.right);
+      console.error(`  inferred-types race masked ${race.masked.join(", ")}; next differing sub-path: ${rest?.p} legacy=${JSON.stringify(rest?.a)?.slice(0, 400)} rust=${JSON.stringify(rest?.b)?.slice(0, 400)}`);
+    }
+    for (const s of SESSIONS) {
+      for (const key of INFERRED_RACE_ATTRS) {
+        const at = (o) => JSON.stringify(o?.[s]?.attrs?.[key]?.[INFERRED]);
+        console.error(`  ${s} ${key} inferred-types: session legacy=${at(l?.state)} rust=${at(r?.state)}, fresh legacy=${at(legacy.freshCheckpoints[l?.i])} rust=${at(rust.freshCheckpoints[r?.i])}`);
+      }
+    }
+  }
   console.error(`  legacy: ${JSON.stringify(l)?.slice(0, 3000)}`);
   console.error(`  rust:   ${JSON.stringify(r)?.slice(0, 3000)}`);
   for (const line of describeAllowVerdict(verdict)) console.error(line);

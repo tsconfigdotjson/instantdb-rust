@@ -962,14 +962,19 @@ pub async fn deep_merge_triples(
     Ok(created)
 }
 
-/// Delete exact triples (retract-triple).
+/// Delete exact triples (retract-triple). Returns the `(entity, attr)` of
+/// every row actually deleted, like legacy delete-multi!'s `:returning
+/// [:entity-id :attr-id]`: only those feed `validate-required!`, so a
+/// retract that matches nothing (unlinking a link that isn't there)
+/// validates nothing.
 pub async fn delete_triples(
     conn: &mut PgConnection,
     app_id: Uuid,
     triples: &[(Uuid, Uuid, Value)],
-) -> Result<()> {
+) -> Result<Vec<(Uuid, Uuid)>> {
+    let mut deleted = vec![];
     if triples.is_empty() {
-        return Ok(());
+        return Ok(deleted);
     }
     // legacy delete-multi! (triple.clj) locks the rows in (entity, attr,
     // value-md5) order before deleting them, so concurrent txs can't lock
@@ -994,7 +999,7 @@ pub async fn delete_triples(
     .execute(&mut *conn)
     .await?;
     for (eid, attr_id, value) in triples {
-        sqlx::query(
+        let rows = sqlx::query(
             "DELETE FROM triples
              WHERE app_id = $1 AND entity_id = $2 AND attr_id = $3
                AND value_md5 = md5(($4::jsonb)::text)",
@@ -1004,9 +1009,13 @@ pub async fn delete_triples(
         .bind(attr_id)
         .bind(value.to_string())
         .execute(&mut *conn)
-        .await?;
+        .await?
+        .rows_affected();
+        if rows > 0 {
+            deleted.push((*eid, *attr_id));
+        }
     }
-    Ok(())
+    Ok(deleted)
 }
 
 /// Expand delete-entity cascades: entities linked via attrs with

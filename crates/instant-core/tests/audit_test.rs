@@ -708,6 +708,55 @@ async fn required_validation_reports_every_missing_attr_like_legacy() {
             format!("Missing required attribute `cards/name`: {ghost2}"),
         ]
     );
+
+    // retracts likewise: delete-multi! hands validate-required! only the
+    // rows it removed (schema-push seeds 104928 / 610: unlinking a link the
+    // entity doesn't have committed on legacy). ghost2 still lacks its id
+    // and name, but removing nothing checks nothing.
+    transact_json(
+        &pool,
+        app,
+        json!([["retract-triple", ghost2, cards_owner, o2]]),
+    )
+    .await
+    .unwrap();
+    transact_json(
+        &pool,
+        app,
+        json!([["retract-triple", ghost2, cards_name, "never"]]),
+    )
+    .await
+    .unwrap();
+    // a retract that removes a row checks the entity it leaves behind
+    sqlx::query("UPDATE attrs SET is_required = false WHERE id = $1")
+        .bind(cards_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    transact_json(&pool, app, json!([["add-triple", ghost2, cards_name, "n"]]))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE attrs SET is_required = true WHERE id = $1")
+        .bind(cards_name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = transact_json(
+        &pool,
+        app,
+        json!([["retract-triple", ghost2, cards_name, "n"]]),
+    )
+    .await
+    .unwrap_err();
+    let mut parts: Vec<&str> = err.message.split(". ").collect();
+    parts.sort();
+    assert_eq!(
+        parts,
+        vec![
+            format!("Missing required attribute `cards/id`: {ghost2}"),
+            format!("Missing required attribute `cards/name`: {ghost2}"),
+        ]
+    );
 }
 
 /// permissioned_transaction.clj:72-79: stream-backed file paths are locked

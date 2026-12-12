@@ -562,12 +562,17 @@ fn clojure_hasheq(v: &Value) -> i32 {
         Value::Bool(false) => 1237,
         // Util.hasheq: Strings go through Murmur3.hashInt(String.hashCode)
         Value::String(s) => murmur3_hash_int(java_string_hash(s)),
-        // Numbers.hasheq: Long -> Murmur3.hashLong, Double -> Double.hashCode
+        // Numbers.hasheq: Long -> Murmur3.hashLong, Double -> Double.hashCode,
+        // a BigInteger past the long range (an integer token Jackson can't
+        // read as a long, e.g. 100000000000000000000 or 2^63) ->
+        // BigInteger.hashCode (core fuzz seeds 128236 / 128211: legacy names
+        // such a number before a bad date string in a date `$in`)
         Value::Number(n) => {
+            let text = n.to_string();
             if let Some(i) = n.as_i64() {
                 murmur3_hash_long(i)
-            } else if let Some(u) = n.as_u64() {
-                murmur3_hash_long(u as i64)
+            } else if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                java_biginteger_hash(&text)
             } else if let Some(f) = n.as_f64() {
                 let bits = f.to_bits();
                 (bits ^ (bits >> 32)) as i32
@@ -577,6 +582,37 @@ fn clojure_hasheq(v: &Value) -> i32 {
         }
         // Not valid $in values in legacy's spec; keep an order anyway.
         _ => murmur3_hash_ordered(v),
+    }
+}
+
+/// `java.math.BigInteger.hashCode` of a decimal integer token: 31-fold over
+/// the magnitude's big-endian 32-bit words, times the signum.
+fn java_biginteger_hash(token: &str) -> i32 {
+    let (negative, digits) = match token.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, token),
+    };
+    // magnitude in base 2^32, least significant word first
+    let mut words: Vec<u32> = vec![];
+    for d in digits.bytes() {
+        let mut carry = u64::from(d - b'0');
+        for w in words.iter_mut() {
+            let x = u64::from(*w) * 10 + carry;
+            *w = x as u32;
+            carry = x >> 32;
+        }
+        if carry > 0 {
+            words.push(carry as u32);
+        }
+    }
+    let mut h: i32 = 0;
+    for w in words.iter().rev() {
+        h = h.wrapping_mul(31).wrapping_add(*w as i32);
+    }
+    if negative {
+        h.wrapping_neg()
+    } else {
+        h
     }
 }
 
@@ -677,7 +713,15 @@ fn parse_where_value(
                 ops.push(op);
             }
             if ops.is_empty() {
-                return Err(verr("Empty where args map."));
+                // `{}` passes legacy's `::where-args-map` spec (every key is
+                // optional) and `(let [[func args-map-val] (first v-value)]
+                // {func args-map-val})` (instaql.clj:672-675) turns it into
+                // the value `{nil nil}`, compared like any value: a typed
+                // attr refuses it as "the value `{\"\":null}` of type
+                // `object`", an untyped one matches a stored `{"":null}`
+                // (core fuzz seeds 128294 / 128282 / 128341 / 128445 /
+                // 128507 / 128579)
+                return Ok(vec![WhereOp::Eq(json!({ "": null }))]);
             }
             // legacy `(let [[func args-map-val] (first v-value)] ...)`
             // (instaql.clj:669-675): only the first operator of an args map
@@ -2874,7 +2918,20 @@ fn attach_children<'a>(
                     }
                 }
                 let rows = qb.build().fetch_all(&mut *conn).await?;
-                rows.iter().map(|r| r.get::<Uuid, _>("eid")).collect()
+                let mut kept: HashSet<Uuid> =
+                    rows.iter().map(|r| r.get::<Uuid, _>("eid")).collect();
+                kept.extend(
+                    idless_children(
+                        conn,
+                        &sql_ctx,
+                        &child_etype,
+                        child_id_attr,
+                        w,
+                        all_children.iter().cloned().collect(),
+                    )
+                    .await?,
+                );
+                kept
             }
         } else {
             all_children.clone()
@@ -3043,6 +3100,55 @@ async fn idless_matches(
         Err(MissingAttr) => return Ok(vec![]),
     }
     qb.push(" ORDER BY c.eid");
+    let rows = qb.build().fetch_all(&mut *conn).await?;
+    Ok(rows.iter().map(|r| r.get("eid")).collect())
+}
+
+/// The link-reached children without an `id` triple that match a child
+/// form's where `cond`. Legacy joins the child's where patterns to its link
+/// pattern (instaql.clj form->child-forms + where-query) without the id
+/// attr, so a child a link step alone brought into being matches a value or
+/// link leaf like any other (core fuzz seed 128235: `{owner: {items: {$:
+/// {where: {"tags.label": "red"}}}}}` over an item whose id triple a delete
+/// removed before a later step linked it again). As for a top-level form
+/// ([`idless_matches`]), the leaves legacy anchors on the entity's own id
+/// triple (`$isNull`, `$entityIdStartsWith`) can't match it.
+async fn idless_children(
+    conn: &mut PgConnection,
+    sql_ctx: &SqlCtx<'_>,
+    etype: &str,
+    id_attr: &Attr,
+    cond: &WhereCond,
+    candidates: Vec<Uuid>,
+) -> Result<Vec<Uuid>> {
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
+    let ctx = SqlCtx {
+        app_id: sql_ctx.app_id,
+        attrs: sql_ctx.attrs,
+        root: sql_ctx.root,
+        path: sql_ctx.path,
+        cur_where: Default::default(),
+        idless_top: true,
+    };
+    let mut qb = QueryBuilder::new("SELECT c.eid FROM unnest(");
+    qb.push_bind(candidates);
+    qb.push("::uuid[]) AS c(eid) WHERE ");
+    // no id triple: a membership test, not a NOT EXISTS anti join (see
+    // open_member, issue #146)
+    let id_tie = Tie::Member {
+        ent: "c.eid",
+        col: "i.entity_id",
+    };
+    open_member(&mut qb, true, id_tie, "i", ctx.app_id, id_attr.id);
+    qb.push("i.ea");
+    close_tie(&mut qb, id_tie);
+    qb.push(" AND ");
+    match ctx.push_cond(&mut qb, etype, "c.eid", cond, 0) {
+        Ok(r) => r?,
+        Err(MissingAttr) => return Ok(vec![]),
+    }
     let rows = qb.build().fetch_all(&mut *conn).await?;
     Ok(rows.iter().map(|r| r.get("eid")).collect())
 }
@@ -3405,6 +3511,30 @@ mod in_order_tests {
             legacy_in_order(&[json!(true), json!("2024-13-45"), json!(true)]),
             vec![json!(true), json!("2024-13-45")]
         );
+    }
+
+    #[test]
+    fn integers_past_the_long_range_hash_as_java_bigintegers() {
+        // Jackson reads these as java.math.BigInteger; Numbers.hasheq falls
+        // back to BigInteger.hashCode for them (not Double.hashCode)
+        for (token, hash) in [
+            ("100000000000000000000", 1882487352),
+            ("9223372036854775808", -2147483648),
+            ("-9223372036854775809", 2147483647),
+            ("18446744073709551617", 962),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(token).unwrap();
+            assert_eq!(super::clojure_hasheq(&v), hash, "{token}");
+        }
+        // core fuzz seeds 128236 / 128211: legacy's date `$in` set iterates
+        // the BigInteger before the string, so its error names the number
+        let big: serde_json::Value = serde_json::from_str("100000000000000000000").unwrap();
+        for s in ["2024-06-15T10:00:00+19:00", "2024-06-15T10:00:00 PST"] {
+            assert_eq!(
+                legacy_in_order(&[json!(s), big.clone()]),
+                vec![big.clone(), json!(s)]
+            );
+        }
     }
 }
 

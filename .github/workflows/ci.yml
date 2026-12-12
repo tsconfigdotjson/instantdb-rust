@@ -574,7 +574,23 @@ jobs:
           # in-value-valid? problem at its index) and date lists legacy's
           # timestamptz[] encoding can't bind (fixed value-edge probes cover
           # both shapes on every seed too).
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759"
+          # 128235 128258 128362 128465 (scheduled runs Dec 8-11) caught a
+          # nested where skipping a linked child with no id triple, a date
+          # walk past legacy's pre-Gregorian cursor hitting the page cap, a
+          # short stale page legacy's dropped WAL record left, and no-op
+          # retracts between a deep-merge and its stale retract; the other
+          # fresh core seeds of that batch were value-edge where shapes the
+          # fixed probes now run on every seed. 129233 (scheduled run
+          # 48737953888) caught a rolled-back mixed-lookup write moving a
+          # tbool-ordered window. 130167 130175 130199 130211 130234 130235
+          # (scheduled runs 48862159782 / 48919476557) are value-edge shapes
+          # the fixed probes now cover too: raw duplicate-key objects, a
+          # year -1 date `$in`, a BigInteger / Long.MAX typed `$in`, and a
+          # short stale legacy page. 130445 130457 130463 (scheduled run
+          # 48948502537): a rolled-back mixed lookup tx's link target and a
+          # where-filtered window it moved, a raw duplicate-key date where,
+          # and a year -1 date `$in`.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation

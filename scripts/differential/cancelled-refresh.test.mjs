@@ -124,6 +124,27 @@ assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [LINKED_FIE
 // without a `fields` projection on that etype legacy checks the rows its
 // query read (no separate preload), so the error is not this race
 assert.equal(isLegacyPreloadRaceRefreshError(preloadErr(), { subs: { [FILES_ALL]: NEW_F } }), false, "no fields form");
+// storagefuzz seed 105327: the `fields` query the refresh failed on was
+// unsubscribed before the checkpoint; the error carries the queries held
+// when it arrived (non-enumerable `heldKeys`), and only a `fields` one counts
+const stamped = (keys) => {
+  const e = preloadErr();
+  Object.defineProperty(e, "heldKeys", { value: keys, enumerable: false });
+  return e;
+};
+assert.equal(isLegacyPreloadRaceRefreshError(stamped([FILES_FIELDS]), { subs: { [FILES_ALL]: NEW_F } }), true, "fields query held when the error arrived");
+assert.equal(isLegacyPreloadRaceRefreshError(stamped([FILES_ALL]), { subs: { [FILES_ALL]: NEW_F } }), false, "no fields query held then either");
+const allProbes = () => ({ ...storageProbes(), USER: { [FILES_ALL]: NEW_F } });
+assert.equal(
+  preloadCheck(
+    storageCheckpoint({ USER: { subs: { [FILES_ALL]: NEW_F }, refreshErrors: [stamped([FILES_FIELDS, FILES_ALL])] } }),
+    storageCheckpoint({ USER: { subs: { [FILES_ALL]: NEW_F } } }),
+    allProbes(),
+    allProbes(),
+  ),
+  true,
+  "seed 105327 shape is excused",
+);
 assert.equal(
   isLegacyPreloadRaceRefreshError(preloadErr({ hint: { rule: ["sf", "view"], error: { type: "OVERLOAD_NOT_FOUND" } } }), {
     subs: { [FILES_FIELDS]: NEW_F },

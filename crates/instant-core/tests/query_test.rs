@@ -306,6 +306,92 @@ async fn refresh_query_drops_only_link_idless_root_matches() {
         .any(|e| e.eid == ghost_user));
 }
 
+/// A child form's where joins its link pattern without the id attr
+/// (instaql.clj form->child-forms + where-query), so a linked child with no
+/// `id` triple matches a value / link leaf (core fuzz seed 128235), while a
+/// leaf legacy anchors on the child's own id triple (`$isNull` on it) can't.
+#[tokio::test]
+async fn nested_where_matches_idless_children_like_legacy() {
+    let pool = pool().await;
+    let fx = fixture(&pool).await;
+    let attrs = attrs_of(&pool, fx.app).await;
+    let id = |etype: &str, label: &str| attrs.by_fwd_name(etype, label).unwrap().id;
+    let (tag, ghost) = (Uuid::new_v4(), Uuid::new_v4());
+    transact_json(
+        &pool,
+        fx.app,
+        json!([
+            ["add-triple", tag, id("tags", "id"), tag],
+            ["add-triple", tag, id("tags", "name"), "news"],
+            [
+                "add-triple",
+                ghost,
+                id("posts", "author"),
+                fx.users["alice"]
+            ],
+            ["add-triple", ghost, id("posts", "tags"), tag]
+        ]),
+    )
+    .await
+    .unwrap();
+    let children = |res: &instant_core::instaql::QueryResult| -> Vec<Uuid> {
+        res.forms[0]
+            .entities
+            .iter()
+            .flat_map(|e| e.children.iter())
+            .flat_map(|c| c.entities.iter().map(|n| n.eid))
+            .collect()
+    };
+    let res = run_query(
+        &pool,
+        fx.app,
+        json!({"users": {
+            "$": {"where": {"handle": "alice"}},
+            "posts": {"$": {"where": {"tags.name": "news"}}}
+        }}),
+    )
+    .await;
+    assert_eq!(children(&res), vec![ghost]);
+    let res = run_query(
+        &pool,
+        fx.app,
+        json!({"users": {
+            "$": {"where": {"handle": "alice"}},
+            "posts": {"$": {"where": {"tags": {"$isNull": false}}}}
+        }}),
+    )
+    .await;
+    assert_eq!(children(&res), Vec::<Uuid>::new());
+}
+
+/// `{}` passes legacy's where spec and becomes the value `{nil nil}`
+/// (instaql.clj ->where-cond-attr-pats): a typed attr refuses it like any
+/// other object (core fuzz seeds 128294 / 128282 / ...), an untyped one
+/// compares it as the jsonb `{"":null}`.
+#[tokio::test]
+async fn empty_where_args_map_is_the_value_nil_nil() {
+    let pool = pool().await;
+    let fx = fixture(&pool).await;
+    let err = run_query_err(
+        &pool,
+        fx.app,
+        json!({"users": {"$": {"where": {"age": {}}}}}),
+    )
+    .await;
+    assert_eq!(err.error_type, "validation-failed");
+    assert_eq!(
+        err.message,
+        "Validation failed for query: The data type of `users.age` is `number`, but the query got the value `{\"\":null}` of type `object`."
+    );
+    let res = run_query(
+        &pool,
+        fx.app,
+        json!({"users": {"$": {"where": {"nickname": {}}}}}),
+    )
+    .await;
+    assert!(res.forms[0].entities.is_empty());
+}
+
 #[tokio::test]
 async fn deep_where_through_links() {
     let pool = pool().await;

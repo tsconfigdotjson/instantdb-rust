@@ -1394,7 +1394,12 @@ export function isLegacyPreloadRaceRefreshError(err, sessionState) {
   const rule = err.hint?.rule;
   if (!Array.isArray(rule) || rule.length !== 2 || rule[1] !== "view") return false;
   if (err.hint?.error?.type !== "OVERLOAD_NOT_FOUND") return false;
-  return Object.keys(sessionState?.subs ?? {}).some((key) => {
+  // the queries held when the error arrived (a layer may stamp them as
+  // `heldKeys`), not only those still held at the checkpoint: an unsubscribe
+  // in between drops the very `fields` query the refresh failed on
+  // (storagefuzz seed 105327)
+  const keys = [...Object.keys(sessionState?.subs ?? {}), ...(err.heldKeys ?? [])];
+  return keys.some((key) => {
     try {
       return queryHasFieldsOn(JSON.parse(key), rule[0]);
     } catch {

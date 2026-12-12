@@ -1024,6 +1024,13 @@ function buildScript() {
     regression: true,
     steps: [["deep-merge-triple", staleRetractId, attrs.labels.p3, { k2: null }]],
   });
+  // a retract of another value in between matches nothing on either server
+  // (nightly seed 128465 retracted `1` and `[1,2]` before the stale value)
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [["retract-triple", staleRetractId, attrs.labels.p3, [1, 2]]],
+  });
   script.push({
     kind: "tx",
     regression: true,
@@ -1043,6 +1050,47 @@ function buildScript() {
     kind: "tx",
     regression: true,
     steps: [["delete-entity", staleRetractId, NS]],
+  });
+  // Fixed regression from nightly seed 128235: an item with no `id` triple
+  // (link steps alone made it; the seed's item lost its id to a delete and
+  // was linked again) under a nested where on another link. Legacy's child
+  // where patterns join the link pattern without the id attr, so it
+  // matches; a `$isNull` leaf, which legacy anchors on the item's own id
+  // triple, must not. Then delete all three so the final reads agree.
+  const idlessOwner = mk();
+  const idlessTag = mk();
+  const idlessItem = mk();
+  const idlessLabel = `idless-${seed}`;
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["add-triple", idlessOwner, attrs.ownerId, idlessOwner],
+      ["add-triple", idlessOwner, attrs.ownerName, idlessLabel],
+      ["add-triple", idlessTag, attrs.tagId, idlessTag],
+      ["add-triple", idlessTag, attrs.tagLabel, idlessLabel],
+      ["add-triple", idlessItem, attrs.owner, idlessOwner],
+      ["add-triple", idlessItem, attrs.tags, idlessTag],
+    ],
+  });
+  script.push({
+    kind: "query",
+    regression: true,
+    q: { [OWNER]: { $: { where: { id: idlessOwner } }, items: { $: { where: { "tags.label": idlessLabel } } } } },
+  });
+  script.push({
+    kind: "query",
+    regression: true,
+    q: { [OWNER]: { $: { where: { id: idlessOwner } }, items: { $: { where: { tags: { $isNull: false } } } } } },
+  });
+  script.push({
+    kind: "tx",
+    regression: true,
+    steps: [
+      ["delete-entity", idlessItem, NS],
+      ["delete-entity", idlessOwner, OWNER],
+      ["delete-entity", idlessTag, TAG],
+    ],
   });
   // final full queries on every namespace, both directions of every link
   script.push({ kind: "query", q: { [TAG]: { fuzzes: {} } } });
@@ -1535,6 +1583,10 @@ const idAttrIds = new Set(
     .filter(([o, a]) => o === "add-attr" && a["forward-identity"]?.[2] === "id")
     .map(([, a]) => a.id),
 );
+// link attrs: a link step also writes its target's reverse side
+const refAttrIds = new Set(
+  script[0].steps.filter(([o, a]) => o === "add-attr" && a["value-type"] === "ref").map(([, a]) => a.id),
+);
 const knownStepEntity = (e) =>
   Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
 function mixedLookupCreateDelete(op) {
@@ -1554,9 +1606,20 @@ function mixedLookupCreateDelete(op) {
   const entities = new Set([target]);
   let hasUnrelatedWrite = false;
   const unknownLookups = [];
-  for (const [kind, e] of op.steps) {
+  for (const step of op.steps) {
+    const [kind, e] = step;
     if (kind === "rule-params") continue;
     if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
+    // a link step's target (`fuzz.tags -> [tag.label, "green"]`, nightly
+    // seed 130445 tx 273): its reverse link changed too, so the rollback
+    // leaves it different as well. Resolved like an entity-position
+    // lookup; an unresolved one masks nothing.
+    const v = step[3];
+    if (["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) && refAttrIds.has(step[2]) && v != null) {
+      const linked = knownStepEntity(v);
+      if (linked) entities.add(linked);
+      else if (Array.isArray(v)) unknownLookups.push(v);
+    }
     const entity = knownStepEntity(e);
     if (!entity) {
       // A non-id lookup step names no entity statically. Seed 31299 mixes
@@ -1805,6 +1868,9 @@ const EXCEPTIONS = [
 const exceptionHits = {};
 const exceptionSlots = {};
 const rolledBackEntities = new Set();
+// attr id -> entities (canon) a rolled-back tx wrote that attr on, by
+// direct id or `id`-attr lookup (see rolledBackWindowShift)
+const rolledBackWrites = new Map();
 // A mixed lookup rollback tx's non-id lookup targets, kept only where both
 // servers resolved the same lookup to the same entity before the tx.
 function resolvedLookupTargets(slot) {
@@ -1832,6 +1898,14 @@ const allowedByException = (l, r) => {
     exceptionHits[ex.name] = (exceptionHits[ex.name] ?? 0) + 1;
     (exceptionSlots[ex.name] ??= []).push(l.i);
     if (ex.record) for (const e of ex.record(op, l.i)) rolledBackEntities.add(canon(e));
+    if (ex.record) {
+      for (const [kind, e, a] of op.steps) {
+        const entity = knownStepEntity(e);
+        if (!["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) || typeof a !== "string" || !entity) continue;
+        if (!rolledBackWrites.has(a)) rolledBackWrites.set(a, new Set());
+        rolledBackWrites.get(a).add(canon(entity));
+      }
+    }
   }
   return ex;
 };
@@ -2041,6 +2115,10 @@ function staleRetractExpectation(slot, e, a) {
   const post = []; // deep-merge patches after the latest retract, chronological
   let retractValue;
   let originPatches = null;
+  // retracts of another value between the origin and the latest retract
+  // (seed 128465: `1` and `[1,2]` before the `{"k":1}` retract): they match
+  // nothing on either server as long as none is the merged value
+  const otherRetracts = [];
   for (let i = slot - 1; i >= 0; i--) {
     const tx = script[i];
     if (tx?.kind !== "tx" || !committedTx(i)) continue;
@@ -2070,7 +2148,7 @@ function staleRetractExpectation(slot, e, a) {
       }
       return null;
     }
-    if (retracts.some((w) => canon(w.value) !== canon(retractValue))) return null;
+    otherRetracts.push(...retracts.filter((w) => canon(w.value) !== canon(retractValue)).map((w) => w.value));
     if (deep.length) {
       originPatches = deep.map((w) => w.value);
       break;
@@ -2079,6 +2157,7 @@ function staleRetractExpectation(slot, e, a) {
   }
   if (retractValue === undefined || !originPatches) return null;
   const merged = legacyDeepMerges(retractValue, originPatches);
+  if (otherRetracts.some((v) => canon(v) === canon(merged))) return null;
   const legacyValue = legacyDeepMerges(merged, post);
   // Rust's canonical retract removes the triple only when the merge left the
   // retracted value unchanged; otherwise both servers keep the merged value.
@@ -2178,6 +2257,119 @@ const maskRolledBack = (entry) => {
   return entry;
 };
 
+// A window read (a page walk, or a query with limit / first / last /
+// offset) ordered or filtered by an attr a rolled-back mixed lookup tx
+// wrote: the rolled-back entity sorts (or matches) by its old value on
+// legacy and its new one here, so the window itself moves and other
+// entities enter or leave it. maskRolledBack can't see that: the entity
+// that moved in is not one the tx wrote. Nightly seed 129233: slot 56 set
+// #26.tbool true, legacy rolled it back, and the `tbool desc` top 3 took
+// #21 on legacy, #26 here. Seed 130445: tx 273 set #24.tdate to 2024-01-01,
+// so `where tdate < 2024-06-15, offset 1` held #22 here and nothing on
+// legacy. The root cause is legacy's rollback of a valid tx (docs/PARITY.md,
+// lookup-created-entity-deleted-with-other-writes); this server's reads
+// agree with its own committed state. Every condition must hold:
+//   - the read is a window (page walk, or limit / first / last / offset)
+//     on one namespace, with no error on either side;
+//   - movers: the entities a rolled-back tx wrote (by direct id or id
+//     lookup) one of the read's order / where attrs on; at least one;
+//   - page by page: the same page count, the same non-triple fields, and
+//     every entity both sides return (root or nested) has identical
+//     triples unless it is a recorded rolled-back entity;
+//   - root entities (those with the namespace's id attr) only one side
+//     holds, recorded ones not counted: at most |movers| per side per page
+//     (each mover enters or leaves the window once, pushing one row out or
+//     in);
+//   - the same number of roots on both sides, and then the same page flags,
+//     unless a mover's attr is in the where (only a filter changes how many
+//     rows match; that window may run out first).
+function rolledBackWindowShift(l, r) {
+  const op = script[l?.i];
+  if (!rolledBackEntities.size || l?.i !== r?.i || l.error || r.error) return false;
+  let ns;
+  let orderLabel;
+  let where;
+  if (op?.kind === "paginate") {
+    ns = op.ns;
+    orderLabel = op.key;
+    where = op.where;
+  } else if (op?.kind === "query") {
+    const keys = Object.keys(op.q ?? {});
+    if (keys.length !== 1) return false;
+    ns = keys[0];
+    const $ = op.q[ns]?.$ ?? {};
+    if (!["limit", "first", "last", "offset"].some((k) => $[k] !== undefined)) return false;
+    orderLabel = Object.keys($.order ?? {})[0];
+    where = $.where;
+  } else return false;
+  const attrOf = (label) => [...attrIdentity].find(([, [n, l2]]) => n === ns && l2 === label)?.[0];
+  const whereLabels = new Set();
+  for (const [k] of whereEntries(where ?? {})) {
+    if (k.startsWith("$") || k === "or" || k === "and") continue;
+    whereLabels.add(k.split(".")[0]);
+  }
+  const readLabels = new Set([orderLabel, ...whereLabels]);
+  // the movers: entities a rolled-back tx wrote one of the read's order /
+  // filter attrs on. Each can move in or out of the window by one position,
+  // so it bounds how many rows only one side may hold.
+  const movers = new Set();
+  for (const label of readLabels) for (const e of rolledBackWrites.get(attrOf(label)) ?? []) movers.add(e);
+  if (!movers.size) return false;
+  // only a mover on a filtered attr changes how many rows match; one that
+  // only reorders leaves every page the same size
+  const filterMoved = [...whereLabels].some((label) => rolledBackWrites.has(attrOf(label)));
+  const idAttr = attrOf("id");
+  if (!idAttr) return false;
+  const pages = (e) => (e.pages ? e.pages : e.result ? [{ result: e.result }] : null);
+  const lp = pages(comparable(l));
+  const rp = pages(comparable(r));
+  if (!lp || !rp || lp.length !== rp.length) return false;
+  const byEntity = (triples) => {
+    const m = new Map();
+    for (const t of triples ?? []) {
+      const k = canon(t[0]);
+      if (!m.has(k)) m.set(k, []);
+      m.get(k).push(canon(t));
+    }
+    for (const v of m.values()) v.sort();
+    return m;
+  };
+  const flags = (info) => (info ? Object.fromEntries(Object.entries(info).filter(([k]) => !k.endsWith("-cursor"))) : info);
+  const moved = movers.size;
+  let shifted = false;
+  for (let k = 0; k < lp.length; k++) {
+    const a = lp[k]?.result;
+    const b = rp[k]?.result;
+    if (!a || !b) return false;
+    const { triples: _ta, pageInfo: _pa, ...restA } = a;
+    const { triples: _tb, pageInfo: _pb, ...restB } = b;
+    if (canon(restA) !== canon(restB)) return false;
+    // nested link targets ride along with the window's roots: count only
+    // the read namespace's entities (those carrying its id attr), but every
+    // entity both sides return, root or nested, must match
+    const ea = byEntity(a.triples);
+    const eb = byEntity(b.triples);
+    for (const [e, ts] of ea) {
+      if (eb.has(e) && canon(ts) !== canon(eb.get(e)) && !rolledBackEntities.has(e)) return false;
+    }
+    // the window's size counts every root; the one-sided count leaves the
+    // recorded entities out (masked like everywhere else)
+    const roots = (triples) => new Set((triples ?? []).filter((t) => t[1] === idAttr).map((t) => canon(t[0])));
+    const ra = roots(a.triples);
+    const rb = roots(b.triples);
+    const onlyA = [...ra].filter((e) => !rb.has(e) && !rolledBackEntities.has(e)).length;
+    const onlyB = [...rb].filter((e) => !ra.has(e) && !rolledBackEntities.has(e)).length;
+    if (onlyA > moved || onlyB > moved) return false;
+    if (ra.size !== rb.size && !filterMoved) return false;
+    if (ra.size === rb.size && canon(flags(a.pageInfo)) !== canon(flags(b.pageInfo))) return false;
+    if (onlyA || onlyB) shifted = true;
+  }
+  if (!shifted) return false;
+  exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
+  console.log(`rolled-back mixed-lookup write moved the window of ${[...readLabels].join("/")} at slot ${l.i}; only its membership differs`);
+  return true;
+}
+
 let mismatches = 0;
 // Admin mirrors that run after a socket result the harness had to tolerate
 // are skipped for that seed: the legacy database state itself differs after
@@ -2213,6 +2405,10 @@ for (let i = 0; i < n; i++) {
     if (canon(comparable(maskRolledBack(l))) === canon(comparable(maskRolledBack(r)))) {
       exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
       console.log(`ignoring rolled-back mixed-lookup writes at slot ${i}; only their entities differ`);
+      adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
+      continue;
+    }
+    if (rolledBackWindowShift(l, r)) {
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
       continue;
     }
