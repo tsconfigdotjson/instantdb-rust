@@ -471,6 +471,10 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
     ["str raw duplicate keys", { str: raw('{"a":1,"a":2}') }],
     ["date $in bad string and big integer", { date: { $in: ["2024-06-15T10:00:00 PST", raw("100000000000000000000")] } }],
     ["date $in year -1", { date: { $in: ["-000001-01-01T00:00:00.000Z", "1970-01-01T00:00:00Z"] } }],
+    // nightly seed 130199: a typed `$in` names the element legacy's hash
+    // set iterates first, a BigInteger past the long range hashing as
+    // BigInteger.hashCode (Long.MAX comes first here)
+    ["bool $in big integer and long max", { bool: { $in: [raw("-9223372036854775809"), raw("9223372036854775807")] } }],
   ]) {
     q(`where ${label}`, where);
     aq(`admin where ${label}`, where);
