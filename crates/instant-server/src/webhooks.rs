@@ -2105,4 +2105,127 @@ mod tests {
         assert_eq!(records[0]["before"], json!({"id": eid, "rank": 11}));
         assert_eq!(records[0]["after"], json!({"id": eid, "rank": 12}));
     }
+
+    /// An active webhook over `id_attr_ids` with `actions`, inserted directly.
+    async fn insert_hook(
+        state: &AppState,
+        app_id: Uuid,
+        id_attr_ids: &[Uuid],
+        actions: &[&str],
+    ) -> Uuid {
+        let webhook_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO webhooks (id, app_id, topics, id_attr_ids, actions, status, sink)
+             VALUES ($1, $2, $3, $4, $5::webhook_action[], 'active', $6)",
+        )
+        .bind(webhook_id)
+        .bind(app_id)
+        .bind(topics_of(id_attr_ids))
+        .bind(id_attr_ids.to_vec())
+        .bind(actions.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        .bind(json!({"url": format!("https://example.com/hook/{webhook_id}")}))
+        .execute(&state.pool)
+        .await
+        .expect("insert webhook");
+        invalidate_cache(state, app_id);
+        webhook_id
+    }
+
+    /// fuzz-webhooks create-cascade-child (nightly run 48919476557, seed
+    /// 103775): creating a child whose cardinality-one `owner` ref (on-delete
+    /// cascade) points at an existing parent is a `create` of the child for
+    /// every webhook watching the child's namespace with `create`, and nothing
+    /// for the parent, which only gains a reverse ref. That is legacy's
+    /// `webhook-matches?` signal (an inserted id-attr triple); the seed's
+    /// mismatch was legacy's event rows landing after the layer's quiet
+    /// window, which the layer's sentinel barrier now waits out.
+    #[tokio::test]
+    async fn creating_a_cascade_child_queues_only_the_child_create() {
+        use crate::test_support as ts;
+        let state = ts::bootstrapped_state().await;
+        let app_id = ts::mk_app(&state.pool).await;
+        let [parent_id, parent_name, child_id, child_title, child_owner] =
+            std::array::from_fn(|_| Uuid::new_v4());
+        let blob = |id: Uuid, ns: &str, label: &str, unique: bool| {
+            json!(["add-attr", {"id": id, "forward-identity": [Uuid::new_v4(), ns, label],
+              "value-type": "blob", "cardinality": "one", "unique?": unique, "index?": unique}])
+        };
+        ts::transact(
+            &state,
+            app_id,
+            json!([
+                blob(parent_id, "parents", "id", true),
+                blob(parent_name, "parents", "name", false),
+                blob(child_id, "children", "id", true),
+                blob(child_title, "children", "title", false),
+                ["add-attr", {"id": child_owner,
+                  "forward-identity": [Uuid::new_v4(), "children", "owner"],
+                  "reverse-identity": [Uuid::new_v4(), "parents", "owned"],
+                  "value-type": "ref", "cardinality": "one", "unique?": false, "index?": false,
+                  "on-delete": "cascade"}]
+            ]),
+        )
+        .await;
+        let parent = Uuid::new_v4();
+        ts::transact(
+            &state,
+            app_id,
+            json!([
+                ["add-triple", parent, parent_id, parent],
+                ["add-triple", parent, parent_name, "p1"]
+            ]),
+        )
+        .await;
+        let child_create = insert_hook(&state, app_id, &[child_id], &["create"]).await;
+        let both_create = insert_hook(&state, app_id, &[parent_id, child_id], &["create"]).await;
+        let parent_all = insert_hook(
+            &state,
+            app_id,
+            &[parent_id],
+            &["create", "update", "delete"],
+        )
+        .await;
+        let child = Uuid::new_v4();
+        let tx_id = ts::transact(
+            &state,
+            app_id,
+            json!([
+                ["add-triple", child, child_id, child],
+                ["add-triple", child, child_title, "b5-cascade"],
+                ["add-triple", child, child_owner, parent]
+            ]),
+        )
+        .await;
+        let isn = Isn::of_tx(tx_id);
+        for hook in [child_create, both_create] {
+            assert!(
+                get_event(&state, app_id, hook, isn)
+                    .await
+                    .expect("event")
+                    .is_some(),
+                "a create webhook on the child's namespace queued the child's create"
+            );
+            let webhook = get_by_id(&state, app_id, hook).await.expect("webhook");
+            let records = payload_records(&state, app_id, &webhook, isn)
+                .await
+                .expect("payload")
+                .expect("history row");
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["namespace"], "children");
+            assert_eq!(records[0]["action"], "create");
+            assert_eq!(records[0]["id"], json!(child));
+            assert_eq!(records[0]["before"], Value::Null);
+            assert_eq!(
+                records[0]["after"],
+                json!({"id": child, "title": "b5-cascade"})
+            );
+        }
+        assert!(
+            get_event(&state, app_id, parent_all, isn)
+                .await
+                .expect("event")
+                .is_none(),
+            "the parent only gained a reverse ref: no parent event"
+        );
+    }
 }

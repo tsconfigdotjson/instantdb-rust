@@ -203,6 +203,8 @@ echo "== differential per-subscription checkpoint excuse self-test =="
 node checkpoint-subs.test.mjs
 echo "== differential mixed fixed-id hash self-test =="
 node id-hash.test.mjs
+echo "== differential webhook event barrier self-test =="
+node webhook-barrier.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 

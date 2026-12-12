@@ -28,10 +28,22 @@
 // timestamps are compared because event status / attempts are delivery
 // concerns already covered by scripts/webhooks-test.mjs.
 //
+// Attribution barrier: legacy answers `transact-ok` as soon as its WAL reader
+// sees the record, and writes the `webhook_events` rows later from the
+// invalidator's single-threaded save-history queue (in WAL order). A quiet
+// window alone cannot tell "no event" from "event still queued": nightly run
+// 48919476557 (seed 103775) saw legacy's create-cascade-child events arrive
+// after the 650ms window while this server had queued them in-transaction.
+// So after every step both servers get a sentinel transaction on a namespace
+// only a dedicated barrier webhook watches, and the layer waits for that
+// hook's new event (lib.mjs awaitWebhookBarrier) before reading the step's
+// deltas with the usual quiet window. A barrier that never fires fails the
+// run; the barrier hook's own events are never compared.
+//
 // Usage: node fuzz-webhooks.mjs <app-id-legacy> <app-id-rust> <admin-token> [seed] [rounds]
 // Env: LEGACY_URL, RUST_URL
 
-import { canon, connect, makeIdFactory } from "./lib.mjs";
+import { awaitWebhookBarrier, canon, connect, makeIdFactory } from "./lib.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -49,6 +61,7 @@ const SERVERS = {
 const ALL_ACTIONS = ["create", "update", "delete"];
 const EVENT_SETTLE_MS = 650;
 const EVENT_MAX_WAIT_MS = 6000;
+const BARRIER_MAX_WAIT_MS = 20000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -371,7 +384,19 @@ function buildPlan() {
     }
   }
 
-  return { A, B, C, N, byLabel, schema, seedSteps, warmupId: aIds[4], hooks, script };
+  // The barrier namespace's ids come last so every id above stays what it was
+  // before the barrier existed.
+  const S = `whS_${seed}`;
+  byLabel[S] = { id: mk() };
+  schema.push(attr(byLabel[S].id, S, "id", { "unique?": true, "index?": true }));
+  const barrierHook = {
+    namespaces: [S],
+    actions: ["create"],
+    url: `https://example.com/webhooks/${seed}/barrier`,
+    name: "barrier",
+  };
+
+  return { A, B, C, N, S, byLabel, schema, seedSteps, warmupId: aIds[4], hooks, barrierHook, script };
 }
 
 async function call(server, method, path, { body, token = adminToken } = {}) {
@@ -520,7 +545,20 @@ async function setupServer(server, plan) {
   await sendTx(conn, { name: "seed-data", steps: plan.seedSteps });
   const hooks = [];
   for (const spec of plan.hooks) hooks.push({ ...spec, id: await createHook(server, spec) });
-  return { conn, hooks };
+  const barrierHookId = await createHook(server, plan.barrierHook);
+  return { conn, hooks, barrierHookId, barrierSeen: new Set() };
+}
+
+// Sentinel transaction + wait for the barrier hook's event: once it is listed,
+// every earlier transaction's webhook events are too (see the header).
+async function barrier(server, side, plan, label) {
+  const eid = crypto.randomUUID();
+  await sendTx(side.conn, { name: `barrier after ${label}`, steps: [["add-triple", eid, plan.byLabel[plan.S].id, eid]] });
+  return awaitWebhookBarrier(
+    async () => (await listEvents(server, side.barrierHookId)).map((e) => e.isn),
+    side.barrierSeen,
+    { maxMs: BARRIER_MAX_WAIT_MS, label: `${server.url} barrier after ${label}` },
+  );
 }
 
 async function main() {
@@ -565,20 +603,29 @@ async function main() {
   }
   // Drain anything still in flight before taking the baseline, so a delayed
   // warm-up record cannot be attributed to the first real transaction.
+  await Promise.all([barrier(SERVERS.legacy, legacy, plan, "warm-up"), barrier(SERVERS.rust, rust, plan, "warm-up")]);
   await Promise.all([
     waitDeltas(SERVERS.legacy, legacy.hooks, seenLegacy, { quietMs: EVENT_SETTLE_MS }),
     waitDeltas(SERVERS.rust, rust.hooks, seenRust, { quietMs: EVENT_SETTLE_MS }),
   ]);
 
   let checked = 0;
+  let legacyBarrierMaxMs = 0;
+  let legacyPastWindow = 0;
   for (const tx of plan.script) {
     await Promise.all([sendTx(legacy.conn, tx), sendTx(rust.conn, tx)]);
+    const [legacyBarrierMs] = await Promise.all([
+      barrier(SERVERS.legacy, legacy, plan, tx.name),
+      barrier(SERVERS.rust, rust, plan, tx.name),
+    ]);
+    legacyBarrierMaxMs = Math.max(legacyBarrierMaxMs, legacyBarrierMs);
+    if (legacyBarrierMs >= EVENT_SETTLE_MS) legacyPastWindow++;
     const [legacyDelta, rustDelta] = await Promise.all([
       waitDeltas(SERVERS.legacy, legacy.hooks, seenLegacy),
       waitDeltas(SERVERS.rust, rust.hooks, seenRust),
     ]);
     if (canon(legacyDelta) !== canon(rustDelta)) {
-      console.error(`webhook event mismatch at ${tx.name}\nsteps: ${JSON.stringify(tx.steps)}`);
+      console.error(`webhook event mismatch at ${tx.name} (legacy barrier waited ${legacyBarrierMs}ms)\nsteps: ${JSON.stringify(tx.steps)}`);
       console.error(`legacy: ${JSON.stringify(legacyDelta)}`);
       console.error(`rust:   ${JSON.stringify(rustDelta)}`);
       throw new Error(`webhook event production mismatch at ${tx.name}`);
@@ -590,7 +637,8 @@ async function main() {
   rust.conn.close();
   console.log(
     `fuzz-webhooks PASSED: seed=${seed} transactions=${checked} hooks=${plan.hooks.length} ` +
-      `actions=${JSON.stringify(plan.hooks.map((h) => h.actions))} (${Math.round((Date.now() - started) / 1000)}s)`,
+      `actions=${JSON.stringify(plan.hooks.map((h) => h.actions))} legacy-barrier-max=${legacyBarrierMaxMs}ms ` +
+      `legacy-barriers-past-${EVENT_SETTLE_MS}ms=${legacyPastWindow} (${Math.round((Date.now() - started) / 1000)}s)`,
   );
 }
 

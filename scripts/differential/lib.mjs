@@ -537,6 +537,33 @@ export async function settle(conns, quietMs = 700, maxMs = 15000) {
   }
 }
 
+// Webhook event barrier (fuzz-webhooks, nightly seed 103775). Legacy answers
+// `transact-ok` as soon as its WAL reader sees the record (wal.clj
+// deliver-isn); the `webhook_events` rows are written later, by the
+// invalidator's single-threaded save-history queue, in WAL order. After a
+// sentinel transaction that only a dedicated barrier webhook matches, this
+// waits until that hook lists one event ISN not yet in `seen`: every earlier
+// transaction's events are committed by then. It records the ISN in `seen`
+// and returns how long the wait took. More than one new ISN means a barrier
+// event was attributed to the wrong transaction, which is an error.
+export async function awaitWebhookBarrier(listIsns, seen, { maxMs = 20000, pollMs = 40, label = "barrier" } = {}) {
+  const started = Date.now();
+  for (;;) {
+    const fresh = [...new Set(await listIsns())].filter((isn) => !seen.has(isn));
+    if (fresh.length > 1) {
+      throw new Error(`${label}: ${fresh.length} new barrier events for one sentinel transaction`);
+    }
+    if (fresh.length === 1) {
+      seen.add(fresh[0]);
+      return Date.now() - started;
+    }
+    if (Date.now() - started > maxMs) {
+      throw new Error(`${label}: no barrier webhook event within ${maxMs}ms of the sentinel transaction`);
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // client-visible projection + volatile-value normalization
 
