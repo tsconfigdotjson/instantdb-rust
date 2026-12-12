@@ -932,8 +932,10 @@ async function runOn(serverName, plan) {
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, label: op.label, ...(r.error ? { error: r.error } : { result: r.result }) });
       // A query some session subscribes to can be answered from legacy's
       // shared datalog cache: keep a cache-bypassing answer beside it (not
-      // compared itself) for sameInstantDateCache.
-      const key = canon(normalize(op.q));
+      // compared itself) for sameInstantDateCache. Keyed like the held
+      // queries (subKey): normalize() would fold its epoch-ms values to
+      // "<ts>" and match a subscription on a different instant.
+      const key = subKey(op.q);
       if (!r.error && SESSIONS.some((s) => subQ[s].has(key))) {
         const f = await oneShot(op.session, variant(op.q));
         freshQueries[i] = f.error ? { error: f.error } : f.result;
