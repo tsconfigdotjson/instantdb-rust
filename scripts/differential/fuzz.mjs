@@ -1583,6 +1583,10 @@ const idAttrIds = new Set(
     .filter(([o, a]) => o === "add-attr" && a["forward-identity"]?.[2] === "id")
     .map(([, a]) => a.id),
 );
+// link attrs: a link step also writes its target's reverse side
+const refAttrIds = new Set(
+  script[0].steps.filter(([o, a]) => o === "add-attr" && a["value-type"] === "ref").map(([, a]) => a.id),
+);
 const knownStepEntity = (e) =>
   Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
 function mixedLookupCreateDelete(op) {
@@ -1602,9 +1606,20 @@ function mixedLookupCreateDelete(op) {
   const entities = new Set([target]);
   let hasUnrelatedWrite = false;
   const unknownLookups = [];
-  for (const [kind, e] of op.steps) {
+  for (const step of op.steps) {
+    const [kind, e] = step;
     if (kind === "rule-params") continue;
     if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
+    // a link step's target (`fuzz.tags -> [tag.label, "green"]`, nightly
+    // seed 130445 tx 273): its reverse link changed too, so the rollback
+    // leaves it different as well. Resolved like an entity-position
+    // lookup; an unresolved one masks nothing.
+    const v = step[3];
+    if (["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) && refAttrIds.has(step[2]) && v != null) {
+      const linked = knownStepEntity(v);
+      if (linked) entities.add(linked);
+      else if (Array.isArray(v)) unknownLookups.push(v);
+    }
     const entity = knownStepEntity(e);
     if (!entity) {
       // A non-id lookup step names no entity statically. Seed 31299 mixes
@@ -2239,23 +2254,29 @@ const maskRolledBack = (entry) => {
 };
 
 // A window read (a page walk, or a query with limit / first / last /
-// offset) ordered by an attr a rolled-back mixed lookup tx wrote: the
-// rolled-back entity sorts at its old value on legacy and its new one here,
-// so the window itself moves and other entities enter or leave it (nightly
-// seed 129233: slot 56 set #26.tbool true, legacy rolled it back, and the
-// `tbool desc` top 3 took #21 on legacy, #26 here). maskRolledBack can't
-// see that: the entity that moved in is not one the tx wrote. Allowed only
-// when, page by page, both sides hold the same number of entities, every
-// entity both return has identical triples, and the page flags match;
-// only which entities fill the window (and so its cursors) may differ.
+// offset) ordered or filtered by an attr a rolled-back mixed lookup tx
+// wrote: the rolled-back entity sorts (or matches) by its old value on
+// legacy and its new one here, so the window itself moves and other
+// entities enter or leave it. maskRolledBack can't see that: the entity
+// that moved in is not one the tx wrote. Nightly seed 129233: slot 56 set
+// #26.tbool true, legacy rolled it back, and the `tbool desc` top 3 took
+// #21 on legacy, #26 here. Seed 130445: tx 273 set #24.tdate to 2024-01-01,
+// so `where tdate < 2024-06-15, offset 1` held #22 here and nothing on
+// legacy. Allowed only when, page by page, every entity both sides return
+// has identical triples, and each side holds at most as many root entities
+// the other lacks as there are rolled-back entities (each one moving can
+// push at most one row in or out). With the same number of roots the page
+// flags must match too; with a different number one window ran out first.
 function rolledBackWindowShift(l, r) {
   const op = script[l?.i];
   if (!rolledBackEntities.size || l?.i !== r?.i || l.error || r.error) return false;
   let ns;
   let orderLabel;
+  let where;
   if (op?.kind === "paginate") {
     ns = op.ns;
     orderLabel = op.key;
+    where = op.where;
   } else if (op?.kind === "query") {
     const keys = Object.keys(op.q ?? {});
     if (keys.length !== 1) return false;
@@ -2263,10 +2284,16 @@ function rolledBackWindowShift(l, r) {
     const $ = op.q[ns]?.$ ?? {};
     if (!["limit", "first", "last", "offset"].some((k) => $[k] !== undefined)) return false;
     orderLabel = Object.keys($.order ?? {})[0];
+    where = $.where;
   } else return false;
-  const orderAttr = [...attrIdentity].find(([, [n, label]]) => n === ns && label === orderLabel)?.[0];
-  if (!orderAttr || !rolledBackAttrs.has(orderAttr)) return false;
-  const idAttr = [...attrIdentity].find(([, [n, label]]) => n === ns && label === "id")?.[0];
+  const attrOf = (label) => [...attrIdentity].find(([, [n, l2]]) => n === ns && l2 === label)?.[0];
+  const readLabels = new Set([orderLabel]);
+  for (const [k] of whereEntries(where ?? {})) {
+    if (k.startsWith("$") || k === "or" || k === "and") continue;
+    readLabels.add(k.split(".")[0]);
+  }
+  if (![...readLabels].some((label) => rolledBackAttrs.has(attrOf(label)))) return false;
+  const idAttr = attrOf("id");
   if (!idAttr) return false;
   const pages = (e) => (e.pages ? e.pages : e.result ? [{ result: e.result }] : null);
   const lp = pages(comparable(l));
@@ -2283,11 +2310,12 @@ function rolledBackWindowShift(l, r) {
     return m;
   };
   const flags = (info) => (info ? Object.fromEntries(Object.entries(info).filter(([k]) => !k.endsWith("-cursor"))) : info);
+  const moved = rolledBackEntities.size;
   let shifted = false;
   for (let k = 0; k < lp.length; k++) {
     const a = lp[k]?.result;
     const b = rp[k]?.result;
-    if (!a || !b || canon(flags(a.pageInfo)) !== canon(flags(b.pageInfo))) return false;
+    if (!a || !b) return false;
     const { triples: _ta, pageInfo: _pa, ...restA } = a;
     const { triples: _tb, pageInfo: _pb, ...restB } = b;
     if (canon(restA) !== canon(restB)) return false;
@@ -2296,18 +2324,22 @@ function rolledBackWindowShift(l, r) {
     // entity both sides return, root or nested, must match
     const ea = byEntity(a.triples);
     const eb = byEntity(b.triples);
-    const roots = (triples) => new Set((triples ?? []).filter((t) => t[1] === idAttr).map((t) => canon(t[0])));
-    const ra = roots(a.triples);
-    const rb = roots(b.triples);
-    if (ra.size !== rb.size) return false;
     for (const [e, ts] of ea) {
       if (eb.has(e) && canon(ts) !== canon(eb.get(e)) && !rolledBackEntities.has(e)) return false;
     }
-    if ([...ra].some((e) => !rb.has(e))) shifted = true;
+    const roots = (triples) =>
+      new Set((triples ?? []).filter((t) => t[1] === idAttr && !rolledBackEntities.has(canon(t[0]))).map((t) => canon(t[0])));
+    const ra = roots(a.triples);
+    const rb = roots(b.triples);
+    const onlyA = [...ra].filter((e) => !rb.has(e)).length;
+    const onlyB = [...rb].filter((e) => !ra.has(e)).length;
+    if (onlyA > moved || onlyB > moved) return false;
+    if (ra.size === rb.size && canon(flags(a.pageInfo)) !== canon(flags(b.pageInfo))) return false;
+    if (onlyA || onlyB) shifted = true;
   }
   if (!shifted) return false;
   exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
-  console.log(`rolled-back mixed-lookup write moved the ${orderLabel}-ordered window at slot ${l.i}; only its membership differs`);
+  console.log(`rolled-back mixed-lookup write moved the window of ${[...readLabels].join("/")} at slot ${l.i}; only its membership differs`);
   return true;
 }
 

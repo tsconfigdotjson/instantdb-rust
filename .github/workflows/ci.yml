@@ -586,8 +586,11 @@ jobs:
           # (scheduled runs 48862159782 / 48919476557) are value-edge shapes
           # the fixed probes now cover too: raw duplicate-key objects, a
           # year -1 date `$in`, a BigInteger / Long.MAX typed `$in`, and a
-          # short stale legacy page.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235"
+          # short stale legacy page. 130445 130457 130463 (scheduled run
+          # 48948502537): a rolled-back mixed lookup tx's link target and a
+          # where-filtered window it moved, a raw duplicate-key date where,
+          # and a year -1 date `$in`.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation

@@ -828,6 +828,12 @@ async function runOn(serverName, plan) {
   const refreshErrors = Object.fromEntries(["ADMIN", "GUEST", "USER"].map((s) => [s, []]));
   const cursors = Object.fromEntries(["ADMIN", "GUEST", "USER"].map((s) => [s, conns[s].frames.length]));
   const held = Object.fromEntries(["ADMIN", "GUEST", "USER"].map((s) => [s, new Set()]));
+  // queries each session held at any point since the last snapshot: a
+  // refresh error is stamped with them (non-enumerable, never compared), so
+  // isLegacyPreloadRaceRefreshError still sees the `fields` subscription it
+  // failed on after a later unsubscribe dropped it (storagefuzz seed 105327:
+  // `user-files` removed at op 230, checkpoint at 231)
+  const heldSince = Object.fromEntries(["ADMIN", "GUEST", "USER"].map((s) => [s, new Set()]));
   let reregistered = 0;
 
   const fold = async () => {
@@ -844,7 +850,9 @@ async function runOn(serverName, plan) {
             if (subs[s].has(k)) subs[s].set(k, await projectSocketResult(comp["instaql-result"], comp["instaql-query"], files));
           }
         } else if (m.op === "error" && m["original-event"]?.op === "refresh") {
-          refreshErrors[s].push(errSocket(m));
+          const e = errSocket(m);
+          Object.defineProperty(e, "heldKeys", { value: [...new Set([...subs[s].keys(), ...heldSince[s]])], enumerable: false });
+          refreshErrors[s].push(e);
         }
       }
     }
@@ -858,6 +866,7 @@ async function runOn(serverName, plan) {
         subs: Object.fromEntries([...subs[s].entries()].sort(([a], [b]) => (a < b ? -1 : 1))),
         refreshErrors: refreshErrors[s].splice(0),
       };
+      heldSince[s] = new Set(subs[s].keys());
     }
     return out;
   };
@@ -913,6 +922,7 @@ async function runOn(serverName, plan) {
       if (r.op === "add-query-ok") {
         subs[session].set(key, await projectSocketResult(r.result, q, files));
         held[session].add(key);
+        heldSince[session].add(key);
         return { ok: r.op };
       }
       subs[session].delete(key);
