@@ -1868,8 +1868,9 @@ const EXCEPTIONS = [
 const exceptionHits = {};
 const exceptionSlots = {};
 const rolledBackEntities = new Set();
-// attrs the rolled-back txs wrote (see rolledBackWindowShift)
-const rolledBackAttrs = new Set();
+// attr id -> entities (canon) a rolled-back tx wrote that attr on, by
+// direct id or `id`-attr lookup (see rolledBackWindowShift)
+const rolledBackWrites = new Map();
 // A mixed lookup rollback tx's non-id lookup targets, kept only where both
 // servers resolved the same lookup to the same entity before the tx.
 function resolvedLookupTargets(slot) {
@@ -1898,8 +1899,11 @@ const allowedByException = (l, r) => {
     (exceptionSlots[ex.name] ??= []).push(l.i);
     if (ex.record) for (const e of ex.record(op, l.i)) rolledBackEntities.add(canon(e));
     if (ex.record) {
-      for (const [kind, , a] of op.steps) {
-        if (["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) && typeof a === "string") rolledBackAttrs.add(a);
+      for (const [kind, e, a] of op.steps) {
+        const entity = knownStepEntity(e);
+        if (!["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) || typeof a !== "string" || !entity) continue;
+        if (!rolledBackWrites.has(a)) rolledBackWrites.set(a, new Set());
+        rolledBackWrites.get(a).add(canon(entity));
       }
     }
   }
@@ -2262,11 +2266,23 @@ const maskRolledBack = (entry) => {
 // #26.tbool true, legacy rolled it back, and the `tbool desc` top 3 took
 // #21 on legacy, #26 here. Seed 130445: tx 273 set #24.tdate to 2024-01-01,
 // so `where tdate < 2024-06-15, offset 1` held #22 here and nothing on
-// legacy. Allowed only when, page by page, every entity both sides return
-// has identical triples, and each side holds at most as many root entities
-// the other lacks as there are rolled-back entities (each one moving can
-// push at most one row in or out). With the same number of roots the page
-// flags must match too; with a different number one window ran out first.
+// legacy. The root cause is legacy's rollback of a valid tx (docs/PARITY.md,
+// lookup-created-entity-deleted-with-other-writes); this server's reads
+// agree with its own committed state. Every condition must hold:
+//   - the read is a window (page walk, or limit / first / last / offset)
+//     on one namespace, with no error on either side;
+//   - movers: the entities a rolled-back tx wrote (by direct id or id
+//     lookup) one of the read's order / where attrs on; at least one;
+//   - page by page: the same page count, the same non-triple fields, and
+//     every entity both sides return (root or nested) has identical
+//     triples unless it is a recorded rolled-back entity;
+//   - root entities (those with the namespace's id attr, recorded ones
+//     excluded) only one side holds: at most |movers| per side per page
+//     (each mover enters or leaves the window once, pushing one row out or
+//     in);
+//   - the same number of roots on both sides, and then the same page flags,
+//     unless a mover's attr is in the where (only a filter changes how many
+//     rows match; that window may run out first).
 function rolledBackWindowShift(l, r) {
   const op = script[l?.i];
   if (!rolledBackEntities.size || l?.i !== r?.i || l.error || r.error) return false;
@@ -2287,12 +2303,21 @@ function rolledBackWindowShift(l, r) {
     where = $.where;
   } else return false;
   const attrOf = (label) => [...attrIdentity].find(([, [n, l2]]) => n === ns && l2 === label)?.[0];
-  const readLabels = new Set([orderLabel]);
+  const whereLabels = new Set();
   for (const [k] of whereEntries(where ?? {})) {
     if (k.startsWith("$") || k === "or" || k === "and") continue;
-    readLabels.add(k.split(".")[0]);
+    whereLabels.add(k.split(".")[0]);
   }
-  if (![...readLabels].some((label) => rolledBackAttrs.has(attrOf(label)))) return false;
+  const readLabels = new Set([orderLabel, ...whereLabels]);
+  // the movers: entities a rolled-back tx wrote one of the read's order /
+  // filter attrs on. Each can move in or out of the window by one position,
+  // so it bounds how many rows only one side may hold.
+  const movers = new Set();
+  for (const label of readLabels) for (const e of rolledBackWrites.get(attrOf(label)) ?? []) movers.add(e);
+  if (!movers.size) return false;
+  // only a mover on a filtered attr changes how many rows match; one that
+  // only reorders leaves every page the same size
+  const filterMoved = [...whereLabels].some((label) => rolledBackWrites.has(attrOf(label)));
   const idAttr = attrOf("id");
   if (!idAttr) return false;
   const pages = (e) => (e.pages ? e.pages : e.result ? [{ result: e.result }] : null);
@@ -2310,7 +2335,7 @@ function rolledBackWindowShift(l, r) {
     return m;
   };
   const flags = (info) => (info ? Object.fromEntries(Object.entries(info).filter(([k]) => !k.endsWith("-cursor"))) : info);
-  const moved = rolledBackEntities.size;
+  const moved = movers.size;
   let shifted = false;
   for (let k = 0; k < lp.length; k++) {
     const a = lp[k]?.result;
@@ -2334,6 +2359,7 @@ function rolledBackWindowShift(l, r) {
     const onlyA = [...ra].filter((e) => !rb.has(e)).length;
     const onlyB = [...rb].filter((e) => !ra.has(e)).length;
     if (onlyA > moved || onlyB > moved) return false;
+    if (ra.size !== rb.size && !filterMoved) return false;
     if (ra.size === rb.size && canon(flags(a.pageInfo)) !== canon(flags(b.pageInfo))) return false;
     if (onlyA || onlyB) shifted = true;
   }
