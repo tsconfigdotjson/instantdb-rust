@@ -17,9 +17,15 @@ KEEP="${KEEP:-0}"
 # LAYER_SHARDS="presence:1/3 race:2/3" overrides the shard for individual
 # layers, so one leg can spread expensive seeds of different layers apart (CI
 # uses this to keep every seeded leg near the same measured cost). With
-# RUNS_DIR set, every run the full script would make is appended to
-# $RUNS_DIR/planned and every run this invocation makes to $RUNS_DIR/ran;
-# legs.sh checks that the legs together made each planned run exactly once.
+# PINNED_RUNS="fuzz:130234=storagefuzz" moves single runs to a named leg:
+# the leg whose LEG matches makes that run (whatever its LAYERS / SHARD say)
+# and every other leg skips it, so one seed that costs several times its
+# layer's others can sit on a short leg instead of lengthening the leg its
+# shard picks. A pinned run still counts in its layer's shard order, so the
+# layer's other runs stay on the legs they were on. With RUNS_DIR set, every
+# run the full script would make is appended to $RUNS_DIR/planned and every
+# run this invocation makes to $RUNS_DIR/ran; legs.sh checks that the legs
+# together made each planned run exactly once.
 LAYERS="${LAYERS:-}"
 SHARD="${SHARD:-1/1}"
 SHARD_K="${SHARD%/*}"
@@ -37,6 +43,16 @@ for spec in $LAYER_SHARDS; do
     echo "LAYER_SHARDS entries must be <layer>:k/n with 1 <= k <= n, got: $spec"; exit 1
   fi
 done
+PINNED_RUNS="${PINNED_RUNS:-}"
+LEG="${LEG:-}"
+for spec in $PINNED_RUNS; do
+  if ! [[ "$spec" =~ ^[a-z]+(:[0-9]+)?=[A-Za-z0-9_-]+$ ]]; then
+    echo "PINNED_RUNS entries must be <layer>[:<seed>]=<leg>, got: $spec"; exit 1
+  fi
+done
+if [ -n "$PINNED_RUNS" ] && [ -z "$LEG" ]; then
+  echo "PINNED_RUNS needs LEG (this leg's name), or the pinned runs would run nowhere"; exit 1
+fi
 RUNS_DIR="${RUNS_DIR:-}"
 if [ -n "$RUNS_DIR" ]; then
   mkdir -p "$RUNS_DIR"
@@ -45,19 +61,26 @@ fi
 declare -A RUN_COUNT=()
 # want <layer>[:<seed>]: whether this invocation makes that run
 want() {
-  local base="${1%%:*}" i k="$SHARD_K" n="$SHARD_N" spec override
+  local base="${1%%:*}" i k="$SHARD_K" n="$SHARD_N" spec override pinned=""
   i="${RUN_COUNT[$base]:-0}"
   RUN_COUNT[$base]=$((i + 1))
   if [ -n "$RUNS_DIR" ]; then echo "$1" >> "$RUNS_DIR/planned"; fi
-  if [ -n "$LAYERS" ] && [[ " $LAYERS " != *" $base "* ]]; then return 1; fi
-  for spec in $LAYER_SHARDS; do
-    if [ "${spec%%:*}" = "$base" ]; then
-      override="${spec#*:}"
-      k="${override%/*}"
-      n="${override#*/}"
-    fi
+  for spec in $PINNED_RUNS; do
+    if [ "${spec%=*}" = "$1" ]; then pinned="${spec#*=}"; fi
   done
-  if [ $((i % n)) -ne $((k - 1)) ]; then return 1; fi
+  if [ -n "$pinned" ]; then
+    if [ "$pinned" != "$LEG" ]; then return 1; fi
+  else
+    if [ -n "$LAYERS" ] && [[ " $LAYERS " != *" $base "* ]]; then return 1; fi
+    for spec in $LAYER_SHARDS; do
+      if [ "${spec%%:*}" = "$base" ]; then
+        override="${spec#*:}"
+        k="${override%/*}"
+        n="${override#*/}"
+      fi
+    done
+    if [ $((i % n)) -ne $((k - 1)) ]; then return 1; fi
+  fi
   if [ -n "$RUNS_DIR" ]; then echo "$1" >> "$RUNS_DIR/ran"; fi
 }
 
@@ -167,12 +190,20 @@ for l in $SEED_ORDER; do
   fi
 done
 if [ -n "${FUZZ_SCHEMAPUSH_SEED_ROUNDS:-}" ]; then echo "schemapush per-seed rounds: $FUZZ_SCHEMAPUSH_SEED_ROUNDS"; fi
+for spec in $PINNED_RUNS; do
+  run="${spec%=*}"
+  echo "pinned: $run runs on the ${spec#*=} leg"
+  # a stale pin (its seed left the list) moves nothing: say so
+  if [[ "$run" == *:* ]] && [[ " ${PLAN_SEEDS[${run%%:*}]:-} " != *" ${run#*:} "* ]]; then
+    echo "  (warning: $run is not in the seed plan; the pin has no effect)"
+  fi
+done
 if [ -n "$RUNS_DIR" ]; then
   printf 'rotation\t%s\t%s\t%s\n' "${FUZZ_SEED_ROTATION:--}" "${FUZZ_FRESH_SEEDS:--}" "${FUZZ_EXTRA_SEEDS:--}" >> "$RUNS_DIR/seeds"
 fi
 # the knobs a run depends on besides its seeds (all of them non-secret)
 knobs() {
-  env | grep -E '^(FUZZ_|TX_CONFLICT_|LAYERS=|SHARD=|LAYER_SHARDS=|STRESS_TRIPLES=|VEDGE_)' | sort || true
+  env | grep -E '^(FUZZ_|TX_CONFLICT_|LAYERS=|SHARD=|LAYER_SHARDS=|PINNED_RUNS=|LEG=|STRESS_TRIPLES=|VEDGE_)' | sort || true
 }
 # every run this invocation made, in order, with its result
 RESULTS=()
@@ -504,7 +535,7 @@ done
 write_summary() {
   local entry run cmd
   {
-    echo "### differential leg: \`LAYERS=${LAYERS:-all} SHARD=$SHARD LAYER_SHARDS=${LAYER_SHARDS:-none}\`"
+    echo "### differential leg: \`LAYERS=${LAYERS:-all} SHARD=$SHARD LAYER_SHARDS=${LAYER_SHARDS:-none}${LEG:+ LEG=$LEG}${PINNED_RUNS:+ PINNED_RUNS=$PINNED_RUNS}\`"
     echo
     if [ -n "$FUZZ_FRESH_SEEDS" ]; then
       echo "Seed rotation **$FUZZ_SEED_ROTATION**, fresh seeds per layer: \`$FUZZ_FRESH_SEEDS\`${FUZZ_EXTRA_SEEDS:+, extra seeds: \`$FUZZ_EXTRA_SEEDS\`}"
@@ -547,10 +578,10 @@ if [ -n "$FAILED_LAYERS" ]; then
   exit 1
 fi
 
-if [ -n "$LAYERS" ] || [ "$SHARD" != "1/1" ] || [ -n "$LAYER_SHARDS" ]; then
+if [ -n "$LAYERS" ] || [ "$SHARD" != "1/1" ] || [ -n "$LAYER_SHARDS" ] || [ -n "$PINNED_RUNS" ]; then
   # a part of the harness covers part of the surface: CI checks the baseline
   # against the union of every leg's records (legs.sh)
-  echo "DIFFERENTIAL HARNESS PASSED (LAYERS=${LAYERS:-all} SHARD=$SHARD LAYER_SHARDS=${LAYER_SHARDS:-none}; coverage is checked across legs)"
+  echo "DIFFERENTIAL HARNESS PASSED (LAYERS=${LAYERS:-all} SHARD=$SHARD LAYER_SHARDS=${LAYER_SHARDS:-none}${PINNED_RUNS:+ LEG=$LEG PINNED_RUNS=$PINNED_RUNS}; coverage is checked across legs)"
   exit 0
 fi
 

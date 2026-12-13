@@ -387,7 +387,8 @@ jobs:
             # same routes dash.mjs replays, so they ride this leg too.
             layer_shards: storagefuzz:2/2
           # the CEL runtime-error seeds (celerrors, ~30s at PR depth) ride
-          # the shortest leg whole (layer_shards 1/1 overrides its 1/2)
+          # the shortest leg whole (layer_shards 1/1 overrides its 1/2), and
+          # so does the one ~280s core fuzz seed (PINNED_RUNS below)
           - leg: storagefuzz
             layers: storagefuzz celerrors
             shard: 1/2
@@ -530,6 +531,18 @@ jobs:
           LAYERS: ${{ matrix.layers }}
           SHARD: ${{ matrix.shard }}
           LAYER_SHARDS: ${{ matrix.layer_shards }}
+          # Single runs moved off the leg their shard picks (run.sh). Core
+          # fuzz seed 130234 is ~280s where every other core seed is ~25-40s
+          # (runs 48977913441 / 48954932162 / 48944203404: 276s / 277s /
+          # 287s, nearly all of it legacy's value-edge battery waiting out
+          # its 10s read barrier on probe 304). SHARD 3/7 put it on seeds-3,
+          # which then ran 12-13.4 minutes while the next leg took ~9 and
+          # set the differential wall time. The storagefuzz leg (~80s of
+          # harness work at PR depth, ~6.6 min nightly) takes it instead.
+          # The seed still counts in the fuzz shard order, so no other fuzz
+          # seed changes leg.
+          LEG: ${{ matrix.leg }}
+          PINNED_RUNS: "fuzz:130234=storagefuzz"
           RUNS_DIR: ${{ github.workspace }}/differential-leg/${{ matrix.leg }}
           COVERAGE_FILE: ${{ github.workspace }}/differential-leg/${{ matrix.leg }}/coverage.jsonl
           # Seeds. Every *_SEEDS list below is the layer's pinned regression

@@ -47,7 +47,11 @@ dash leg (three PR seeds, twelve nightly, three at a time with
 apps and orgs. The CEL runtime-error seeds (`celerrors`, ~30s at PR depth)
 ride the storagefuzz leg whole (`LAYER_SHARDS celerrors:1/1` overrides that
 leg's 1/2): one PR seed, eight nightly four at a time
-(`FUZZ_CELERRORS_JOBS`), and the storagefuzz leg is the shortest. The other
+(`FUZZ_CELERRORS_JOBS`), and the storagefuzz leg is the shortest. It also
+takes core fuzz seed 130234 (`PINNED_RUNS fuzz:130234=storagefuzz`): that
+seed is ~280s where every other core fuzz seed is ~25-40s (legacy's
+value-edge battery waits out its read barrier on one probe), and on its
+shard's leg (seeds-3) it made that leg ~4 minutes longer than any other. The other
 seven legs
 each carry one schema-evolution seed (~2 minutes at PR depth; the nightly's 12
 seeds spread over the same 7 shards, two at a time with `FUZZ_SCHEMA_JOBS`)
@@ -60,15 +64,19 @@ race/conflicts stay on the three legs without a presence seed:
 LAYERS="schema replay stress" ./run.sh   # only these layers
 LAYERS="fuzzschema fuzz presence" SHARD=2/7 LAYER_SHARDS="presence:2/4" ./run.sh
 LAYERS="fuzz presence race" SHARD=2/3 ./run.sh   # every 3rd seed of each, from the 2nd
+LEG=b PINNED_RUNS="fuzz:99=b" LAYERS="storagefuzz" ./run.sh   # storagefuzz plus fuzz seed 99
 ```
 
 A seeded layer makes one run per seed (`fuzz:42`, `fuzzschema:31`, `perms:7`, `race:1`, …) and
 an unseeded layer makes one run, which lands in shard 1. `SHARD` applies to
 every layer; a `LAYER_SHARDS` entry (`layer:k/n`, space separated) overrides
 it for that layer, so one leg can take, say, the first presence seed and the
-third conflicts seed. With `RUNS_DIR` set, a leg lists every run of the full
+third conflicts seed. A `PINNED_RUNS` entry (`<layer>[:<seed>]=<leg>`, space
+separated) moves one run to the leg whose `LEG` names it, whatever that leg's
+`LAYERS` / `SHARD` say, and every other leg skips it; the run still counts in
+its layer's shard order, so the layer's other runs keep their legs. With `RUNS_DIR` set, a leg lists every run of the full
 harness in `$RUNS_DIR/planned` and the runs it made in `$RUNS_DIR/ran`. A
-partial run (`LAYERS`, `SHARD` or `LAYER_SHARDS` set) skips the coverage
+partial run (`LAYERS`, `SHARD`, `LAYER_SHARDS` or `PINNED_RUNS` set) skips the coverage
 check. `differential-merge` (check name `differential vs legacy server`)
 then runs `legs.sh inventory`, which fails unless every planned run was made
 by exactly one leg. That catches a new layer that no leg lists. When every
@@ -112,7 +120,7 @@ inventory never sees a duplicate.
 `run.sh` prints the whole seed plan (rotation, every layer's seeds and rounds)
 before it boots anything. Each leg's job summary lists the runs it made, with
 their results, a local re-run command per run and the run's knobs (every
-`FUZZ_*` / `TX_CONFLICT_*` / `LAYERS` / `SHARD` / `LAYER_SHARDS` variable).
+`FUZZ_*` / `TX_CONFLICT_*` / `LAYERS` / `SHARD` / `LAYER_SHARDS` / `PINNED_RUNS` / `LEG` variable).
 The `differential vs legacy server` merge job's summary has the whole run's
 seed table, the failed runs and the commands that re-run them.
 
