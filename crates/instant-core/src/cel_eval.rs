@@ -282,6 +282,96 @@ const OVERLOADS: &[Overload] = &[
     ("timestamp", false, "_timestamp_from_string", &[S], Ts),
     ("timestamp", false, "_timestamp_from_number", &[I], Ts),
     ("timestamp", false, "timestamp_to_timestamp", &[Ts], Ts),
+    ("getFullYear", true, "timestamp_to_year", &[Ts], I),
+    (
+        "getFullYear",
+        true,
+        "timestamp_to_year_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getMonth", true, "timestamp_to_month", &[Ts], I),
+    ("getMonth", true, "timestamp_to_month_with_tz", &[Ts, S], I),
+    ("getDayOfYear", true, "timestamp_to_day_of_year", &[Ts], I),
+    (
+        "getDayOfYear",
+        true,
+        "timestamp_to_day_of_year_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getDayOfMonth", true, "timestamp_to_day_of_month", &[Ts], I),
+    (
+        "getDayOfMonth",
+        true,
+        "timestamp_to_day_of_month_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    (
+        "getDate",
+        true,
+        "timestamp_to_day_of_month_1_based",
+        &[Ts],
+        I,
+    ),
+    (
+        "getDate",
+        true,
+        "timestamp_to_day_of_month_1_based_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getDayOfWeek", true, "timestamp_to_day_of_week", &[Ts], I),
+    (
+        "getDayOfWeek",
+        true,
+        "timestamp_to_day_of_week_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getHours", true, "timestamp_to_hours", &[Ts], I),
+    ("getHours", true, "timestamp_to_hours_with_tz", &[Ts, S], I),
+    ("getHours", true, "duration_to_hours", &[Dur], I),
+    ("getMinutes", true, "timestamp_to_minutes", &[Ts], I),
+    (
+        "getMinutes",
+        true,
+        "timestamp_to_minutes_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getMinutes", true, "duration_to_minutes", &[Dur], I),
+    ("getSeconds", true, "timestamp_to_seconds", &[Ts], I),
+    (
+        "getSeconds",
+        true,
+        "timestamp_to_seconds_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    ("getSeconds", true, "duration_to_seconds", &[Dur], I),
+    (
+        "getMilliseconds",
+        true,
+        "timestamp_to_milliseconds",
+        &[Ts],
+        I,
+    ),
+    (
+        "getMilliseconds",
+        true,
+        "timestamp_to_milliseconds_with_tz",
+        &[Ts, S],
+        I,
+    ),
+    (
+        "getMilliseconds",
+        true,
+        "duration_to_milliseconds",
+        &[Dur],
+        I,
+    ),
     ("contains", true, "contains_string", &[S, S], B),
     ("endsWith", true, "ends_with_string", &[S, S], B),
     ("startsWith", true, "starts_with_string", &[S, S], B),
@@ -823,6 +913,10 @@ impl<'c> Evaluator<'c> {
                 },
                 _ => Err(self.no_overload(call)),
             },
+            // `ts.getHours(tz)` and the other accessors' time-zone forms
+            (f, true, [tz]) if is_accessor(f) && matches!(call.target, Target::Value(_)) => {
+                self.accessor_with_tz(call, tz)
+            }
             ("duration", false, [v]) => match v {
                 Value::Duration(d) => Ok(Value::Duration(*d)),
                 Value::String(s) => parse_duration(s)
@@ -1123,6 +1217,33 @@ impl<'c> Evaluator<'c> {
                 self.check_time_range(call, out)
             }
         }
+    }
+
+    /// A timestamp accessor with a time-zone argument (crate::cel_tz): the
+    /// field of the instant's local date-time in that zone.
+    fn accessor_with_tz(&self, call: &Call<'_, '_>, tz: &Value) -> Res {
+        let f = call.c.func_name.as_str();
+        let (Target::Value(Value::Timestamp(t)), Value::String(name)) = (&call.target, tz) else {
+            return Err(self.no_overload(call));
+        };
+        let zone = crate::cel_tz::cel_time_zone(name).map_err(|e| match e {
+            crate::cel_tz::ZoneError::BadFormat(m) => EvalFailure::at(call.e.id, BAD_FORMAT, m),
+            // cel-java's catch-all for a non-CEL exception in an overload
+            crate::cel_tz::ZoneError::Internal => {
+                let ov = crate::cel_tz::with_tz_overload(f).unwrap_or_default();
+                EvalFailure::at(
+                    call.e.id,
+                    INTERNAL_ERROR,
+                    format!(
+                        "Function '{ov}' failed with arg(s) '{}, {name}'",
+                        proto_text(&Value::Timestamp(*t))
+                    ),
+                )
+            }
+        })?;
+        crate::cel_tz::accessor_in_zone(f, t, &zone)
+            .map(Value::Int)
+            .ok_or_else(|| self.no_overload(call))
     }
 
     /// The overload id of a timestamp / duration arithmetic call.
@@ -1521,6 +1642,11 @@ fn java_double(d: f64) -> String {
 
 /// A protobuf `Timestamp` / `Duration` in text format (what cel-java's
 /// function-failure messages print).
+/// Whether `f` is a timestamp accessor (`getHours`, ...).
+fn is_accessor(f: &str) -> bool {
+    crate::cel_tz::with_tz_overload(f).is_some()
+}
+
 fn proto_text(v: &Value) -> String {
     let (secs, nanos) = match v {
         Value::Timestamp(t) => (t.timestamp(), t.timestamp_subsec_nanos() as i64),
@@ -1528,7 +1654,11 @@ fn proto_text(v: &Value) -> String {
         Value::Int(i) => return i.to_string(),
         other => return format!("{other:?}"),
     };
-    let mut out = format!("seconds: {secs}\n");
+    // protobuf text format leaves out a field at its default (zero)
+    let mut out = String::new();
+    if secs != 0 {
+        out.push_str(&format!("seconds: {secs}\n"));
+    }
     if nanos != 0 {
         out.push_str(&format!("nanos: {nanos}\n"));
     }
@@ -1895,6 +2025,94 @@ mod tests {
         for (expr, code, message) in cases {
             assert_eq!(fail(expr), (*code, message.to_string()), "{expr}");
         }
+    }
+
+    #[test]
+    fn timestamp_accessors_with_a_time_zone() {
+        let ts = "timestamp('2024-03-10T07:00:00Z')";
+        let cases: &[(&str, i64)] = &[
+            ("getHours('America/New_York')", 3),
+            ("getHours('UTC')", 7),
+            ("getHours('+05:30')", 12),
+            ("getMinutes('+05:30')", 30),
+            ("getMinutes('5:45')", 45),
+            ("getFullYear('Pacific/Kiritimati')", 2024),
+            ("getDate('America/Los_Angeles')", 9),
+            ("getDayOfMonth('America/Los_Angeles')", 8),
+            ("getDayOfWeek('America/Los_Angeles')", 6),
+            ("getDayOfYear('America/Los_Angeles')", 68),
+            ("getMonth('Asia/Tokyo')", 2),
+            ("getSeconds('Asia/Kolkata')", 0),
+            ("getMilliseconds('Asia/Kolkata')", 0),
+        ];
+        for (call, want) in cases {
+            assert_eq!(ok(&format!("{ts}.{call}")), Value::Int(*want), "{call}");
+        }
+        assert_eq!(
+            ok("timestamp('2024-03-10T06:59:59.250Z').getHours('America/New_York') == 1"),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            ok("timestamp('2024-03-10T06:59:59.250Z').getMilliseconds('America/New_York')"),
+            Value::Int(250)
+        );
+        // the zone-less forms stay UTC
+        assert_eq!(ok(&format!("{ts}.getHours()")), Value::Int(7));
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "timestamp(1700000000000).getHours('Mars/Base') == 1",
+                BAD_FORMAT,
+                "evaluation error at <input>:33: Unknown time-zone ID: Mars/Base",
+            ),
+            (
+                "timestamp(1700000000000).getDate('America/new_york') == 1",
+                BAD_FORMAT,
+                "evaluation error at <input>:32: Unknown time-zone ID: America/new_york",
+            ),
+            (
+                "timestamp(1700000000000).getMinutes('+25:00') == 1",
+                BAD_FORMAT,
+                "evaluation error at <input>:35: Zone offset hours not in valid range: value 25 is not in the range -18 to 18",
+            ),
+            (
+                "timestamp(1700000000000).getHours('a:b') == 1",
+                INTERNAL_ERROR,
+                "evaluation error at <input>:33: Function 'timestamp_to_hours_with_tz' failed with arg(s) 'seconds: 1700000000\n, a:b'",
+            ),
+            (
+                "timestamp(1700000000500).getDayOfWeek('x:1') == 1",
+                INTERNAL_ERROR,
+                "evaluation error at <input>:37: Function 'timestamp_to_day_of_week_with_tz' failed with arg(s) 'seconds: 1700000000\nnanos: 500000000\n, x:1'",
+            ),
+            (
+                "data.s.getHours('UTC') == 1",
+                OVERLOAD_NOT_FOUND,
+                "evaluation error at <input>:15: No matching overload for function 'getHours'. Overload candidates: timestamp_to_hours_with_tz",
+            ),
+            (
+                "data.s.getHours() == 1",
+                OVERLOAD_NOT_FOUND,
+                "evaluation error at <input>:15: No matching overload for function 'getHours'. Overload candidates: timestamp_to_hours,duration_to_hours",
+            ),
+            (
+                "data.s.getDate() == 1",
+                OVERLOAD_NOT_FOUND,
+                "evaluation error at <input>:14: No matching overload for function 'getDate'. Overload candidates: timestamp_to_day_of_month_1_based",
+            ),
+            (
+                "timestamp(0).getHours(data.n) == 1",
+                OVERLOAD_NOT_FOUND,
+                "evaluation error at <input>:21: No matching overload for function 'getHours'. Overload candidates: timestamp_to_hours_with_tz",
+            ),
+        ];
+        for (expr, code, message) in cases {
+            assert_eq!(fail(expr), (*code, message.to_string()), "{expr}");
+        }
+        // an unknown zone is absorbed like any other evaluation error
+        assert_eq!(
+            ok("timestamp(0).getHours('Mars/Base') == 1 || true"),
+            Value::Bool(true)
+        );
     }
 
     #[test]
