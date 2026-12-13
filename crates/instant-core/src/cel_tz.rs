@@ -41,6 +41,13 @@
 //! hours of `-0:30` with `Integer.parseInt`, gets `0`, and so builds
 //! `+00:30`; here a negative sign on a zero hour keeps the offset negative
 //! (`-00:30`), what the spec's `[+-]HH:MM` means (docs/PARITY.md).
+//!
+//! One JDK leniency is not ported either: `Integer.parseInt` in the
+//! fallback reads any Unicode decimal digit (`Character.digit`), so `٥:٣٠`
+//! (Arabic-Indic) or `５:３０` (fullwidth) is `+05:30` on legacy; only ASCII
+//! digits are read here, so such a zone fails the rule with the fallback's
+//! `INTERNAL_ERROR` (docs/PARITY.md, differential `celerrors` exception
+//! `time-zone-non-ascii-digits`).
 
 use chrono::{DateTime, Datelike, FixedOffset, Timelike};
 
@@ -166,8 +173,9 @@ pub fn cel_time_zone(tz: &str) -> Result<Zone, ZoneError> {
 }
 
 /// `Integer.parseInt(s)`: an optional sign, then one or more digits, within
-/// the `int` range. (The JDK also takes non-ASCII Unicode decimal digits;
-/// only ASCII ones are read here.)
+/// the `int` range. The JDK also takes non-ASCII Unicode decimal digits;
+/// only ASCII ones are read here (a documented divergence, see the module
+/// docs).
 fn java_parse_int(s: &[u16]) -> Option<i32> {
     let s = String::from_utf16(s).ok()?;
     let digits = s.strip_prefix(['+', '-']).unwrap_or(&s);
@@ -578,9 +586,18 @@ mod tests {
             assert_eq!(bad(tz), msg, "{tz:?}");
         }
         // Integer.parseInt failures in the H:M fallback escape cel-java's
-        // BAD_FORMAT handling
+        // BAD_FORMAT handling (non-ASCII digits included here: legacy reads
+        // `٥:٣٠` as +05:30, a documented divergence, docs/PARITY.md)
         for tz in [
-            "a:b", "Bad:Zone", "5:", ":30", "5:30:00", "UTC+5:30", "+5: 30",
+            "a:b",
+            "Bad:Zone",
+            "5:",
+            ":30",
+            "5:30:00",
+            "UTC+5:30",
+            "+5: 30",
+            "\u{665}:\u{663}\u{660}",
+            "\u{ff15}:\u{ff13}\u{ff10}",
         ] {
             assert_eq!(
                 cel_time_zone(tz).unwrap_err(),

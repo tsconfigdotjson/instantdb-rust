@@ -272,10 +272,12 @@ tzError("fallback-prefixed", "UTC+5:30");
 fixed("tz-error/string-receiver", "data.s.getHours('UTC') == 1");
 fixed("tz-error/string-receiver-no-zone", "data.s.getHours() == 1");
 fixed("tz-error/int-zone", "timestamp(1700000000123).getHours(data.n) == 1");
-// two documented divergences (EXCEPTIONS): the JDK-only SystemV/* IDs, and
-// cel-java's `-0:MM` fallback building `+00:MM`
+// three documented divergences (EXCEPTIONS): the JDK-only SystemV/* IDs,
+// cel-java's `-0:MM` fallback building `+00:MM`, and that fallback's
+// Integer.parseInt reading non-ASCII decimal digits (Arabic-Indic `٥:٣٠`)
 fixed("gap/time-zone-systemv", echo([[1700000000123, "SystemV/EST5", HMS]]));
 fixed("gap/time-zone-negative-zero-hour", echo([[1700000000123, "-0:30", HMS]]));
+fixed("gap/time-zone-non-ascii-digits", echo([[1700000000123, "\u0665:\u0663\u0660", HMS]]));
 
 // error absorption
 fixed("absorb/or-left-error", "data.n / 0 == 1 || true");
@@ -705,6 +707,18 @@ const EXCEPTIONS = [
     holds: (p, l, r) =>
       transports(l).every((v) => evalFailed(v, "BAD_FORMAT")) && says(l.check, 'For input string: \\"v14/22/43/20\\"') &&
       transports(r).every((v) => evalFailed(v, "BAD_FORMAT")) && says(r.check, 'For input string: \\"v14/21/43/20\\"'),
+  },
+  {
+    // the `H:M` fallback's Integer.parseInt takes any Unicode decimal digit
+    // (Character.digit): `٥:٣٠` is +05:30 there (03:43 on the 15th for
+    // 22:13Z on the 14th); only ASCII digits are read here, so the zone
+    // fails with the fallback's NumberFormatException error
+    id: "time-zone-non-ascii-digits",
+    applies: (p) => p.name === "gap/time-zone-non-ascii-digits",
+    holds: (p, l, r) =>
+      transports(l).every((v) => evalFailed(v, "BAD_FORMAT")) && says(l.check, 'For input string: \\"v15/3/43/20\\"') &&
+      transports(r).every((v) => evalFailed(v, "INTERNAL_ERROR")) &&
+      says(r.check, "Function 'timestamp_to_day_of_month_1_based_with_tz' failed with arg(s)"),
   },
 ];
 const exceptionHits = new Map(EXCEPTIONS.map((e) => [e.id, 0]));
