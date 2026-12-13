@@ -201,9 +201,81 @@ fixed("legacy-500/list-index", "data.l[0] == 1");
 fixed("legacy-500/map-size", "size(data.m) == 1");
 fixed("legacy-500/map-iterate", "data.m.exists(k, k == 'a')");
 fixed("legacy-500/map-equals", "data.m == {'a': 1}");
-// timestamp accessors with a time-zone argument are not implemented here
-// (EXCEPTIONS): a separate gap from error parity
-fixed("gap/time-zone-accessor", "request.time.getHours('Bad/Zone') > 0");
+// timestamp accessors with a time-zone argument (cel-java's
+// `timestamp_to_*_with_tz`, `DateTimeHelpers.timeZone`): each `tz/` probe
+// echoes accessor values through a BAD_FORMAT `int('v...')`, so the
+// perms-check message compares the numbers themselves on both servers
+const ACCESSORS = ["getFullYear", "getMonth", "getDayOfYear", "getDayOfMonth", "getDate", "getDayOfWeek", "getHours", "getMinutes", "getSeconds", "getMilliseconds"];
+const echo = (parts) =>
+  `int('v' + ${parts.flatMap(([ts, tz, fs = ACCESSORS]) => fs.map((f) => `string(timestamp(${ts}).${f}('${tz}'))`)).join(" + '/' + ")}) == 0`;
+const tzEcho = (name, ts, tz) => fixed(`tz/${name}`, echo([[ts, tz]]));
+// DST transitions, each side of the instant (spring gap, fall overlap)
+tzEcho("ny-spring-before", 1710053999999, "America/New_York");
+tzEcho("ny-spring-after", 1710054000000, "America/New_York");
+tzEcho("ny-fall-before", 1730613599999, "America/New_York");
+tzEcho("ny-fall-after", 1730613600000, "America/New_York");
+tzEcho("london-bst-before", 1711846799999, "Europe/London");
+tzEcho("london-bst-after", 1711846800000, "Europe/London");
+tzEcho("sydney-dst-end-before", 1712419199999, "Australia/Sydney");
+tzEcho("sydney-dst-end-after", 1712419200000, "Australia/Sydney");
+// half / quarter hour zones and DST
+tzEcho("lord-howe-winter", 1721001600000, "Australia/Lord_Howe");
+tzEcho("chatham-summer", 1705276800000, "Pacific/Chatham");
+tzEcho("kathmandu", 1700000000123, "Asia/Kathmandu");
+tzEcho("st-johns", 1700000000123, "America/St_Johns");
+tzEcho("kolkata", 1700000000123, "Asia/Kolkata");
+// DST rules past 2100, a local year 10000, local mean time, a local year 0
+tzEcho("ny-2150-summer", 5695963200000, "America/New_York");
+tzEcho("paris-9999-summer", 253386446400000, "Europe/Paris");
+tzEcho("kiritimati-year-10000", 253402297200000, "Pacific/Kiritimati");
+tzEcho("ny-lmt-1800", -5364662400000, "America/New_York");
+tzEcho("la-year-one", -62135596800000, "America/Los_Angeles");
+// zone spellings: region aliases, UTC forms, offsets, the `H:M` fallback
+const HMS = ["getDate", "getHours", "getMinutes", "getSeconds"];
+const spellings = (name, zones) => fixed(`tz/${name}`, echo(zones.map((tz) => [1700000000123, tz, HMS])));
+spellings("aliases", ["Etc/GMT+5", "GMT0", "Zulu", "US/Pacific", "EST5EDT", "Etc/UTC", "Asia/Calcutta"]);
+spellings("utc-forms", ["UTC", "Z", "GMT", "UT", "UTC+3", "GMT-05:00", "UT+01:30"]);
+spellings("offsets", ["+05:30", "-08:00", "+0530", "+5", "-5", "+05:30:15", "+053015", "+18:00", "-18:00"]);
+spellings("hour-minute-fallback", ["5:30", "+5:30", "-9:30", "05:30", "10:5", "0:30", "-0:00"]);
+// the accessors' plain results
+fixed("tz/compare", "timestamp(1710054000000).getHours('America/New_York') == 3 && timestamp(1710054000000).getDayOfWeek('Asia/Tokyo') == 0");
+fixed("tz/request-time", "request.time.getHours('America/New_York') >= 0 && request.time.getFullYear('Asia/Tokyo') > 2000");
+fixed("tz/request-time-create", "request.time.getMinutes('+05:45') >= 0", { action: "create" });
+fixed("tz/request-time-update", "request.time.getDayOfWeek('Europe/Berlin') < 7", { action: "update" });
+fixed("tz/request-time-delete", "request.time.getDate('Pacific/Auckland') > 0", { action: "delete" });
+fixed("tz/request-time-field", "request.time.getMonth('America/Sao_Paulo') < 12", { action: "field" });
+fixed("tz/absorbed", "timestamp(1700000000123).getHours('Mars/Base') == 1 || true");
+// zones legacy can't read: BAD_FORMAT with the java.time message, or the
+// NumberFormatException the `H:M` fallback lets escape (INTERNAL_ERROR)
+const tzError = (name, tz, f = "getHours") => fixed(`tz-error/${name}`, `timestamp(1700000000123).${f}('${tz}') == 1`);
+fixed("tz-error/request-time-unknown", "request.time.getHours('Bad/Zone') > 0");
+tzError("unknown", "Mars/Base");
+tzError("wrong-case", "america/new_york", "getDate");
+tzError("jdk-excluded-est", "EST", "getMinutes");
+tzError("jdk-excluded-roc", "ROC");
+tzError("factory", "Factory");
+tzError("empty", "", "getFullYear");
+tzError("lowercase-z", "z");
+tzError("space", "New York", "getMonth");
+tzError("prefix-offset-range", "UTC+25");
+tzError("prefix-bare-sign", "GMT+");
+tzError("offset-hours-range", "+25:00", "getDayOfYear");
+tzError("offset-18-minutes", "+18:01");
+tzError("offset-missing-colon", "+05-30");
+tzError("offset-non-numeric", "+a", "getSeconds");
+tzError("fallback-minutes-range", "5:75", "getDayOfMonth");
+tzError("fallback-negative-zero-bad-minutes", "-0:75");
+tzError("fallback-parse-int", "a:b", "getDayOfWeek");
+tzError("fallback-parse-seconds", "5:30:00", "getMilliseconds");
+tzError("fallback-prefixed", "UTC+5:30");
+// no overload: a non-timestamp receiver, a non-string zone
+fixed("tz-error/string-receiver", "data.s.getHours('UTC') == 1");
+fixed("tz-error/string-receiver-no-zone", "data.s.getHours() == 1");
+fixed("tz-error/int-zone", "timestamp(1700000000123).getHours(data.n) == 1");
+// two documented divergences (EXCEPTIONS): the JDK-only SystemV/* IDs, and
+// cel-java's `-0:MM` fallback building `+00:MM`
+fixed("gap/time-zone-systemv", echo([[1700000000123, "SystemV/EST5", HMS]]));
+fixed("gap/time-zone-negative-zero-hour", echo([[1700000000123, "-0:30", HMS]]));
 
 // error absorption
 fixed("absorb/or-left-error", "data.n / 0 == 1 || true");
@@ -285,6 +357,9 @@ const ERROR_ATOMS = [
   "-(-9223372036854775807 - 1) > 0",
   "int(1e19) == 1",
   "data.n < 3.5",
+  "request.time.getHours('Bad/Zone') > 0",
+  "timestamp(1700000000123).getMinutes('+25:00') == 1",
+  "timestamp(1700000000123).getHours('a:b') == 1",
 ];
 const BOOL_ATOMS = [
   "true",
@@ -302,6 +377,8 @@ const BOOL_ATOMS = [
   "'zz' in data.m",
   "has(data.m.zz)",
   "data.n == 3.0",
+  "request.time.getHours('America/New_York') >= 0",
+  "timestamp(1700000000123).getHours('Asia/Kolkata') == 3",
 ];
 
 function genExpr(depth, binds) {
@@ -584,6 +661,8 @@ const short = (v) =>
 // retires it instead of hiding behind it.
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
 const transports = (v) => Object.values(v ?? {});
+// whether a transport's reply (as JSON) contains `text`
+const says = (v, text) => JSON.stringify(v ?? null).includes(text);
 const evalFailed = (v, code) => v?.type === "permission-evaluation-failed" && v.hint?.error?.type === code;
 const EXCEPTIONS = [
   {
@@ -609,12 +688,23 @@ const EXCEPTIONS = [
       r.ws?.op === "add-query-ok" && r.ws.visible.length > 0 && r.http?.status === 200 && r.check?.status === 200,
   },
   {
-    // timestamp accessors with a time-zone argument (`getHours('UTC')`)
-    // are not implemented here: no overload instead of legacy's evaluation
-    id: "time-zone-accessors",
-    applies: (p) => p.name.startsWith("gap/time-zone"),
+    // the JDK alone compiles its jdk11_backward file: `SystemV/EST5` (a
+    // non-IANA ID) is UTC-5 there and an unknown zone here
+    id: "time-zone-systemv",
+    applies: (p) => p.name === "gap/time-zone-systemv",
     holds: (p, l, r) =>
-      transports(l).every((v) => evalFailed(v, "BAD_FORMAT")) && transports(r).every((v) => evalFailed(v, "OVERLOAD_NOT_FOUND")),
+      transports(l).every((v) => evalFailed(v, "BAD_FORMAT")) && says(l.check, 'For input string: \\"v14/17/13/20\\"') &&
+      transports(r).every((v) => evalFailed(v, "BAD_FORMAT")) && says(r.check, "Unknown time-zone ID: SystemV/EST5"),
+  },
+  {
+    // cel-java's `H:M` fallback signs the offset from Integer.parseInt of
+    // the hours, so `-0:30` is +00:30 there (22:43 for 22:13Z) and -00:30
+    // here (21:43)
+    id: "time-zone-negative-zero-hour",
+    applies: (p) => p.name === "gap/time-zone-negative-zero-hour",
+    holds: (p, l, r) =>
+      transports(l).every((v) => evalFailed(v, "BAD_FORMAT")) && says(l.check, 'For input string: \\"v14/22/43/20\\"') &&
+      transports(r).every((v) => evalFailed(v, "BAD_FORMAT")) && says(r.check, 'For input string: \\"v14/21/43/20\\"'),
   },
 ];
 const exceptionHits = new Map(EXCEPTIONS.map((e) => [e.id, 0]));

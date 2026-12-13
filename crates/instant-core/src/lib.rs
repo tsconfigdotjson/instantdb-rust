@@ -1,6 +1,7 @@
 pub mod attr;
 pub mod cel_eval;
 pub mod cel_ext;
+pub mod cel_tz;
 pub mod client_json;
 pub mod error;
 pub mod instaql;
