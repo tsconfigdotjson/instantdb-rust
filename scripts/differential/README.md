@@ -558,8 +558,12 @@ rotation doesn't run it twice).
   (not compared itself); a difference is accepted only when both probes
   equal rust's result and every differing slot is one entity's date attr
   holding two encodings of one instant (`sameInstantDateCache`, docs/PARITY.md).
-  A fixed rewrite + `{sch: {}}` read right after the subscriptions start
-  hits it on every seed, and the seed fails if it stops doing so.
+  Legacy is stale only if the previous write's refresh re-filled the cache
+  entry before the rewrite committed (a lagging refresh reads the rewritten
+  row: seed 103143), so the fixed rewrite waits on an `await-held` barrier
+  (every session holding `{sch: {}}` shows the ISO value, up to 20s, compared
+  on both servers); the `{sch: {}}` read right after it hits the exception on
+  every seed, and the seed fails if it stops doing so.
   After every transact with a schema step, each server's cached catalog (a
   fresh `init-ok`, the same per-app cache its transactions read) is compared
   with its own `attrs` rows over psql (identity, value type, cardinality,

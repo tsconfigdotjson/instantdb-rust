@@ -352,8 +352,8 @@ jobs:
   #   fuzzschema ~120s PR / ~190s nightly, presence ~130-155s, storage
   #   ~70s PR / ~140s nightly, perms ~180s PR / ~450s nightly, fuzz
   #   ~5-15s, race ~33s, conflicts ~25-60s.
-  # Seven seed legs take one PR fuzzschema seed each (seeds-1 two, run
-  # concurrently; nightly 12 split 2/2/2/2/2/1/1 by SHARD 7). Presence is
+  # Seven seed legs take one PR fuzzschema seed each (seeds-1/2 two, run
+  # concurrently; nightly 13 split 2/2/2/2/2/2/1 by SHARD 7). Presence is
   # split four ways via LAYER_SHARDS (three nightly seeds per leg, run concurrently with
   # FUZZ_PRESENCE_JOBS), placed on seeds-2/3/4/7; race and conflicts stay on
   # seeds-1/5/6, the legs without presence. Schema seeds on the two-seed legs
@@ -637,10 +637,14 @@ jobs:
           # first inferred type landing on only one server's sessions (refresh
           # timing, see docs/PARITY.md); as the 8th PR seed it shares seeds-1
           # with 31 and runs concurrently with it (FUZZ_SCHEMA_JOBS=2).
-          FUZZ_SCHEMA_SEEDS: "31 32 33 34 36 37 41 42"
+          # 103143 (scheduled run 49188205790) caught legacy's refresh landing
+          # after the fixed same-instant date rewrite (its probe then read the
+          # stored value); the probe now waits on an await-held barrier. As the
+          # 9th PR seed it shares seeds-2 with 32, run concurrently.
+          FUZZ_SCHEMA_SEEDS: "31 32 33 34 36 37 41 42 103143"
           FUZZ_SCHEMA_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '350' || '200' }}
-          # the nightly puts two schema seeds on five of the seven legs (a PR
-          # run on seeds-1); run them together instead of serialising them
+          # the nightly puts two schema seeds on six of the seven legs (a PR
+          # run on seeds-1 and seeds-2); run them together instead of serialising them
           # (~370s nightly, ~240s PR) behind each other.
           FUZZ_SCHEMA_JOBS: '2'
           # 104830 (nightly run 47770264863) caught legacy's non-snapshot
