@@ -172,6 +172,10 @@ const refAttr = (id, ns, label, revId, revNs, revLabel, extra = {}) => [
   },
 ];
 const SAME_INSTANT_PROBE = "query after a same-instant date rewrite";
+const SAME_INSTANT_BARRIER = "held {sch: {}} shows the iso date";
+// How long an await-held op waits for every session holding its query to
+// show its triple (legacy's refresh after a write; fuzzschema seed 103143).
+const AWAIT_HELD_MS = 20000;
 const updateAttr = (id, patch) => ["update-attr", { id, ...patch }];
 const getAttr = (id, patch = {}) => ["update-attr", { id, ...patch }];
 
@@ -258,6 +262,8 @@ function buildScript() {
   const unsubscribe = (session, q, features = [], label = "") => script.push({ kind: "unsubscribe", session, q, features, label });
   const initAttrs = (session, label = "") => script.push({ kind: "init-attrs", session, label });
   const checkpoint = (label = "") => script.push({ kind: "checkpoint", label });
+  // waits until every session holding q has folded a result with this triple
+  const awaitHeld = (q, triple, label = "") => script.push({ kind: "await-held", q, triple, label });
 
   // ---- initial catalog -------------------------------------------------
   tx(
@@ -349,10 +355,21 @@ function buildScript() {
   // datalog cache keeps serving the old raw value to the sessions holding
   // {sch: {}} and to a fresh add-query of it (nightly seed 102763 i=386, run
   // 47770264863). Its database has the new value; this server refreshes on
-  // it. The checkpoint lets the first write's refresh land before the
-  // rewrite, so the probe below hits the stale cache on every seed and the
-  // exception (sameInstantDateCache) stays exercised.
+  // it.
+  // Legacy only serves the old encoding when the refresh for the ISO write
+  // re-filled its cache before the rewrite committed: that write's WAL record
+  // drops the {sch: {}} cache entries (store.clj mark-datalog-queries-stale!)
+  // and the sessions' refresh recomputes them from the database. A refresh
+  // that runs after the rewrite reads the epoch-ms row, so legacy then agrees
+  // with this server. A quiet window did not order the two: in fuzzschema
+  // seed 103143 (scheduled run 49188205790) legacy's refresh had not landed
+  // 2s after the write (its "before same-instant rewrite" checkpoint was
+  // stale), and the probe read the stored value. The await-held barrier waits
+  // until every session holding {sch: {}} shows the ISO value, i.e. legacy's
+  // cache holds it, so the probe below hits the stale cache on every seed and
+  // the exception (sameInstantDateCache) stays exercised.
   tx("ADMIN", [["add-triple", entities[0], attrs.when, "2024-01-01T00:00:00Z"]], ["data"], "date write as an iso string");
+  awaitHeld(stableQuery, [entities[0], attrs.when, "2024-01-01T00:00:00Z"], SAME_INSTANT_BARRIER);
   checkpoint("before same-instant rewrite");
   tx("ADMIN", [["add-triple", entities[0], attrs.when, 1704067200000]], ["data"], "date rewrite to the same instant");
   query("ADMIN", stableQuery, [], SAME_INSTANT_PROBE);
@@ -600,7 +617,7 @@ function buildScript() {
   initAttrs("USER", "final");
   for (const s of SESSIONS) query(s, { [NS]: { owner: {}, tags: {}, profile: {} } }, ["where"]);
   checkpoint("final");
-  return { script, attrs, dyn, NS, OWN, TAG, PRO };
+  return { script, attrs, dyn, entities, NS, OWN, TAG, PRO };
 }
 
 // The client flattens result join-rows into [e a v] triples; t and row order
@@ -971,6 +988,22 @@ async function runOn(serverName, plan) {
       const { conn, reply } = await open(op.session, ":init-attrs");
       conn.close();
       outcomes.push({ i, kind: op.kind, session: op.session, label: op.label, attrs: projectAttrs(reply.attrs ?? []) });
+    } else if (op.kind === "await-held") {
+      // Recorded and compared: the sessions holding the query, and those
+      // whose folded result still lacks the triple when the wait ends.
+      const key = subKey(op.q);
+      const want = canon([normalize(op.triple[0]), normalize(op.triple[1]), op.triple[2]]);
+      const holders = SESSIONS.filter((s) => subQ[s].has(key));
+      const shows = (s) => (subs[s].get(key)?.triples ?? []).some((t) => canon(t) === want);
+      const started = Date.now();
+      for (;;) {
+        fold();
+        if (holders.every(shows) || Date.now() - started > AWAIT_HELD_MS) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const missing = holders.filter((s) => !shows(s));
+      console.log(`[${serverName}] ${op.label}: ${missing.length ? `still missing on ${missing.join(", ")} after` : "reached in"} ${Date.now() - started}ms`);
+      outcomes.push({ i, kind: op.kind, label: op.label, holders, missing });
     } else if (op.kind === "checkpoint") {
       await settle(Object.values(conns), CHECKPOINT_QUIET_MS);
       const checkpointState = snapshot();
@@ -1291,14 +1324,24 @@ for (const { i, label, drift } of rustCacheDrift) {
 }
 for (const b of gateBreaches.slice(0, 12)) console.error(`skip-attrs contract breach: ${b}`);
 mismatches += gateBreaches.length;
-// The fixed same-instant probe must hit sameInstantDateCache: if legacy ever
-// stops serving the cached value there, the exception is dead and goes.
+// The fixed same-instant probe must hit sameInstantDateCache: the await-held
+// barrier before it guarantees legacy's cache held the ISO value when the
+// rewrite committed, so if legacy stops serving it there, the exception is
+// dead and goes.
 const sameInstantProbe = plan.script.findIndex((op) => op.label === SAME_INSTANT_PROBE);
 if (!sameInstantHits.has(sameInstantProbe)) {
   mismatches++;
+  const whenOf = (res) =>
+    JSON.stringify((res?.triples ?? []).filter(([e, a]) => e === normalize(plan.entities[0]) && a === normalize(plan.attrs.when)).map((t) => t[2]));
+  const barrier = (side) => side.outcomes.find((o) => o.kind === "await-held" && o.label === SAME_INSTANT_BARRIER);
   console.error(
     `fuzzschema:query/${sameInstantProbe} (${SAME_INSTANT_PROBE}) did not show legacy's stale same-instant date cache; ` +
       "if legacy now refreshes on the rewrite, drop sameInstantDateCache and its PARITY.md row",
+  );
+  console.error(
+    `  entity 0 when: legacy probe=${whenOf(legacy.outcomes.find((o) => o.i === sameInstantProbe)?.result)} fresh=${whenOf(legacy.freshQueries[sameInstantProbe])}; ` +
+      `rust probe=${whenOf(rust.outcomes.find((o) => o.i === sameInstantProbe)?.result)} fresh=${whenOf(rust.freshQueries[sameInstantProbe])}; ` +
+      `barrier legacy=${JSON.stringify(barrier(legacy))} rust=${JSON.stringify(barrier(rust))}`,
   );
 }
 const stale = allowlist.reportStale();
