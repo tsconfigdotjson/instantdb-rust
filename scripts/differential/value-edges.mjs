@@ -233,6 +233,8 @@ function prng(a) {
 }
 
 export const VALUE_NS = "vedge";
+// a probe's `limit` on the battery's main namespace (undefined: none)
+const pageLimit = (st, plan) => st.q[plan.ns]?.$?.limit;
 
 // The fixed per-value probes are cut into `slices` slices and a seed runs
 // slice `seed % slices` (the PR seed list covers every slice; VEDGE_SLICES=1
@@ -534,6 +536,62 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
   at("final read", "q", { q: { [NS]: {} } });
   at("final admin read", "aq", { q: { [NS]: {} } });
   SUBS.forEach((sq, i) => at(`sub ${i} settled`, "sub-final", { q: sq }));
+
+  // -- overwrites that only change a number's token kind ----------------------
+  // Postgres' jsonb `=` says 0.0 = 0 and 5.0 = 5, so a server that skips
+  // "unchanged" writes by it keeps the old token (core fuzz seed 131581:
+  // `num` written as -0.0, then -0). On their own namespace and after every
+  // other probe (ids included), so the probes above keep their ids and
+  // pages. The subscription opens between the two writes: what it settles on
+  // is the overwrites' refresh. The last overwrite is not a zero: Clojure
+  // hashes 0.0 and 0 alike, so legacy's own result hash can miss that one
+  // until another value of the query moves.
+  const SNS = `${NS}s`;
+  const S = { sid: mk(), snum: mk(), sunum: mk(), sany: mk() };
+  const sblob = (id, label, extra = {}) => [
+    "add-attr",
+    { id, "forward-identity": [mk(), SNS, label], "value-type": "blob", cardinality: "one", "unique?": false, "index?": false, isUnsynced: true, ...extra },
+  ];
+  // (into the schema step, which holds this array)
+  attrSteps.push(
+    sblob(S.sid, "id", { "unique?": true, "index?": true }),
+    sblob(S.snum, "num", { "index?": true, "checked-data-type": "number" }),
+    sblob(S.sunum, "unum", { "unique?": true, "index?": true, "checked-data-type": "number" }),
+    sblob(S.sany, "any"),
+  );
+  for (const [l, id] of Object.entries(S)) labelOf[id] = l;
+  const rewrites = [
+    ["num", raw("-0.0"), raw("-0")],
+    ["num", 0, raw("0.0")],
+    ["num", 5, raw("5.0")],
+    ["num", raw("1E2"), 100],
+    ["num", raw("5.0"), raw("5.0")],
+    ["unum", raw("7.0"), 7],
+    ["any", { n: raw("5.0"), a: [1, raw("2.0")] }, { n: 5, a: [1, 2] }],
+    ["num", raw("5.0"), 5],
+  ].flatMap(([attr, from, to]) =>
+    // a unique value can only be held once
+    (attr === "unum" ? ["socket"] : ["admin", "socket"]).map((via) => ({ e: mk(), attr, from, to, via })),
+  );
+  const merged2 = mk();
+  at("rewrite bases", "tx", {
+    steps: [
+      ...rewrites.flatMap(({ e, attr, from }) => [["add-triple", e, S.sid, e], ["add-triple", e, S[`s${attr}`], from]]),
+      ["add-triple", merged2, S.sid, merged2],
+      ["add-triple", merged2, S.sany, { a: { n: raw("6.0") } }],
+    ],
+  });
+  at("rewrite sub", "sub-open", { q: { [SNS]: {} } });
+  at("rewrite by merge", "tx", { steps: [["deep-merge-triple", merged2, S.sany, { a: { n: 6 } }]] });
+  for (const { e, attr, from, to, via } of rewrites) {
+    const label = `rewrite ${via} ${attr} ${tag(from)} -> ${tag(to)}`;
+    if (via === "admin") at(label, "atx", { steps: [["update", SNS, e, { [attr]: to }]] });
+    else at(label, "tx", { steps: [["add-triple", e, S.sid, e], ["add-triple", e, S[`s${attr}`], to]] });
+  }
+  at("rewrite read", "q", { q: { [SNS]: {} } });
+  at("rewrite walk page", "q", { q: { [SNS]: { $: { order: { num: "desc" }, first: 5 } } } });
+  at("rewrite admin read", "aq", { q: { [SNS]: {} } });
+  at("rewrite sub settled", "sub-final", { q: { [SNS]: {} } });
   return { ns: NS, attrs: A, labelOf, steps };
 }
 
@@ -855,7 +913,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
     Object.defineProperty(out[i], "fresh", { value: fresh.result ?? fresh, enumerable: false });
     // the same page one row longer: a query no session asked before, so it
     // can't come from a server's query cache (the stale-page-cache rule)
-    const limit = st.q[plan.ns].$?.limit;
+    const limit = pageLimit(st, plan);
     if (limit !== undefined) {
       const cold = await socketQuery(conn, { [plan.ns]: { $: { ...st.q[plan.ns].$, limit: limit + 1 } } });
       Object.defineProperty(out[i], "cold", { value: cold.result ?? cold, enumerable: false });
@@ -1254,7 +1312,7 @@ export const VALUE_EXCEPTIONS = [
     allows: (l, r, st, plan) => {
       if (l?.freshMatches !== false || !r?.freshMatches || !l.fresh) return false;
       if (canon(r.settled) !== canon(l.fresh)) return false;
-      return st.q[plan.ns].$?.limit === undefined || Boolean(r.cold && prefixOf(r.settled, r.cold, plan.ns, st.q[plan.ns].$?.limit));
+      return pageLimit(st, plan) === undefined || Boolean(r.cold && prefixOf(r.settled, r.cold, plan.ns, pageLimit(st, plan)));
     },
   },
   {
@@ -1309,8 +1367,8 @@ export const VALUE_EXCEPTIONS = [
     fixed: false,
     matches: (st) => st.k === "sub-final",
     allows: (l, r, st, plan) => {
-      if (st.q[plan.ns].$?.limit === undefined || !l?.freshMatches || !r?.freshMatches || !l.cold || !r.cold) return false;
-      const limit = st.q[plan.ns].$.limit;
+      if (pageLimit(st, plan) === undefined || !l?.freshMatches || !r?.freshMatches || !l.cold || !r.cold) return false;
+      const limit = pageLimit(st, plan);
       return prefixOf(r.settled, r.cold, plan.ns, limit) && prefixOf(r.settled, l.cold, plan.ns, limit) && !prefixOf(l.settled, l.cold, plan.ns, limit);
     },
   },
@@ -1432,7 +1490,7 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
     const l = legacyOut[i];
     const r = rustOut[i];
     // a settled subscription must also equal this server's uncached page
-    const rustColdOk = st.k !== "sub-final" || st.q[plan.ns].$?.limit === undefined || (r?.cold && prefixOf(r.settled, r.cold, plan.ns, st.q[plan.ns].$?.limit));
+    const rustColdOk = st.k !== "sub-final" || pageLimit(st, plan) === undefined || (r?.cold && prefixOf(r.settled, r.cold, plan.ns, pageLimit(st, plan)));
     if (canon(l) === canon(r) && rustColdOk && (st.k !== "sub-final" || (l?.freshMatches && r?.freshMatches))) continue;
     const ex = VALUE_EXCEPTIONS.find((x) => x.matches(st) && x.allows(l, r, st, plan));
     if (ex) {
@@ -1442,7 +1500,7 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
     mismatches++;
     log(`\nVALUE-EDGE MISMATCH at probe ${i} (${st.label}, ${st.k})`);
     if (st.k === "sub-final") {
-      const coldSame = (o) => (!o?.cold ? "n/a" : prefixOf(o.settled, o.cold, plan.ns, st.q[plan.ns].$?.limit));
+      const coldSame = (o) => (!o?.cold ? "n/a" : prefixOf(o.settled, o.cold, plan.ns, pageLimit(st, plan)));
       log(`  settled == fresh query: legacy ${l?.freshMatches} / rust ${r?.freshMatches}; settled == uncached page: legacy ${coldSame(l)} / rust ${coldSame(r)}`);
       for (const [name, o] of [["legacy", l], ["rust", r]]) {
         log(`  ${name}: settled ${pageEntities(o?.settled).size} entities, uncached ${pageEntities(o?.cold).size}; uncached page-info ${readable(o?.cold?.pageInfo ?? null)}`);

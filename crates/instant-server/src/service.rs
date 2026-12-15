@@ -830,16 +830,19 @@ pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
             -- here it is a removed + added pair, and readers replay it by
             -- seq. Two statements, not one UNION ALL, so every removed row
             -- gets a lower seq than its added row by construction (issue #129).
+            -- Values compare as text: jsonb equality ignores a number's scale
+            -- (5.0 = 5), but clients read another token, so subscriptions
+            -- must refresh (core fuzz seed 131581).
             INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
             SELECT txid_setting::bigint, o.app_id, o.entity_id, o.attr_id, o.value, o.created_at, 'removed'
             FROM old_rows o
             JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
-            WHERE n.ea AND n.value IS DISTINCT FROM o.value;
+            WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
             INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
             SELECT txid_setting::bigint, n.app_id, n.entity_id, n.attr_id, n.value, n.created_at, 'added'
             FROM old_rows o
             JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
-            WHERE n.ea AND n.value IS DISTINCT FROM o.value;
+            WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
           END IF;
           RETURN NULL;
         END $fn$ LANGUAGE plpgsql
@@ -948,6 +951,68 @@ pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
         .map_err(InstantError::from)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod change_capture_tests {
+    use crate::test_support as ts;
+    use serde_json::{json, Value};
+
+    /// Core fuzz seed 131581 (scheduled run 49255438917): a number rewritten
+    /// to an equal one of the other token kind (`0.0` -> `0`, `5.0` -> `5`)
+    /// is a change clients can see, so the capture log, which decides what
+    /// subscriptions refresh and what sync tables and webhooks report, must
+    /// hold it. Rewriting the same token logs nothing.
+    #[tokio::test]
+    async fn a_rewrite_that_only_changes_a_numbers_token_kind_is_captured() {
+        let state = ts::bootstrapped_state().await;
+        let (app_id, items) = ts::items_app(&state).await;
+        let e = uuid::Uuid::new_v4();
+        let num =
+            |text: &str| -> Value { instant_core::client_json::parse_client_json(text).unwrap() };
+        ts::transact(
+            &state,
+            app_id,
+            json!([
+                ["add-triple", e, items.id, e],
+                ["add-triple", e, items.rank, num("-0.0")]
+            ]),
+        )
+        .await;
+        // (what is written, the removed / added values logged for it)
+        for (write, logged) in [
+            ("-0", Some(("0.0", "0"))),
+            ("0", None),
+            ("5.0", Some(("0", "5.0"))),
+            ("5.0", None),
+            ("5", Some(("5.0", "5"))),
+            (r#"{"n":[5.0]}"#, Some(("5", r#"{"n":[5.0]}"#))),
+            (r#"{"n":[5]}"#, Some((r#"{"n":[5.0]}"#, r#"{"n":[5]}"#))),
+        ] {
+            let tx_id = ts::transact(
+                &state,
+                app_id,
+                json!([["add-triple", e, items.rank, num(write)]]),
+            )
+            .await;
+            let mut got: Vec<(String, String)> =
+                ts::physical_order(&state.pool, app_id, tx_id, items.rank)
+                    .await
+                    .into_iter()
+                    .map(|(action, v)| (action, v.to_string()))
+                    .collect();
+            got.sort_by(|a, b| b.0.cmp(&a.0));
+            let want: Vec<(String, String)> = logged
+                .map(|(old, new)| {
+                    vec![
+                        ("removed".to_string(), old.to_string()),
+                        ("added".to_string(), new.to_string()),
+                    ]
+                })
+                .unwrap_or_default();
+            assert_eq!(got, want, "writing {write}");
+        }
+    }
 }
 
 #[cfg(test)]

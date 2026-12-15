@@ -602,8 +602,11 @@ jobs:
           # short stale legacy page. 130445 130457 130463 (scheduled run
           # 48948502537): a rolled-back mixed lookup tx's link target and a
           # where-filtered window it moved, a raw duplicate-key date where,
-          # and a year -1 date `$in`.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463"
+          # and a year -1 date `$in`. 131581 (scheduled run 49255438917):
+          # a number overwritten with an equal one of the other token kind
+          # (-0.0, then -0) was skipped as unchanged; the value-edge battery's
+          # rewrite probes now cover it on every seed.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation

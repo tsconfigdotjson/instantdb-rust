@@ -159,6 +159,82 @@ async fn extreme_numbers_round_trip_exactly() {
     );
 }
 
+/// An overwrite that only changes a number's token kind is stored: jsonb
+/// equality says `0.0 = 0`, but a client reads another number token, and
+/// legacy (which compares `value_md5`, a hash of the text) writes it. Core
+/// fuzz seed 131581 (scheduled run 49255438917): `num` written as `-0.0`,
+/// then `-0`, stayed `0.0` here where legacy served `0`.
+#[tokio::test]
+async fn overwriting_a_number_with_an_equal_one_stores_the_new_token() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (id_attr, num_attr, unum_attr, any_attr) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let blob = |id: Uuid, label: &str, unique: bool, cdt: Option<&str>| {
+        let mut a = json!({
+            "id": id, "forward-identity": [Uuid::new_v4(), "vr", label],
+            "value-type": "blob", "cardinality": "one", "unique?": unique, "index?": cdt.is_some()
+        });
+        if let Some(c) = cdt {
+            a["checked-data-type"] = json!(c);
+        }
+        json!(["add-attr", a])
+    };
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(id_attr, "id", true, None),
+            blob(num_attr, "num", false, Some("number")),
+            blob(unum_attr, "unum", true, Some("number")),
+            blob(any_attr, "any", false, None),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    // (attr, step op, first write, overwrite, what every read returns)
+    for (attr, op, first, then, want) in [
+        (num_attr, "add-triple", "-0.0", "-0", "0"),
+        (num_attr, "add-triple", "0", "0.0", "0.0"),
+        (num_attr, "add-triple", "5.0", "5", "5"),
+        (num_attr, "add-triple", "5", "5.0", "5.0"),
+        (num_attr, "add-triple", "1E2", "100", "100"),
+        (unum_attr, "add-triple", "7.0", "7", "7"),
+        (any_attr, "add-triple", "[1,2.0]", "[1,2]", "[1,2]"),
+        (
+            any_attr,
+            "deep-merge-triple",
+            r#"{"a":{"n":5.0}}"#,
+            r#"{"a":{"n":5}}"#,
+            r#"{"a":{"n":5}}"#,
+        ),
+    ] {
+        let e = Uuid::new_v4();
+        let base = format!(
+            r#"[["add-triple","{e}","{id_attr}","{e}"],["add-triple","{e}","{attr}",{first}]]"#
+        );
+        transact_json(&pool, app, raw(&base)).await.unwrap();
+        let over =
+            format!(r#"[["add-triple","{e}","{id_attr}","{e}"],["{op}","{e}","{attr}",{then}]]"#);
+        transact_json(&pool, app, raw(&over)).await.unwrap();
+        let (got,): (Value,) = sqlx::query_as(
+            "SELECT value FROM triples WHERE app_id = $1 AND entity_id = $2 AND attr_id = $3",
+        )
+        .bind(app)
+        .bind(e)
+        .bind(attr)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(got.to_string(), want, "{op} {first} then {then}");
+    }
+}
+
 #[tokio::test]
 async fn date_where_numbers_are_whole_millis_and_null_is_refused() {
     let pool = pool().await;

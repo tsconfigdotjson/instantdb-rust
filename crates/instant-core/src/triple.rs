@@ -682,6 +682,13 @@ pub async fn insert_triples(
     // The id rows are always rewritten when present (legacy's no-op update is
     // the WAL "update" marker webhooks key on); non-id rows only when their
     // value actually changed, like insert-multi-new!'s distinct-value guard.
+    // "Changed" is the value's text: jsonb `=` compares numbers by value, so
+    // `5.0 = 5` and an overwrite that only moves a number between a float and
+    // an integer token would be dropped (legacy compares `value_md5`, a hash
+    // of the text; core fuzz seed 131581: `-0.0` then `-0` must read `0`).
+    // Not `value_md5` here: rows legacy wrote hash the client's text, not
+    // Postgres' (`{"k":1}` / `{"k": 1}`), so a no-op rewrite would look
+    // changed.
     if !ea_order.is_empty() {
         let mut cols = InsertCols::with_capacity(ea_order.len());
         for key in &ea_order {
@@ -701,7 +708,7 @@ pub async fn insert_triples(
             DO UPDATE SET value = excluded.value, value_md5 = excluded.value_md5,
                           checked_data_type = excluded.checked_data_type
             WHERE triples.attr_id = ANY($11::uuid[])
-               OR triples.value IS DISTINCT FROM excluded.value
+               OR triples.value::text IS DISTINCT FROM excluded.value::text
             RETURNING entity_id, attr_id, (xmax = 0) AS inserted
             "#,
         )
