@@ -605,8 +605,16 @@ jobs:
           # and a year -1 date `$in`. 131581 (scheduled run 49255438917):
           # a number overwritten with an equal one of the other token kind
           # (-0.0, then -0) was skipped as unchanged; the value-edge battery's
-          # rewrite probes now cover it on every seed.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581"
+          # rewrite probes now cover it on every seed. 131903 131915
+          # (scheduled run 49535292544) and 131924 (49576262614): a
+          # rolled-back mixed lookup tx that also deletes another entity, a
+          # rolled-back entity on a page with legacy's wrong string-order
+          # flag, and an admin query whose `fields` hide an id-less entity's
+          # nested links on legacy. 132259 and 132263 (scheduled run
+          # 49743286620): a date walk shifted by legacy's year-0 cursor onto
+          # a fractional-ms page end, and a rolled-back delete's inbound link
+          # and nested rows.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
@@ -654,6 +662,9 @@ jobs:
           # `fields` preload failing a $files view rule on a just-deleted file
           # and the stale-session rule never matching url-bearing results; it
           # fills the second two-job wave, so it costs no wall time.
+          # 105648 (scheduled run 49743286620) isn't pinned: it failed at round
+          # 124, past the PR's 80, on a read race that oneShot's barrier now
+          # waits out on every seed.
           FUZZ_STORAGE_SEEDS: "201 202 203 104830"
           FUZZ_STORAGE_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '160' || '80' }}
           # storage seeds wait on uploads / downloads; four at a time keeps

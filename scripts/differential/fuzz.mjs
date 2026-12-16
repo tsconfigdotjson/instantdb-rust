@@ -52,6 +52,7 @@ import {
   uuid,
 } from "./lib.mjs";
 import { buildValueEdges, compareValueEdges, runValueEdges } from "./value-edges.mjs";
+import { cutRolledBack, hollowProjection, mixedLookupShape, pinLeaves, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -1265,6 +1266,9 @@ async function runOn(serverName, script) {
 
   const queryResults = [];
   const adminResults = [];
+  // by adminResults index: the same query without its `fields`, for the
+  // admin-fields-hide-links exception only (never compared itself)
+  const adminWitness = {};
   let lastTxId = 0;
   let violations = 0;
   let txOk = 0;
@@ -1386,6 +1390,11 @@ async function runOn(serverName, script) {
         inference,
         ...adminQueryView(ar, op.q),
       });
+        const wq = withoutFields(op.q);
+        if (wq) {
+          const wr = await adminHttp(serverName, "/admin/query", { query: wq, "inference?": inference });
+          adminWitness[adminResults.length - 1] = adminQueryView(wr, wq).result;
+        }
       }
     } else if (op.kind === "paginate") {
       // Walk the pages with each server's own pageInfo cursors, and compare
@@ -1487,7 +1496,7 @@ async function runOn(serverName, script) {
   }
   await settle([conn], 500);
   conn.close();
-  return { queryResults, adminResults, violations, txOk, txOkBy, lookupTargets };
+  return { queryResults, adminResults, adminWitness, violations, txOk, txOkBy, lookupTargets };
 }
 
 // An error compares by type and status. Its message rides along
@@ -1587,61 +1596,8 @@ const idAttrIds = new Set(
 const refAttrIds = new Set(
   script[0].steps.filter(([o, a]) => o === "add-attr" && a["value-type"] === "ref").map(([, a]) => a.id),
 );
-const knownStepEntity = (e) =>
-  Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
-function mixedLookupCreateDelete(op) {
-  if (op?.kind !== "tx") return null;
-  const createdByLookup = new Set(
-    op.steps
-      .filter(([o, e]) => (o === "add-triple" || o === "deep-merge-triple") && Array.isArray(e) && idAttrIds.has(e[0]))
-      .map(([, e]) => e[1])
-      .filter((v) => typeof v === "string"),
-  );
-  const deletes = op.steps.filter(([o, e]) => o === "delete-entity" && typeof e === "string").map(([, e]) => e);
-  const targets = [...createdByLookup].filter((t) => deletes.includes(t));
-  // Exactly one lookup-created id is deleted, and it is the only delete step:
-  // the shape seed 32063 caught, without adding unrelated delete semantics.
-  if (targets.length !== 1 || deletes.length !== 1) return null;
-  const target = targets[0];
-  const entities = new Set([target]);
-  let hasUnrelatedWrite = false;
-  const unknownLookups = [];
-  for (const step of op.steps) {
-    const [kind, e] = step;
-    if (kind === "rule-params") continue;
-    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
-    // a link step's target (`fuzz.tags -> [tag.label, "green"]`, nightly
-    // seed 130445 tx 273): its reverse link changed too, so the rollback
-    // leaves it different as well. Resolved like an entity-position
-    // lookup; an unresolved one masks nothing.
-    const v = step[3];
-    if (["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) && refAttrIds.has(step[2]) && v != null) {
-      const linked = knownStepEntity(v);
-      if (linked) entities.add(linked);
-      else if (Array.isArray(v)) unknownLookups.push(v);
-    }
-    const entity = knownStepEntity(e);
-    if (!entity) {
-      // A non-id lookup step names no entity statically. Seed 31299 mixes
-      // such a step (`profile[lookup('handle', 'h4')]...`) into this shape.
-      // runOn resolves it on each server right before the tx
-      // (`lookupTargets`), and the exception masks the target only when both
-      // servers resolved it to the same scenario-chosen entity: nightly seed
-      // 32446's tx140 deep-merged `profile[lookup('handle', 'h0')].bio`,
-      // legacy rolled it back, Rust committed it, and a page walk at slot
-      // 177 read that bio. An unresolved lookup masks nothing, so every later
-      // read still compares that entity strictly.
-      if (Array.isArray(e)) {
-        unknownLookups.push(e);
-        continue;
-      }
-      return null;
-    }
-    entities.add(entity);
-    if (entity !== target) hasUnrelatedWrite = true;
-  }
-  return hasUnrelatedWrite || unknownLookups.length ? { target, entities: [...entities], unknownLookups } : null;
-}
+const knownStepEntity = (e) => stepEntity(e, idAttrIds);
+const mixedLookupCreateDelete = (op) => mixedLookupShape(op, idAttrIds, refAttrIds);
 // attr id -> [namespace, label], to read a lookup ref back as a where query
 const attrIdentity = new Map(
   script[0].steps
@@ -1871,6 +1827,12 @@ const rolledBackEntities = new Set();
 // attr id -> entities (canon) a rolled-back tx wrote that attr on, by
 // direct id or `id`-attr lookup (see rolledBackWindowShift)
 const rolledBackWrites = new Map();
+// namespace -> entities (canon) a rolled-back tx deleted there by direct id,
+// its target aside: legacy still has the row, this server doesn't
+const rolledBackDeletes = new Map();
+// every entity (canon) such a tx deleted, the target included: legacy also
+// keeps the links to it that the delete takes away (see cutRolledBack)
+const rolledBackDeleted = new Set();
 // A mixed lookup rollback tx's non-id lookup targets, kept only where both
 // servers resolved the same lookup to the same entity before the tx.
 function resolvedLookupTargets(slot) {
@@ -1904,6 +1866,13 @@ const allowedByException = (l, r) => {
         if (!["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) || typeof a !== "string" || !entity) continue;
         if (!rolledBackWrites.has(a)) rolledBackWrites.set(a, new Set());
         rolledBackWrites.get(a).add(canon(entity));
+      }
+      const { target, deletes } = mixedLookupCreateDelete(op);
+      for (const [e, etype] of deletes) {
+        rolledBackDeleted.add(canon(e));
+        if (e === target) continue;
+        if (!rolledBackDeletes.has(etype)) rolledBackDeletes.set(etype, new Set());
+        rolledBackDeletes.get(etype).add(canon(e));
       }
     }
   }
@@ -1945,48 +1914,19 @@ const RESULT_EXCEPTIONS = [
   },
 ];
 
-function diffLeaves(a, b, segs, out) {
-  if (canon(a) === canon(b)) return;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) {
-      out.push({ segs: [...segs, "length"], legacy: a.length, rust: b.length });
-      return;
-    }
-    for (let i = 0; i < a.length; i++) diffLeaves(a[i], b[i], [...segs, String(i)], out);
-    return;
-  }
-  if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
-    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
-      diffLeaves(a[k], b[k], [...segs, k], out);
-    }
-    return;
-  }
-  out.push({ segs, legacy: a, rust: b });
-}
-
-function setAtPath(v, segs, value) {
-  let cur = v;
-  for (let i = 0; i < segs.length - 1; i++) cur = cur[segs[i]];
-  cur[segs.at(-1)] = value;
-}
-
-const allowedResultException = (l, r) => {
+// Takes the leaves a result exception pins out of both entries (see
+// fuzz-exceptions.mjs pinLeaves): null when no exception covers the op or none
+// of its leaves differ. Whatever else differs is left for the other checks,
+// since one page can carry this defect and another documented one at once
+// (nightly seed 131915, slot 348: a `last` page ordered by tstr, with
+// legacy's wrong has-next flag, that also read an entity a rolled-back mixed
+// lookup tx wrote).
+const withoutPinnedLeaves = (l, r) => {
   const op = script[l?.i];
   if (l?.i !== r?.i || !op) return null;
   const ex = RESULT_EXCEPTIONS.find((x) => x.matches(op));
-  if (!ex) return null;
-  const leaves = [];
-  diffLeaves(l, r, [], leaves);
-  if (!leaves.length) return null;
-  if (!leaves.every((x) => ex.allows(x.segs) && ex.pairs.some(([a, b]) => x.legacy === a && x.rust === b))) {
-    return null;
-  }
-  for (const x of leaves) {
-    setAtPath(l, x.segs, null);
-    setAtPath(r, x.segs, null);
-  }
-  exceptionHits[ex.name] = (exceptionHits[ex.name] ?? 0) + leaves.length;
-  return ex;
+  const pinned = ex && pinLeaves(l, r, ex);
+  return pinned ? { ...pinned, name: ex.name } : null;
 };
 
 // Legacy's delete-entity-multi! can remove a triple a deep-merge step wrote
@@ -2237,24 +2177,37 @@ function legacyStaleRetractAfterDeepMerge(l, r) {
 
 // Reads after a matched mixed lookup rollback differ only because legacy kept
 // the pre-tx rows for entities the tx wrote (and Rust applied the new ones).
-// Mask exactly those entities' triples on both sides; every other triple, the
-// query shape and every error still have to match. This is deliberately
-// entity-scoped: it covers both changed values and page membership/order
-// shifts caused by the rolled-back writes.
-const maskRolledBack = (entry) => {
-  if (!rolledBackEntities.size || !entry) return entry;
-  const keep = (triples) => triples?.filter(([e]) => !rolledBackEntities.has(canon(e)));
-  const maskPage = (page) =>
-    page?.result ? { ...page, result: { ...page.result, triples: keep(page.result.triples) } } : page;
-  if (entry.result) return { ...entry, result: { ...entry.result, triples: keep(entry.result.triples) } };
-  if (entry.pages || entry.inclusivePage) {
-    return {
-      ...entry,
-      ...(entry.pages ? { pages: entry.pages.map(maskPage) } : {}),
-      ...(entry.inclusivePage ? { inclusivePage: maskPage(entry.inclusivePage) } : {}),
-    };
+// Cut exactly those rows out of both sides (fuzz-exceptions.mjs
+// cutRolledBack); every other triple, the query shape and every error still
+// have to match.
+const attrIdOf = (ns, label) => [...attrIdentity].find(([, [n, l]]) => n === ns && l === label)?.[0];
+const maskRolledBack = (l, r) => {
+  if (!rolledBackEntities.size || !l || !r) return [l, r];
+  const op = script[l.i];
+  const namespaces = op?.kind === "paginate" ? [op.ns] : Object.keys(op?.q ?? l.q ?? {});
+  const scope = {
+    entities: rolledBackEntities,
+    deleted: rolledBackDeleted,
+    refAttrIds,
+    rootIdAttrs: new Set(namespaces.map((ns) => attrIdOf(ns, "id"))),
+  };
+  const maskPage = (a, b) => {
+    if (!a?.result && !b?.result) return [a, b];
+    const [ta, tb] = cutRolledBack(a?.result?.triples ?? [], b?.result?.triples ?? [], scope);
+    const put = (page, triples) => (page?.result?.triples ? { ...page, result: { ...page.result, triples } } : page);
+    return [put(a, ta), put(b, tb)];
+  };
+  [l, r] = maskPage(l, r);
+  if (l.pages && r.pages) {
+    const pairs = Array.from({ length: Math.max(l.pages.length, r.pages.length) }, (_, k) => maskPage(l.pages[k], r.pages[k]));
+    const side = (k) => pairs.map((p) => p[k]).filter((p) => p !== undefined);
+    [l, r] = [{ ...l, pages: side(0) }, { ...r, pages: side(1) }];
   }
-  return entry;
+  if (l.inclusivePage && r.inclusivePage) {
+    const [a, b] = maskPage(l.inclusivePage, r.inclusivePage);
+    [l, r] = [{ ...l, inclusivePage: a }, { ...r, inclusivePage: b }];
+  }
+  return [l, r];
 };
 
 // A window read (a page walk, or a query with limit / first / last /
@@ -2272,7 +2225,9 @@ const maskRolledBack = (entry) => {
 //   - the read is a window (page walk, or limit / first / last / offset)
 //     on one namespace, with no error on either side;
 //   - movers: the entities a rolled-back tx wrote (by direct id or id
-//     lookup) one of the read's order / where attrs on; at least one;
+//     lookup) one of the read's order / where attrs on, or deleted from the
+//     read's namespace by direct id (a delete takes the row out of every
+//     window; seed 131903's tx 393); at least one;
 //   - page by page: the same page count, the same non-triple fields, and
 //     every entity both sides return (root or nested) has identical
 //     triples unless it is a recorded rolled-back entity;
@@ -2281,8 +2236,8 @@ const maskRolledBack = (entry) => {
 //     (each mover enters or leaves the window once, pushing one row out or
 //     in);
 //   - the same number of roots on both sides, and then the same page flags,
-//     unless a mover's attr is in the where (only a filter changes how many
-//     rows match; that window may run out first).
+//     unless a mover's attr is in the where or a mover was deleted (only
+//     those change how many rows match; that window may run out first).
 function rolledBackWindowShift(l, r) {
   const op = script[l?.i];
   if (!rolledBackEntities.size || l?.i !== r?.i || l.error || r.error) return false;
@@ -2302,7 +2257,7 @@ function rolledBackWindowShift(l, r) {
     orderLabel = Object.keys($.order ?? {})[0];
     where = $.where;
   } else return false;
-  const attrOf = (label) => [...attrIdentity].find(([, [n, l2]]) => n === ns && l2 === label)?.[0];
+  const attrOf = (label) => attrIdOf(ns, label);
   const whereLabels = new Set();
   for (const [k] of whereEntries(where ?? {})) {
     if (k.startsWith("$") || k === "or" || k === "and") continue;
@@ -2314,10 +2269,12 @@ function rolledBackWindowShift(l, r) {
   // so it bounds how many rows only one side may hold.
   const movers = new Set();
   for (const label of readLabels) for (const e of rolledBackWrites.get(attrOf(label)) ?? []) movers.add(e);
+  const deleted = rolledBackDeletes.get(ns) ?? new Set();
+  for (const e of deleted) movers.add(e);
   if (!movers.size) return false;
-  // only a mover on a filtered attr changes how many rows match; one that
-  // only reorders leaves every page the same size
-  const filterMoved = [...whereLabels].some((label) => rolledBackWrites.has(attrOf(label)));
+  // only a mover on a filtered attr, or a deleted row, changes how many rows
+  // match; one that only reorders leaves every page the same size
+  const filterMoved = deleted.size > 0 || [...whereLabels].some((label) => rolledBackWrites.has(attrOf(label)));
   const idAttr = attrOf("id");
   if (!idAttr) return false;
   const pages = (e) => (e.pages ? e.pages : e.result ? [{ result: e.result }] : null);
@@ -2327,6 +2284,8 @@ function rolledBackWindowShift(l, r) {
   const byEntity = (triples) => {
     const m = new Map();
     for (const t of triples ?? []) {
+      // a link the rolled-back delete took away (cutRolledBack)
+      if (refAttrIds.has(t[1]) && rolledBackDeleted.has(canon(t[2]))) continue;
       const k = canon(t[0]);
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(canon(t));
@@ -2379,11 +2338,15 @@ const adminSkipOps = new Set();
 let adminTaintedFrom = Infinity;
 const n = Math.max(legacy.queryResults.length, rust.queryResults.length);
 for (let i = 0; i < n; i++) {
-  const l = legacy.queryResults[i], r = rust.queryResults[i];
+  let l = legacy.queryResults[i], r = rust.queryResults[i];
   if (canon(comparable(l)) !== canon(comparable(r))) {
-    if (allowedResultException(l, r)) {
-      adminSkipOps.add(l?.i ?? r?.i);
-      continue;
+    const pinned = withoutPinnedLeaves(l, r);
+    if (pinned) {
+      exceptionHits[pinned.name] = (exceptionHits[pinned.name] ?? 0) + pinned.count;
+      adminSkipOps.add(l.i);
+      l = pinned.l;
+      r = pinned.r;
+      if (canon(comparable(l)) === canon(comparable(r))) continue;
     }
     if (allowedByException(l, r)) {
       adminSkipOps.add(l?.i ?? r?.i);
@@ -2402,7 +2365,8 @@ for (let i = 0; i < n; i++) {
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
       continue;
     }
-    if (canon(comparable(maskRolledBack(l))) === canon(comparable(maskRolledBack(r)))) {
+    const [maskedL, maskedR] = maskRolledBack(l, r);
+    if (canon(comparable(maskedL)) === canon(comparable(maskedR))) {
       exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
       console.log(`ignoring rolled-back mixed-lookup writes at slot ${i}; only their entities differ`);
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
@@ -2413,7 +2377,8 @@ for (let i = 0; i < n; i++) {
       continue;
     }
     const msgs = l?.error || r?.error ? `\n  messages: legacy ${JSON.stringify(l?.error?.message)} / rust ${JSON.stringify(r?.error?.message)}` : "";
-    console.error(`query mismatch at slot ${i}:\n  legacy: ${JSON.stringify(l)}\n  rust:   ${JSON.stringify(r)}${msgs}`);
+    // the replies as they came, pinned leaves included
+    console.error(`query mismatch at slot ${i}:\n  legacy: ${JSON.stringify(legacy.queryResults[i])}\n  rust:   ${JSON.stringify(rust.queryResults[i])}${msgs}`);
     mismatches++;
   }
 }
@@ -2448,6 +2413,20 @@ const adminAggregateException = (l, r) => {
   return true;
 };
 
+// Another named one: legacy loses the nested links of an entity that has no
+// triple for `id` or any projected attr (fuzz-exceptions.mjs
+// hollowProjection). Only a generated query's tree qualifies, and only when
+// legacy's own answer without the `fields` (its witness) names the links this
+// server returned.
+const adminFieldsHideLinks = (l, r, witness) => {
+  if (l?.kind !== "admin-query" || l.status !== 200 || r?.status !== 200) return false;
+  const { result: lres, ...lrest } = l;
+  const { result: rres, ...rrest } = r;
+  if (canon(lrest) !== canon(rrest) || !hollowProjection(l.q, lres, rres, witness)) return false;
+  exceptionHits["admin-fields-hide-links"] = (exceptionHits["admin-fields-hide-links"] ?? 0) + 1;
+  return true;
+};
+
 let adminMismatches = 0;
 const adminN = Math.max(legacy.adminResults.length, rust.adminResults.length);
 for (let k = 0; k < adminN; k++) {
@@ -2462,6 +2441,7 @@ for (let k = 0; k < adminN; k++) {
     continue;
   }
   if (adminAggregateException(l, r)) continue;
+  if (adminFieldsHideLinks(l, r, legacy.adminWitness[k])) continue;
   adminMismatches++;
   if (adminMismatches > 12) continue;
   const shape = l?.kind ?? r?.kind ?? "?";
@@ -2630,7 +2610,8 @@ for (const [slot, label] of [
 }
 const finalL = legacy.queryResults.at(-1);
 const finalR = rust.queryResults.at(-1);
-const finalMatch = canon(maskRolledBack(finalL)?.result) === canon(maskRolledBack(finalR)?.result);
+const [maskedFinalL, maskedFinalR] = maskRolledBack(finalL, finalR);
+const finalMatch = canon(maskedFinalL?.result) === canon(maskedFinalR?.result);
 if (!finalMatch) {
   console.error("FINAL full-table results differ between servers");
 }
