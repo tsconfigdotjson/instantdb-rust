@@ -76,7 +76,7 @@ assert.equal(hollow([{ id: "f24", owner: null }], [{ id: "f24", owner: cy }]), f
 assert.equal(hollow([{ tnum: 1, owner: null }], [{ tnum: 1, owner: cy }]), false, "an entity with a projected value");
 assert.equal(hollow([], [{ owner: cy }]), false, "a missing entity");
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], { fuzz: [full24] }), false, "legacy's witness only has it with an id");
-assert.equal(hollow([{ owner: null }], [{ owner: cy }], undefined), false, "no witness");
+assert.equal(hollow([{ owner: null }], [{ owner: cy }], null), false, "no witness");
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], full, { fuzz: { $: {}, owner: {} } }), false, "no fields projection");
 assert.equal(hollow([full24], [full24]), false, "nothing differs");
 
