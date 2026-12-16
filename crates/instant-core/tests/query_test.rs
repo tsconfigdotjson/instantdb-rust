@@ -931,6 +931,44 @@ async fn fields_projection() {
     assert!(!keys.contains(&"age".to_string()));
 }
 
+/// A `fields` projection doesn't change what a nested link points to. Legacy
+/// joins a child form to its parent's projected rows, so an entity with no
+/// triple for `id` or any projected attr loses its links there (core fuzz
+/// seed 131924, docs/PARITY.md); here it keeps them.
+#[tokio::test]
+async fn fields_projection_keeps_links_of_an_entity_without_those_fields() {
+    let pool = pool().await;
+    let fx = fixture(&pool).await;
+    let attrs = attrs_of(&pool, fx.app).await;
+    // a link step alone: no id triple, nothing but the link
+    let ghost = Uuid::new_v4();
+    transact_json(
+        &pool,
+        fx.app,
+        json!([[
+            "add-triple",
+            ghost,
+            attrs.by_fwd_name("posts", "author").unwrap().id,
+            fx.users["alice"]
+        ]]),
+    )
+    .await
+    .unwrap();
+    for opts in [
+        json!({"where": {"author.handle": "alice"}}),
+        json!({"where": {"author.handle": "alice"}, "fields": ["title"]}),
+    ] {
+        let res = run_query(&pool, fx.app, json!({"posts": {"$": opts, "author": {}}})).await;
+        let node = res.forms[0]
+            .entities
+            .iter()
+            .find(|e| e.eid == ghost)
+            .expect("the where clause matches the id-less post");
+        let author: Vec<Uuid> = node.children[0].entities.iter().map(|e| e.eid).collect();
+        assert_eq!(author, vec![fx.users["alice"]], "{opts}");
+    }
+}
+
 #[tokio::test]
 async fn ws_result_shape() {
     let pool = pool().await;

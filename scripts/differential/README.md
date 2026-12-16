@@ -334,7 +334,12 @@ rotation doesn't run it twice).
   the tx deletes, next to a deep-merge through the helper's handle lookup,
   followed by a read of the helper. The run fails unless that tx hits the
   exception, the helper resolves and is masked, and the read still shows
-  legacy without the bio and this server with it.
+  legacy without the bio and this server with it. The tx may also delete
+  other entities by direct id (nightly seed 131903's tx 393 deletes fuzz
+  #27): legacy keeps those rows, so they are masked like its other writes and
+  count as movers of every window over their namespace.
+  The shape matcher, the leaf pinning and the admin projection check below
+  live in `fuzz-exceptions.mjs`, pinned by `fuzz-exceptions.test.mjs`.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
   a batch with an unknown attr and a missing link-value lookup may make
   legacy raise the attr `sql-raise` instead of the lookup error, depending
@@ -360,7 +365,18 @@ rotation doesn't run it twice).
   (`->json` of the cursor-row keyword, datalog.clj:2360-2385). The rows and
   cursors match this server, and the exception pins the legacy/rust boolean
   pair (true/false or false/true). fuzz-perms applies the same exception to
-  exactly those flags of those branches (`stringFlagBranches`).
+  exactly those flags of those branches (`stringFlagBranches`). The pinned
+  flags are taken out first and whatever else differs on that page goes
+  through the other checks, so a page can carry this defect and a rolled-back
+  entity at once (nightly seed 131915 slot 348).
+  `admin-fields-hide-links` (the admin `/admin/query` mirror): legacy joins a
+  nested form to its parent's `fields` rows, so an entity with no `id` triple
+  and none of the projected attrs loses its nested links (nightly seed 131924
+  op 330: `{owner: null}` for an entity matched through that owner). Every
+  mirrored query with `fields` and nested links is also asked without the
+  `fields`; the exception needs legacy's object to hold only empty links, and
+  this server's links to equal an id-less entity's links in legacy's own
+  answer without the projection.
   `legacy-stale-retract-after-deep-merge`: legacy hashes `value_md5` from
   the raw client JSON on add / retract but from canonical jsonb text after
   a deep-merge, so retracting the same object value leaves the merged triple
@@ -494,10 +510,10 @@ rotation doesn't run it twice).
   a fixed-probe exception that stops firing fails the seed, counted only on
   a seed whose slice holds its probe.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs forty-three seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs forty-six seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915 and 131924); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
