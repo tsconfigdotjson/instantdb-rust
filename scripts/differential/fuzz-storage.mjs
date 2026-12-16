@@ -54,6 +54,7 @@ import {
   makeIdFactory,
   normalize,
   psql,
+  psqlRows,
   settle,
   uuid,
 } from "./lib.mjs";
@@ -87,6 +88,8 @@ const RULES_SETTLE_MS = 1500;
 const CHECKPOINT_QUIET_MS = 3000;
 const CHECKPOINT_RESETTLE_MS = 2500;
 const LEGACY_RESETTLE_MS = 1500;
+// how long a one-shot socket read waits for legacy's invalidator (oneShot)
+const BARRIER_DEADLINE_MS = 10000;
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
@@ -871,18 +874,49 @@ async function runOn(serverName, plan) {
     return out;
   };
 
+  // Read barrier: legacy's upload / delete / link routes answer as soon as
+  // Postgres commits, before its invalidator has evicted the shared datalog
+  // cache, so a one-shot add-query right behind one can return the cached
+  // pre-write result of a query a live session holds (nightly seed 105648:
+  // guest/rand-105648-5.txt uploaded again at op 200, and the page at op 201
+  // still had the url of the previous upload's bytes). The eviction and the
+  // `processed-tx-id` its add-query-ok carries move together, so a legacy
+  // read behind the newest committed tx is asked again, as in the value-edge
+  // battery (value-edges.mjs socketQuery; docs/PARITY.md,
+  // `add-query-ok.processed-tx-id` freshness). Past the deadline it is
+  // compared as it is. This server's reads must already show every committed
+  // write, so they are never asked again.
+  let reasked = 0;
+  let expired = 0;
   const oneShot = async (session, q) => {
+    if (serverName !== "legacy") return (await askOnce(session, q)).answer;
+    const minTx = Number(psqlRows(db, `SELECT coalesce(max(id), 0) FROM transactions WHERE app_id = '${appId}'`)[0][0]);
+    for (const deadline = Date.now() + BARRIER_DEADLINE_MS; ; ) {
+      const { answer, processedTx } = await askOnce(session, q);
+      if (answer.error || processedTx >= minTx) return answer;
+      if (Date.now() >= deadline) {
+        expired++;
+        return answer;
+      }
+      reasked++;
+      await sleep(50);
+    }
+  };
+  const askOnce = async (session, q) => {
     const c = await openConn(session, ":query");
     try {
       const ceid = c.send({ "client-event-id": uuid(), op: "add-query", q });
       const r = await c.waitFor((m) => ["add-query-ok", "error"].includes(m.op) && m["client-event-id"] === ceid, 20000);
       if (r.op === "add-query-ok") {
         return {
-          result: await projectSocketResult(r.result, q, files),
-          rawInfo: rawPageInfo(r.result, q),
+          processedTx: r["processed-tx-id"],
+          answer: {
+            result: await projectSocketResult(r.result, q, files),
+            rawInfo: rawPageInfo(r.result, q),
+          },
         };
       }
-      return { error: errSocket(r) };
+      return { answer: { error: errSocket(r) } };
     } finally {
       c.close();
     }
@@ -1117,6 +1151,7 @@ async function runOn(serverName, plan) {
   await fold();
   for (const c of allConns) c.close();
   console.log(`[${serverName}] ${reregistered} legacy re-registered removed queries, ${URL_SHAPES.size} download url shapes`);
+  if (reasked) console.log(`[${serverName}] read barrier: asked again ${reasked} time(s) behind the tx watermark, ${expired} read(s) still behind at the deadline (informational)`);
   return { outcomes, fresh };
 }
 

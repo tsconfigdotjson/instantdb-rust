@@ -52,7 +52,7 @@ import {
   uuid,
 } from "./lib.mjs";
 import { buildValueEdges, compareValueEdges, runValueEdges } from "./value-edges.mjs";
-import { hollowProjection, mixedLookupShape, pinLeaves, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, hollowProjection, mixedLookupShape, pinLeaves, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -1827,9 +1827,12 @@ const rolledBackEntities = new Set();
 // attr id -> entities (canon) a rolled-back tx wrote that attr on, by
 // direct id or `id`-attr lookup (see rolledBackWindowShift)
 const rolledBackWrites = new Map();
-// namespace -> entities (canon) a rolled-back tx deleted there by direct id:
-// legacy still has the row, this server doesn't
+// namespace -> entities (canon) a rolled-back tx deleted there by direct id,
+// its target aside: legacy still has the row, this server doesn't
 const rolledBackDeletes = new Map();
+// every entity (canon) such a tx deleted, the target included: legacy also
+// keeps the links to it that the delete takes away (see cutRolledBack)
+const rolledBackDeleted = new Set();
 // A mixed lookup rollback tx's non-id lookup targets, kept only where both
 // servers resolved the same lookup to the same entity before the tx.
 function resolvedLookupTargets(slot) {
@@ -1866,7 +1869,8 @@ const allowedByException = (l, r) => {
       }
       const { target, deletes } = mixedLookupCreateDelete(op);
       for (const [e, etype] of deletes) {
-        if (e === target) continue; // in neither database after the tx
+        rolledBackDeleted.add(canon(e));
+        if (e === target) continue;
         if (!rolledBackDeletes.has(etype)) rolledBackDeletes.set(etype, new Set());
         rolledBackDeletes.get(etype).add(canon(e));
       }
@@ -2173,24 +2177,37 @@ function legacyStaleRetractAfterDeepMerge(l, r) {
 
 // Reads after a matched mixed lookup rollback differ only because legacy kept
 // the pre-tx rows for entities the tx wrote (and Rust applied the new ones).
-// Mask exactly those entities' triples on both sides; every other triple, the
-// query shape and every error still have to match. This is deliberately
-// entity-scoped: it covers both changed values and page membership/order
-// shifts caused by the rolled-back writes.
-const maskRolledBack = (entry) => {
-  if (!rolledBackEntities.size || !entry) return entry;
-  const keep = (triples) => triples?.filter(([e]) => !rolledBackEntities.has(canon(e)));
-  const maskPage = (page) =>
-    page?.result ? { ...page, result: { ...page.result, triples: keep(page.result.triples) } } : page;
-  if (entry.result) return { ...entry, result: { ...entry.result, triples: keep(entry.result.triples) } };
-  if (entry.pages || entry.inclusivePage) {
-    return {
-      ...entry,
-      ...(entry.pages ? { pages: entry.pages.map(maskPage) } : {}),
-      ...(entry.inclusivePage ? { inclusivePage: maskPage(entry.inclusivePage) } : {}),
-    };
+// Cut exactly those rows out of both sides (fuzz-exceptions.mjs
+// cutRolledBack); every other triple, the query shape and every error still
+// have to match.
+const attrIdOf = (ns, label) => [...attrIdentity].find(([, [n, l]]) => n === ns && l === label)?.[0];
+const maskRolledBack = (l, r) => {
+  if (!rolledBackEntities.size || !l || !r) return [l, r];
+  const op = script[l.i];
+  const namespaces = op?.kind === "paginate" ? [op.ns] : Object.keys(op?.q ?? l.q ?? {});
+  const scope = {
+    entities: rolledBackEntities,
+    deleted: rolledBackDeleted,
+    refAttrIds,
+    rootIdAttrs: new Set(namespaces.map((ns) => attrIdOf(ns, "id"))),
+  };
+  const maskPage = (a, b) => {
+    if (!a?.result && !b?.result) return [a, b];
+    const [ta, tb] = cutRolledBack(a?.result?.triples ?? [], b?.result?.triples ?? [], scope);
+    const put = (page, triples) => (page?.result?.triples ? { ...page, result: { ...page.result, triples } } : page);
+    return [put(a, ta), put(b, tb)];
+  };
+  [l, r] = maskPage(l, r);
+  if (l.pages && r.pages) {
+    const pairs = Array.from({ length: Math.max(l.pages.length, r.pages.length) }, (_, k) => maskPage(l.pages[k], r.pages[k]));
+    const side = (k) => pairs.map((p) => p[k]).filter((p) => p !== undefined);
+    [l, r] = [{ ...l, pages: side(0) }, { ...r, pages: side(1) }];
   }
-  return entry;
+  if (l.inclusivePage && r.inclusivePage) {
+    const [a, b] = maskPage(l.inclusivePage, r.inclusivePage);
+    [l, r] = [{ ...l, inclusivePage: a }, { ...r, inclusivePage: b }];
+  }
+  return [l, r];
 };
 
 // A window read (a page walk, or a query with limit / first / last /
@@ -2240,7 +2257,7 @@ function rolledBackWindowShift(l, r) {
     orderLabel = Object.keys($.order ?? {})[0];
     where = $.where;
   } else return false;
-  const attrOf = (label) => [...attrIdentity].find(([, [n, l2]]) => n === ns && l2 === label)?.[0];
+  const attrOf = (label) => attrIdOf(ns, label);
   const whereLabels = new Set();
   for (const [k] of whereEntries(where ?? {})) {
     if (k.startsWith("$") || k === "or" || k === "and") continue;
@@ -2267,6 +2284,8 @@ function rolledBackWindowShift(l, r) {
   const byEntity = (triples) => {
     const m = new Map();
     for (const t of triples ?? []) {
+      // a link the rolled-back delete took away (cutRolledBack)
+      if (refAttrIds.has(t[1]) && rolledBackDeleted.has(canon(t[2]))) continue;
       const k = canon(t[0]);
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(canon(t));
@@ -2346,7 +2365,8 @@ for (let i = 0; i < n; i++) {
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
       continue;
     }
-    if (canon(comparable(maskRolledBack(l))) === canon(comparable(maskRolledBack(r)))) {
+    const [maskedL, maskedR] = maskRolledBack(l, r);
+    if (canon(comparable(maskedL)) === canon(comparable(maskedR))) {
       exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
       console.log(`ignoring rolled-back mixed-lookup writes at slot ${i}; only their entities differ`);
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
@@ -2590,7 +2610,8 @@ for (const [slot, label] of [
 }
 const finalL = legacy.queryResults.at(-1);
 const finalR = rust.queryResults.at(-1);
-const finalMatch = canon(maskRolledBack(finalL)?.result) === canon(maskRolledBack(finalR)?.result);
+const [maskedFinalL, maskedFinalR] = maskRolledBack(finalL, finalR);
+const finalMatch = canon(maskedFinalL?.result) === canon(maskedFinalR?.result);
 if (!finalMatch) {
   console.error("FINAL full-table results differ between servers");
 }

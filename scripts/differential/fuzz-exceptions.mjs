@@ -72,6 +72,55 @@ export function mixedLookupShape(op, idAttrIds, refAttrIds) {
   return hasUnrelatedWrite || unknownLookups.length ? { target, entities: [...entities], deletes, unknownLookups } : null;
 }
 
+// The rows a page holds only because legacy rolled a mixed lookup tx back (or
+// lacks because this server committed it), taken out of both servers' triples
+// of one page. Cut are
+//   - every triple of an entity the tx names (`entities`);
+//   - every link to an entity it deleted (`deleted`): the delete takes the
+//     inbound links with it, so an entity the tx never names loses one too
+//     (nightly seed 132263: tx 27 deletes profile #39, and at slot 30 only
+//     legacy still has #22's link to it);
+//   - an entity only one side returned whose every link to the rest of that
+//     page was cut: a nested row reached through such a link alone (same
+//     seed, slot 55: tag #34 under the rolled-back #23). A root of the query
+//     (`rootIdAttrs`) is never cut this way.
+// Everything else is still compared.
+export function cutRolledBack(legacy, rust, { entities, deleted, refAttrIds, rootIdAttrs }) {
+  const isLink = ([, a, v]) => refAttrIds.has(a) && typeof v === "string";
+  const cut = (t) => entities.has(canon(t[0])) || (isLink(t) && deleted.has(canon(t[2])));
+  const side = (mine, other) => {
+    const theirs = new Set(other.map(([e]) => canon(e)));
+    const here = new Set(mine.map(([e]) => canon(e)));
+    const roots = new Set(mine.filter(([, a]) => rootIdAttrs.has(a)).map(([e]) => canon(e)));
+    const orphans = new Set();
+    const links = mine.filter((t) => isLink(t) && here.has(canon(t[0])));
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const e of here) {
+        if (theirs.has(e) || roots.has(e) || entities.has(e) || orphans.has(e)) continue;
+        let reachedByCut = false;
+        let reachedByKept = false;
+        for (const t of links) {
+          const from = canon(t[0]);
+          const to = canon(t[2]);
+          if (from !== e && to !== e) continue;
+          const end = from === e ? to : from;
+          if (cut(t) || orphans.has(end)) reachedByCut = true;
+          // a link to an entity this page doesn't return says nothing about
+          // how the row got here
+          else if (here.has(end)) reachedByKept = true;
+        }
+        if (reachedByCut && !reachedByKept) {
+          orphans.add(e);
+          grew = true;
+        }
+      }
+    }
+    return mine.filter((t) => !cut(t) && !orphans.has(canon(t[0])));
+  };
+  return [side(legacy, rust), side(rust, legacy)];
+}
+
 export function diffLeaves(a, b, segs = [], out = []) {
   if (canon(a) === canon(b)) return out;
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -175,4 +224,21 @@ export function hollowProjection(q, legacy, rust, witness) {
     explained = true;
   }
   return explained;
+}
+
+// The entities a `date` page walk of this server skipped because a page ended
+// on a fractional epoch ms. Both servers read a number cursor as legacy's
+// `Instant/ofEpochMilli` does, truncated toward zero, so after `-0.5`
+// ascending (or `1.5` descending) the next page starts at 0 (or 1) and the
+// rows tied with the cursor are never returned. Legacy's walk skips them the
+// same way when one of its pages ends there, but a documented difference on
+// an earlier page shifts the two walks' page ends (nightly seed 132259: after
+// a year-0 cursor, only this server's page 22 ended on the first of two
+// `-0.5` rows).
+//   ends     the end-cursor date of each page of this server's walk
+//   missing  [entity, date] of each row only legacy reached
+// Returns the missing entities whose date is the very number of such an end.
+export function skippedByTruncatedCursor(ends, missing, dir) {
+  const skipping = new Set(ends.filter((v) => typeof v === "number" && !Number.isInteger(v) && (dir === "desc" ? v > 0 : v < 0)));
+  return missing.filter(([, v]) => skipping.has(v)).map(([e]) => e);
 }

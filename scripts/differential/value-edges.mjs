@@ -24,6 +24,7 @@
 // untouched). Ids are all precomputed when the plan is built.
 
 import { canon, connect, isFixedId, RAW_FRAME as RAW, settle, uuid } from "./lib.mjs";
+import { skippedByTruncatedCursor } from "./fuzz-exceptions.mjs";
 
 // ---------------------------------------------------------------------------
 // raw JSON in, lossless JSON out
@@ -485,6 +486,12 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
   // a JS client holds it)
   for (const key of ["num", "str", "date", "bool", "unum", "ustr"]) {
     for (const dir of ["asc", "desc"]) at(`walk ${key} ${dir}`, "walk", { key, dir, size: 7 });
+  }
+  // a fractional date cursor: both servers truncate it toward zero, so the
+  // rows tied with it (the `-0.5` ones, in the slice that writes them) are
+  // not on the next page. skippedByTruncatedCursor counts on that.
+  for (const [dir, v] of [["asc", -0.5], ["desc", 1.5]]) {
+    at(`page after date cursor ${v} ${dir}`, "q", { q: { [NS]: { $: { order: { date: dir }, first: 3, after: ["00000000-0000-4000-8000-000000000000", A.date, v, 1] } } } });
   }
   for (const key of ["num", "str", "date"]) {
     for (const dir of ["asc", "desc"]) {
@@ -1149,6 +1156,13 @@ const opTail = (at) => {
   const i = at.findIndex((x) => typeof x === "string" && WHERE_OPS.has(x));
   return i < 0 ? [] : at.slice(i);
 };
+// the number of a float token's lossless projection ({"#num": "d:1.5",
+// "#int": false}), null for anything else
+const floatToken = (v) => {
+  const num = v !== null && typeof v === "object" && v["#int"] === false ? v["#num"] : undefined;
+  const n = typeof num === "string" && num.startsWith("d:") ? Number(num.slice(2)) : NaN;
+  return Number.isFinite(n) ? n : null;
+};
 // entity ids of a walk's pages, in walk order
 const walkEntities = (w) => (w?.pages ?? []).flatMap((p) => [...pageEntities(p?.result).keys()]);
 
@@ -1222,11 +1236,14 @@ export const VALUE_EXCEPTIONS = [
     // rows short of legacy's end (core fuzz seed 128258: a size-3 date walk
     // whose page 21 ended on one of two year-1 rows; legacy skipped the
     // other and reached one row further by page 25): only rows of legacy's
-    // last page, no more of them than legacy skipped, may be missing.
+    // last page, no more of them than legacy skipped, may be missing. Rows
+    // this server skipped because a page of its own walk ended on a
+    // fractional ms, which legacy truncates the same way, aren't counted
+    // either (skippedByTruncatedCursor, nightly seed 132259).
     name: "legacy-date-cursor-bound",
     fixed: false,
     matches: (st) => st.k === "walk" && st.key === "date",
-    allows: (l, r, _st, plan) => {
+    allows: (l, r, st, plan) => {
       if (!l?.pages || !r?.pages || !r.pages.every((p) => p?.result)) return false;
       let k = 0;
       while (k < Math.min(l.pages.length, r.pages.length) && canon(l.pages[k]) === canon(r.pages[k])) k++;
@@ -1236,7 +1253,13 @@ export const VALUE_EXCEPTIONS = [
       const lw = walkEntities(l);
       const rw = walkEntities(r);
       const reached = new Set(rw);
-      const missing = lw.filter((e) => !reached.has(e));
+      const endDate = (p) => floatToken(p?.result?.pageInfo?.[plan.ns]?.["end-cursor"]?.[2]);
+      const dates = new Map();
+      for (const p of l.pages) for (const [e, a, v] of p?.result?.triples ?? []) if (a === plan.attrs.date) dates.set(e, floatToken(v));
+      const unreached = lw.filter((e) => !reached.has(e)).map((e) => [e, dates.get(e)]);
+      // the pages after the shift; the last one's cursor was never sent
+      const truncated = new Set(skippedByTruncatedCursor(r.pages.slice(k, -1).map(endDate), unreached, st.dir));
+      const missing = unreached.map(([e]) => e).filter((e) => !truncated.has(e));
       if (missing.length === 0) return true;
       const capped = l.pages.length === WALK_MAX_PAGES && r.pages.length === WALK_MAX_PAGES;
       const legacyReached = new Set(lw);
@@ -1252,12 +1275,8 @@ export const VALUE_EXCEPTIONS = [
         const ents = [...pageEntities(r.pages[k]?.result).keys()];
         const again = ents.filter((e) => seen.has(e)).length;
         if (again) {
-          const prevEnd = r.pages[k - 1]?.result?.pageInfo?.[plan.ns]?.["end-cursor"]?.[2];
-          // a number cursor value is a lossless projection: {"#num":
-          // "d:1.5", "#int": false} for a non-integer token
-          const num = prevEnd !== null && typeof prevEnd === "object" ? prevEnd["#num"] : undefined;
-          const ms = typeof num === "string" && num.startsWith("d:") ? Number(num.slice(2)) : NaN;
-          if (prevEnd?.["#int"] !== false || !Number.isFinite(ms) || Number.isInteger(ms)) return false;
+          const ms = endDate(r.pages[k - 1]);
+          if (ms === null || Number.isInteger(ms)) return false;
           repeated += again;
         }
         for (const e of ents) seen.add(e);

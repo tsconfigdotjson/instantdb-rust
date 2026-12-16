@@ -337,7 +337,12 @@ rotation doesn't run it twice).
   legacy without the bio and this server with it. The tx may also delete
   other entities by direct id (nightly seed 131903's tx 393 deletes fuzz
   #27): legacy keeps those rows, so they are masked like its other writes and
-  count as movers of every window over their namespace.
+  count as movers of every window over their namespace. A delete takes the
+  links to its entity with it, so those links are cut on both sides too, and
+  a nested row only one side returned is cut when nothing but a cut link
+  reaches it (`cutRolledBack`; nightly seed 132263: #22's link to the deleted
+  profile #39, and tag #34 under #23). A root of the query is never cut that
+  way.
   The shape matcher, the leaf pinning and the admin projection check below
   live in `fuzz-exceptions.mjs`, pinned by `fuzz-exceptions.test.mjs`.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
@@ -510,10 +515,10 @@ rotation doesn't run it twice).
   a fixed-probe exception that stops firing fails the seed, counted only on
   a seed whose slice holds its probe.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs forty-six seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs forty-eight seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915 and 131924); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259 and 132263); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
@@ -812,7 +817,13 @@ rotation doesn't run it twice).
   outcomes (before seed 104830 a stale legacy session holding a download url
   was never recognised). A checkpoint mismatch also names the differing rows per subscription
   (legacy-only / rust-only triples) and both fresh probes, since the full
-  state dump is too large to reach them. `node fuzz-storage.mjs <app> <app> <token>
+  state dump is too large to reach them. One-shot socket reads on legacy go
+  through the value-edge battery's read barrier: an answer whose
+  `processed-tx-id` is behind the app's newest committed tx is asked again for
+  up to 10 s, since legacy's upload and delete routes answer before the
+  invalidator evicts the shared query cache (nightly seed 105648: a page read
+  right after a re-upload still had the previous file's url). This server is
+  never asked twice. `node fuzz-storage.mjs <app> <app> <token>
   [seed] [rounds]`; seeds 201-203 and 104830 at 80 rounds per PR
   (`FUZZ_STORAGE_SEEDS` / `FUZZ_STORAGE_ROUNDS`), 10 seeds at 160 nightly,
   `FUZZ_STORAGE_JOBS` (4 nightly) at a time per leg.

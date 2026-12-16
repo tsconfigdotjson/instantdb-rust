@@ -1,9 +1,9 @@
 // Self-test for fuzz-exceptions.mjs, the parts of fuzz.mjs's documented
-// exceptions that nightly seeds 131903, 131915 and 131924 shaped. Pins those
-// shapes and, above all, what must keep failing.
+// exceptions that nightly seeds 131903, 131915, 131924, 132259 and 132263
+// shaped. Pins those shapes and, above all, what must keep failing.
 import assert from "node:assert/strict";
 import { canon } from "./lib.mjs";
-import { hollowProjection, mixedLookupShape, pinLeaves, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, hollowProjection, mixedLookupShape, pinLeaves, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
 
 const ids = new Set(["fuzz.id", "profile.id"]);
 const refs = new Set(["fuzz.tags"]);
@@ -79,5 +79,43 @@ assert.equal(hollow([{ owner: null }], [{ owner: cy }], { fuzz: [full24] }), fal
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], null), false, "no witness");
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], full, { fuzz: { $: {}, owner: {} } }), false, "no fields projection");
 assert.equal(hollow([full24], [full24]), false, "nothing differs");
+
+// --- seed 132263: tx 27 writes #23 through its id lookup, deletes it, and
+// also deletes profile #39, which #22 (not in the tx) links to
+const scope = {
+  entities: new Set(["f21", "f23", "p39"].map(canon)),
+  deleted: new Set(["f23", "p39"].map(canon)),
+  refAttrIds: new Set(["fuzz.tags", "fuzz.profile", "fuzz.owner"]),
+  rootIdAttrs: new Set(["fuzz.id"]),
+};
+const agree = (l, r, sc = scope) => {
+  const [a, b] = cutRolledBack(l, r, sc);
+  return canon(a) === canon(b);
+};
+const f22 = [["f22", "fuzz.id", "f22"], ["f22", "tnum", 0]];
+const to39 = ["f22", "fuzz.profile", "p39"];
+const blue = [["t34", "tag.id", "t34"], ["t34", "label", "blue"]];
+const to34 = ["f23", "fuzz.tags", "t34"];
+assert.ok(agree([...f22, to39], f22), "slot 30: the link the delete took away");
+assert.ok(agree([["f23", "fuzz.id", "f23"], to34, ...blue], [["f23", "fuzz.id", "f23"]]), "slot 55: a tag only the rolled-back entity links to");
+assert.ok(agree([["p39", "handle", "h3"], to39, ["f22", "tnum", 0]], []), "the same through a reverse link, where f22 is no root");
+assert.ok(!agree([...f22, ["f22", "fuzz.profile", "p38"]], f22), "a link to an entity the tx did not delete");
+assert.ok(!agree([...f22, ["f22", "fuzz.profile", "f21"]], f22), "nor to one it only wrote");
+assert.ok(!agree([...f22, to39], [f22[0], ["f22", "tnum", 1]]), "another value of the same entity");
+assert.ok(!agree([...f22, to39], []), "a missing root, whatever it links to");
+assert.ok(!agree(blue, []), "a one-sided row no rolled-back entity links to");
+assert.ok(!agree([to34, ["f22", "fuzz.tags", "t34"], ...f22, ...blue], f22), "a tag another row also links to");
+assert.ok(!agree([to34, ...blue], [["f23", "tnum", 1], blue[0], ["t34", "label", "red"]]), "a nested row both sides return");
+assert.ok(!agree([...f22, to39], f22, { ...scope, deleted: new Set() }), "no delete");
+
+// --- seed 132259: after legacy skipped a tie at a year-0 cursor, only this
+// server's page 22 ended on the first of two -0.5 rows
+assert.deepEqual(skippedByTruncatedCursor([-0.5, null], [["e127", -0.5]], "asc"), ["e127"]);
+assert.deepEqual(skippedByTruncatedCursor([1.5], [["e1", 1.5]], "desc"), ["e1"]);
+assert.deepEqual(skippedByTruncatedCursor([-0.5], [["e127", -0.5]], "desc"), [], "descending, the tied rows come again instead");
+assert.deepEqual(skippedByTruncatedCursor([1.5], [["e1", 1.5]], "asc"), [], "the same for a positive one ascending");
+assert.deepEqual(skippedByTruncatedCursor([-0.5], [["e1", -1.5], ["e2", null], ["e3", undefined]], "asc"), [], "a row not tied with the cursor");
+assert.deepEqual(skippedByTruncatedCursor([null, null], [["e1", null]], "asc"), [], "no fractional cursor");
+assert.deepEqual(skippedByTruncatedCursor([-1], [["e1", -1]], "asc"), [], "a whole ms is exact");
 
 console.log("fuzz-exceptions self-test passed");
