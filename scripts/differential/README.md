@@ -13,6 +13,17 @@ KEEP=1 ./run.sh   # keep the legacy stack running afterwards
 Prerequisites: docker, node ≥ 20, psql, and the rust server already running on
 `RUST_URL` (default `http://localhost:8888`) against `RUST_DATABASE_URL`.
 
+### No disk waits in CI
+
+Both Postgres servers of a leg run with `fsync=off` (the legacy stack's
+`docker-compose.yml`, a step of the `differential` job for the rust server's).
+They are thrown away with the runner, and a runner's disk can stall for
+seconds: on scheduled run 49953898886 (webhookfuzz seed 104075) a rust COMMIT
+sat past the 5s handler timeout both servers share, while legacy's own
+Postgres took 3.7s over one small write in the same seconds. Commit order,
+locking and visibility are what they are with fsync on; timeouts and
+comparisons are unchanged.
+
 ### Parallel legs in CI
 
 CI's `differential` job runs `run.sh` as a fourteen-leg matrix. Each leg boots
@@ -32,8 +43,8 @@ seeds ride the same leg (eight nightly, two at a time with
 `FUZZ_STREAMS_JOBS`): streams are mostly short append / subscribe round trips,
 so this only adds a few tens of seconds to the replay leg instead of a new
 leg. The webhook event-production seeds use `SHARD 1/7` on the seven seed
-legs: the three PR seeds land on the first three legs and the eight nightly
-seeds spread one per leg (two on one), so no leg gets a new job. The auth-flow seeds also ride
+legs: the four PR seeds land on the first four legs and the nine nightly
+seeds spread one per leg (two on two), so no leg gets a new job. The auth-flow seeds also ride
 the replay leg (three PR seeds, ten nightly): they are cheap HTTP/socket round
 trips behind a generated setup, so they add no leg to the inventory while still
 getting their own seed list (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`). The
@@ -513,12 +524,17 @@ rotation doesn't run it twice).
   uncached page agrees with rust), and a legacy live result that differs
   from legacy's own fresh read (only when rust's session equals that read);
   a fixed-probe exception that stops firing fails the seed, counted only on
-  a seed whose slice holds its probe.
+  a seed whose slice holds its probe. Legacy's refresh can register a removed
+  query again, so a socket read answered `add-query-exists` on legacy for a
+  query its connection does not hold removes it and asks again, at most three
+  times (seed 2, run 49764685297; `value-edges.test.mjs`). A mismatching
+  subscription report also prints what legacy's own fresh and uncached reads
+  hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs forty-eight seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs forty-nine seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259 and 132263); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263 and 132410); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
@@ -934,9 +950,9 @@ rotation doesn't run it twice).
   no receiver is needed). The compared projection is the event count plus every
   payload record's namespace / action / entity id / before / after labels;
   only ISNs and the payload idempotency keys derived from them are normalized.
-  `node fuzz-webhooks.mjs <app> <app> <token> [seed] [rounds]`; seeds 501, 502
-  and 103775 at 18 rounds per PR (`FUZZ_WEBHOOKS_SEEDS` / `FUZZ_WEBHOOKS_ROUNDS`),
-  8 seeds at 36 nightly through `run_seeded_layer` on the seed legs.
+  `node fuzz-webhooks.mjs <app> <app> <token> [seed] [rounds]`; seeds 501, 502,
+  103775 and 104075 at 18 rounds per PR (`FUZZ_WEBHOOKS_SEEDS` / `FUZZ_WEBHOOKS_ROUNDS`),
+  9 seeds at 36 nightly through `run_seeded_layer` on the seed legs.
 - `fuzz-auth.mjs` — seeded **auth-flow** sequences over the client and admin
   auth surface: guest sign-in (runtime and admin), magic-code send + verify
   (codes read through `/admin/magic_code`), wrong / reused / expired-shaped

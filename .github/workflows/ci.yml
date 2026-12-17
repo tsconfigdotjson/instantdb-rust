@@ -493,6 +493,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Throwaway databases: commits must not wait for the runner's disk. On
+      # scheduled run 49953898886 (webhookfuzz seed 104075) the disk stalled
+      # for seconds: this server's COMMIT ran into the 5s handle-receive
+      # timeout (the same limit legacy has) while legacy's own Postgres
+      # waited 3.7s on one small write. The legacy stack's compose file sets
+      # fsync=off too. Commit order and visibility don't change.
+      - name: Keep runner disk stalls out of the rust server's Postgres
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -c "ALTER SYSTEM SET fsync = off" -c "SELECT pg_reload_conf()"
+          for i in $(seq 1 20); do
+            [ "$(psql "$DATABASE_URL" -tA -c 'SHOW fsync')" = off ] && { echo "fsync is off"; exit 0; }
+            sleep 0.5
+          done
+          echo "fsync is still on"; exit 1
       - name: Apply migrations
         run: ./scripts/apply-migrations.sh
       - name: Boot rust server
@@ -613,8 +627,10 @@ jobs:
           # nested links on legacy. 132259 and 132263 (scheduled run
           # 49743286620): a date walk shifted by legacy's year-0 cursor onto
           # a fractional-ms page end, and a rolled-back delete's inbound link
-          # and nested rows.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263"
+          # and nested rows. 132410 (scheduled run 49764685297): a live date
+          # page where legacy's session kept an unsent zero and its cached page
+          # missed a row stored by a tx with a date string it can't parse.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
@@ -697,8 +713,11 @@ jobs:
           # 103775 (nightly run 48919476557) hooks the child namespace with
           # create-only webhooks; legacy queued create-cascade-child's events
           # after the old quiet window, so every step now waits on a sentinel
-          # barrier webhook before its events are compared.
-          FUZZ_WEBHOOKS_SEEDS: "501 502 103775"
+          # barrier webhook before its events are compared. 104075 (scheduled
+          # run 49953898886) hit a runner disk stall inside a COMMIT, which
+          # showed a transact cancelled mid-commit was never announced
+          # (service.rs commit_announce_tests pins that).
+          FUZZ_WEBHOOKS_SEEDS: "501 502 103775 104075"
           FUZZ_WEBHOOKS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '36' || '18' }}
           FUZZ_WEBHOOKS_JOBS: "1"
           # auth flows are cheap HTTP/socket round trips: four seeds on the

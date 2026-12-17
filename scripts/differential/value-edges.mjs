@@ -714,6 +714,7 @@ async function openSession(server, name) {
   await conn.open;
   conn.send({ "client-event-id": uuid(), op: "init", "app-id": server.appId, versions: { "@instantdb/core": "v0.21.0" } });
   await conn.waitFor((m) => m.op === "init-ok");
+  conn.legacy = server.legacy === true;
   return conn;
 }
 
@@ -755,6 +756,8 @@ function readBarrier() {
   return {
     minTx: 0,
     reasked: 0,
+    // queries legacy still held after their remove-query-ok (socketQuery)
+    reregistered: 0,
     // the probe running now, and the probes whose read was still behind at
     // the deadline (compared as they are)
     label: null,
@@ -766,10 +769,28 @@ function readBarrier() {
   };
 }
 
-async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
+// Legacy's refresh re-registers a query that was removed while it recomputed
+// it (query.clj instaql-query-reactive! -> store.clj bump-instaql-version!
+// creates the query when it is missing), and a later add-query of it answers
+// add-query-exists. The barrier's own add / remove / add right after an admin
+// write walks into that refresh (core fuzz seed 2, run 49764685297). It is the
+// race fuzz-perms, fuzz-schema and fuzz-storage handle: remove the stray query
+// and ask again (bounded). Only on legacy, and only for a query this
+// connection does not hold: an add-query-exists from this server, or for a
+// subscription the battery keeps, is still reported.
+const STRAY_QUERY_ATTEMPTS = 3;
+
+export async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
   const key = canon(clientValue(q));
   const minTx = conn.barrier?.minTx ?? 0;
   const deadline = Date.now() + BARRIER_DEADLINE_MS;
+  const held = (conn.held ??= new Set());
+  let strays = 0;
+  const remove = async () => {
+    conn.takeNewFrames();
+    sendRaw(conn, qFrame(uuid(), "remove-query", q));
+    await conn.waitFor((f) => f.op === "remove-query-ok" && canon(f.q) === key).catch(() => {});
+  };
   for (;;) {
     conn.takeNewFrames();
     const ceid = uuid();
@@ -784,15 +805,19 @@ async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
       return { noReply: true };
     }
     if (m.op === "error") return errorView(m);
+    if (m.op === "add-query-exists" && conn.legacy && !held.has(key) && strays < STRAY_QUERY_ATTEMPTS) {
+      strays++;
+      if (conn.barrier) conn.barrier.reregistered++;
+      await remove();
+      await new Promise((res) => setTimeout(res, 50));
+      continue;
+    }
     if (m.op !== "add-query-ok") return { unexpected: m.op };
     const lagging = minTx > 0 && !(m["processed-tx-id"] >= minTx);
     const behind = lagging && Date.now() < deadline;
     if (lagging && !behind) conn.barrier.expired.push(`${conn.barrier.label} (processed-tx-id ${m["processed-tx-id"]} < ${minTx})`);
-    if (!keep || behind) {
-      conn.takeNewFrames();
-      sendRaw(conn, qFrame(uuid(), "remove-query", q));
-      await conn.waitFor((f) => f.op === "remove-query-ok" && canon(f.q) === key).catch(() => {});
-    }
+    if (!keep || behind) await remove();
+    else held.add(key);
     if (behind) {
       conn.barrier.reasked++;
       await new Promise((res) => setTimeout(res, 50));
@@ -850,8 +875,9 @@ async function walk(conn, ns, { key, dir, size }) {
   return { pages };
 }
 
-export async function runValueEdges(serverName, server, adminToken, plan) {
+export async function runValueEdges(serverName, target, adminToken, plan) {
   const started = Date.now();
+  const server = { ...target, legacy: serverName === "legacy" };
   const conn = await openSession(server, `${serverName}-vedge`);
   // live subscriptions get their own session: the main one asks the same
   // queries again (add-query-exists there would not return a result)
@@ -931,6 +957,7 @@ export async function runValueEdges(serverName, server, adminToken, plan) {
   console.log(`[${serverName}] value-edge battery: ${plan.steps.length} probes in ${Date.now() - started}ms`);
   for (const e of barrier.expired) console.log(`[${serverName}] value-edge read barrier: ${e} still behind after ${BARRIER_DEADLINE_MS}ms, compared as is`);
   if (barrier.reasked) console.log(`[${serverName}] value-edge read barrier: ${barrier.reasked} read(s) asked again behind the tx watermark (informational)`);
+  if (barrier.reregistered) console.log(`[${serverName}] value-edge reads: ${barrier.reregistered} removed quer(ies) legacy's refresh had registered again, removed and asked again (informational)`);
   return out;
 }
 
@@ -1033,6 +1060,36 @@ function prefixOf(page, longer, ns, limit) {
   if (extra.length === 0) return true;
   if (limit !== undefined && a.size < limit) return false;
   return extra.length === 1 && longer?.pageInfo?.[ns]?.["end-cursor"]?.[0] === extra[0];
+}
+// Legacy sends a live query's refresh only when `(hash result)` moved
+// (query.clj, store.clj add-instaql-query!), and Clojure hashes nil, 0 and 0.0
+// all to 0: a session keeps `null` where the write stored a zero. Whether that
+// is all that separates `session` from `fresh` (the same query read again),
+// and it happened at least once.
+const isZero = (v) => v !== null && typeof v === "object" && "#num" in v && /^(d:)?-?0$/.test(String(v["#num"]));
+function onlyUnsentZeros(session, fresh) {
+  if (!session?.triples || !fresh?.triples || session.triples.length !== fresh.triples.length) return false;
+  if (canon(session.pageInfo) !== canon(fresh.pageInfo)) return false;
+  const inFresh = new Set(fresh.triples.map(canon));
+  const inSession = new Set(session.triples.map(canon));
+  const kept = session.triples.filter((t) => !inFresh.has(canon(t)));
+  const read = fresh.triples.filter((t) => !inSession.has(canon(t)));
+  return (
+    kept.length > 0 &&
+    kept.length === read.length &&
+    kept.every(([e, a, v]) => v === null && read.filter((t) => t[0] === e && t[1] === a && isZero(t[2])).length === 1)
+  );
+}
+// Whether `page` is `truth` without the rows of entities whose stored date
+// string legacy's parser refuses (its invalidator drops that tx's WAL record,
+// so a cached page never learns of it), at least one, and nothing else.
+function missesOnlyUnreadableDates(page, truth, dateAttr) {
+  const a = pageEntities(page);
+  const b = pageEntities(truth);
+  if (![...a].every(([e, ts]) => b.get(e) === ts)) return false;
+  const missing = [...b.keys()].filter((e) => !a.has(e));
+  const date = new Map((truth?.triples ?? []).filter((t) => t[1] === dateAttr).map((t) => [t[0], t[2]]));
+  return missing.length > 0 && missing.every((e) => LEGACY_UNREADABLE_DATES.has(date.get(e)));
 }
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
 const WHERE_OPS = new Set(["in", "$in", "$not", "$ne", "$isNull", "$gt", "$gte", "$lt", "$lte", "$like", "$ilike", "$entityIdStartsWith"]);
@@ -1335,6 +1392,27 @@ export const VALUE_EXCEPTIONS = [
     },
   },
   {
+    // both defects around this entry on one page (core fuzz seed 132410,
+    // run 49764685297): the session kept `num: null` where an admin update
+    // stored -0.0, and a later tx's `2024-167` date, which legacy's parser
+    // refuses, never reached its cached page, so its fresh read of the page
+    // misses that entity too. Legacy's own uncached page has both writes and
+    // must hold every row of this server's session.
+    name: "legacy-unsent-zero-on-stale-page",
+    fixed: false,
+    matches: (st) => st.k === "sub-final",
+    allows: (l, r, st, plan) => {
+      const limit = pageLimit(st, plan);
+      if (limit === undefined || l?.freshMatches !== false || !r?.freshMatches || !l.cold || !r.cold) return false;
+      return (
+        onlyUnsentZeros(l.settled, l.fresh) &&
+        missesOnlyUnreadableDates(l.fresh, r.settled, plan.attrs.date) &&
+        prefixOf(r.settled, l.cold, plan.ns, limit) &&
+        prefixOf(r.settled, r.cold, plan.ns, limit)
+      );
+    },
+  },
+  {
     // a boolean comparison bound on a date attr: legacy's
     // coerced-type-comparison-value! has no `:boolean` branch for a date
     // and throws (a typeless 500); this server refuses it as a 400 like any
@@ -1523,6 +1601,15 @@ export function compareValueEdges(plan, legacyOut, rustOut, log = console.error)
       log(`  settled == fresh query: legacy ${l?.freshMatches} / rust ${r?.freshMatches}; settled == uncached page: legacy ${coldSame(l)} / rust ${coldSame(r)}`);
       for (const [name, o] of [["legacy", l], ["rust", r]]) {
         log(`  ${name}: settled ${pageEntities(o?.settled).size} entities, uncached ${pageEntities(o?.cold).size}; uncached page-info ${readable(o?.cold?.pageInfo ?? null)}`);
+      }
+      // which of legacy's own reads agree with this server's session, so a
+      // report shows whether legacy's session, its query cache or both lag
+      for (const [name, o] of [["fresh", l?.fresh], ["uncached", l?.cold]]) {
+        if (!o?.triples || !r?.settled?.triples) continue;
+        const mine = new Set(r.settled.triples.map(canon));
+        const theirs = new Set(o.triples.map(canon));
+        for (const t of o.triples.filter((t) => !mine.has(canon(t))).slice(0, 6)) log(`  legacy ${name} read, not in rust's session: ${readable(t)}`);
+        for (const t of r.settled.triples.filter((t) => !theirs.has(canon(t))).slice(0, 6)) log(`  rust's session, not in legacy ${name} read: ${readable(t)}`);
       }
     }
     const lt = l?.result?.triples ?? l?.settled?.triples;

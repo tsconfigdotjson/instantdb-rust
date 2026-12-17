@@ -391,6 +391,9 @@ pub struct AttrCacheEntry {
 }
 
 pub struct AppState {
+    /// this state's own Arc, for work that must outlive the request that
+    /// started it ([`AppState::shared`])
+    me: std::sync::Weak<AppState>,
     pub cfg: Config,
     pub email: crate::email::EmailConfig,
     pub pool: PgPool,
@@ -457,7 +460,8 @@ impl AppState {
     }
 
     pub fn new(cfg: Config, pool: PgPool) -> Arc<Self> {
-        Arc::new(AppState {
+        Arc::new_cyclic(|me| AppState {
+            me: me.clone(),
             cfg,
             email: crate::email::EmailConfig::from_env(),
             pool,
@@ -481,6 +485,12 @@ impl AppState {
             webhook_cache: DashMap::new(),
             over_size_limit: dashmap::DashSet::new(),
         })
+    }
+
+    /// An owned handle to this state, for a task spawned from a borrow of it.
+    pub fn shared(&self) -> Arc<AppState> {
+        // `new` is the only constructor, so a live `&self` is inside its Arc
+        self.me.upgrade().expect("AppState lives in an Arc")
     }
 
     pub fn new_session(&self, id: Uuid, tx: mpsc::UnboundedSender<Outgoing>) -> Arc<Session> {

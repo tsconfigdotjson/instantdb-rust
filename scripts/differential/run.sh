@@ -238,6 +238,8 @@ echo "== differential core fuzz exceptions self-test =="
 node fuzz-exceptions.test.mjs
 echo "== differential webhook event barrier self-test =="
 node webhook-barrier.test.mjs
+echo "== differential value-edge battery self-test =="
+node value-edges.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 
