@@ -2688,8 +2688,8 @@ async fn transact_perms_check_impl(
     });
     let committed = commit && all_ok;
     if committed {
-        dbtx.commit().await.map_err(InstantError::from)?;
-        service::notify_tx(state, ctx.app_id, &service::TxNotice::from(&report)).await;
+        let notice = service::TxNotice::from(&report);
+        service::commit_and_announce(state, dbtx, ctx.app_id, notice, false).await?;
     } else {
         dbtx.rollback().await.map_err(InstantError::from)?;
     }

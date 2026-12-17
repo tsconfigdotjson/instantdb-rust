@@ -410,7 +410,7 @@ pub async fn run_transact(
     // surfaces that as a 500 sql-exception (issue #53). Nothing was
     // committed, so run the whole DB transaction again a few times first.
     let mut attempt = 1;
-    let (report, queued) = loop {
+    let report = loop {
         match transact_once(state, app_id, perms, steps.clone()).await {
             Err(e) if e.is_tx_conflict() && attempt < TX_CONFLICT_ATTEMPTS => {
                 tracing::warn!(%app_id, attempt, "transact hit {}, retrying", e.message);
@@ -421,10 +421,6 @@ pub async fn run_transact(
             res => break res?,
         }
     };
-    notify_tx(state, app_id, &TxNotice::from(&report)).await;
-    if queued {
-        state.webhook_notify.notify_one();
-    }
     crate::metrics::METRICS
         .transact_seconds
         .observe_since(started);
@@ -435,14 +431,14 @@ pub async fn run_transact(
 /// client.
 const TX_CONFLICT_ATTEMPTS: u64 = 5;
 
-/// One attempt of [`run_transact`]: the DB transaction through commit.
-/// Returns whether webhook events were queued.
+/// One attempt of [`run_transact`]: the DB transaction through commit and its
+/// announcement.
 async fn transact_once(
     state: &Arc<AppState>,
     app_id: Uuid,
     perms: &PermsCtx,
     steps: Vec<tx::TxStep>,
-) -> Result<(TxReport, bool)> {
+) -> Result<TxReport> {
     let mut attrs = (*load_attrs(state, app_id).await?).clone();
     let mut dbtx = state.pool.begin().await.map_err(InstantError::from)?;
     // legacy runs every statement under a 30s query timeout (jdbc/sql.clj
@@ -461,7 +457,7 @@ async fn transact_once(
     };
     // an attempt that returns (Ok or Err) has nothing in flight; only a drop
     // mid-await leaves a statement running
-    let res = async {
+    let res: Result<(TxReport, bool)> = async {
         tx::assert_write_allowed(&mut dbtx, app_id).await?;
 
         let report = if perms.admin {
@@ -493,12 +489,55 @@ async fn transact_once(
 
         let queued =
             crate::webhooks::queue_events(state, &mut dbtx, app_id, &attrs, &report).await?;
-        dbtx.commit().await.map_err(InstantError::from)?;
         Ok((report, queued))
     }
     .await;
+    // past this point the tx is only committed or rolled back
     cancel.backend = None;
-    res
+    let (report, queued) = res?;
+    commit_and_announce(state, dbtx, app_id, TxNotice::from(&report), queued).await?;
+    Ok(report)
+}
+
+/// Commits a transact and announces it ([`notify_tx`], the webhook delivery
+/// wake-up) as one unit on a task of its own. The caller's future can be
+/// dropped at any await: the ws handle-receive timeout drops the handler, an
+/// HTTP client hanging up drops its request. A COMMIT Postgres has already
+/// been sent still completes, so awaiting it on the caller's future left a
+/// committed tx nobody was told about: live queries on every node (and, for
+/// a schema change, their attr caches) kept the old data until some later tx
+/// touched them (webhookfuzz seed 104075, run 49953898886: the runner's disk
+/// held a COMMIT past the 5s timeout). Legacy can't lose it: its invalidator
+/// reads commits from the WAL, whatever became of the handler.
+pub async fn commit_and_announce(
+    state: &AppState,
+    dbtx: sqlx::Transaction<'static, sqlx::Postgres>,
+    app_id: Uuid,
+    notice: TxNotice,
+    webhooks_queued: bool,
+) -> Result<()> {
+    let state = state.shared();
+    let commit = tokio::spawn(async move {
+        dbtx.commit().await.map_err(InstantError::from)?;
+        notify_tx(&state, app_id, &notice).await;
+        if webhooks_queued {
+            state.webhook_notify.notify_one();
+        }
+        Ok(())
+    });
+    match commit.await {
+        Ok(res) => res,
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // the runtime is shutting down
+            Err(e) => Err(InstantError::new(
+                "unknown",
+                500,
+                format!("commit interrupted: {e}"),
+                None,
+            )),
+        },
+    }
 }
 
 /// Cancels the statement a transact attempt is still running when the
@@ -568,11 +607,7 @@ pub async fn run_system_transact(
     )
     .await?;
     let queued = crate::webhooks::queue_events(state, &mut dbtx, app_id, &attrs, &report).await?;
-    dbtx.commit().await.map_err(InstantError::from)?;
-    notify_tx(state, app_id, &TxNotice::from(&report)).await;
-    if queued {
-        state.webhook_notify.notify_one();
-    }
+    commit_and_announce(state, dbtx, app_id, TxNotice::from(&report), queued).await?;
     Ok(report)
 }
 
@@ -1093,5 +1128,123 @@ mod attr_cache_tests {
             required(&after),
             "the catalog cached during the commit must not outlive the transact"
         );
+    }
+}
+
+#[cfg(test)]
+mod commit_announce_tests {
+    use super::*;
+    use crate::test_support as ts;
+    use std::time::Duration;
+
+    /// The next `instant_tx` payload for `app_id` (other tests share the
+    /// database), or None when none arrives.
+    async fn next_tx_notice(
+        listener: &mut sqlx::postgres::PgListener,
+        app_id: Uuid,
+    ) -> Option<Value> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("recv");
+                let payload: Value = serde_json::from_str(n.payload()).expect("payload");
+                if payload["app_id"] == json!(app_id) {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// webhookfuzz seed 104075 (scheduled run 49953898886): the runner's disk
+    /// held a COMMIT past the 5s handle-receive timeout, which drops the
+    /// handler. Postgres finished the commit, but nothing announced the tx,
+    /// so live queries and attr caches kept the old data. Both transact paths
+    /// are dropped here while their COMMIT is still running.
+    #[tokio::test]
+    async fn a_transact_dropped_during_its_commit_is_still_announced() {
+        let state = ts::bootstrapped_state().await;
+        let (app_id, items) = ts::items_app(&state).await;
+        load_attrs(&state, app_id).await.expect("warm attr cache");
+
+        // hold this app's commits open: a deferred trigger runs at COMMIT
+        let func = format!("rust_test_slow_commit_{}", app_id.simple());
+        sqlx::query(&format!(
+            "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$"
+        ))
+        .execute(&state.pool)
+        .await
+        .expect("create slow-commit function");
+        sqlx::query(&format!(
+            "CREATE CONSTRAINT TRIGGER {func} AFTER INSERT ON transactions
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+             WHEN (NEW.app_id = '{app_id}') EXECUTE FUNCTION {func}()"
+        ))
+        .execute(&state.pool)
+        .await
+        .expect("create slow-commit trigger");
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&state.pool)
+            .await
+            .expect("listener");
+        listener.listen("instant_tx").await.expect("listen");
+        let admin = PermsCtx {
+            admin: true,
+            ..PermsCtx::default()
+        };
+        let mut seen = vec![];
+        for via in ["client", "system"] {
+            let e = Uuid::new_v4();
+            let label = Uuid::new_v4();
+            // a row and a schema change, so the attr cache is at stake too
+            let steps = json!([
+                ["add-attr", {"id": label, "forward-identity": [Uuid::new_v4(), "items", via],
+                  "value-type": "blob", "cardinality": "one", "unique?": false, "index?": false}],
+                ["add-triple", e, items.id, e],
+                ["add-triple", e, label, via]
+            ]);
+            let dropped = tokio::time::timeout(Duration::from_millis(700), async {
+                match via {
+                    "client" => run_transact(&state, app_id, &admin, &steps).await,
+                    _ => run_system_transact(&state, app_id, &steps).await,
+                }
+            })
+            .await
+            .is_err();
+            let notice = next_tx_notice(&mut listener, app_id).await;
+            let stored: i64 =
+                sqlx::query("SELECT count(*) AS n FROM triples WHERE app_id = $1 AND attr_id = $2")
+                    .bind(app_id)
+                    .bind(label)
+                    .fetch_one(&state.pool)
+                    .await
+                    .expect("count")
+                    .get("n");
+            let cached = load_attrs(&state, app_id)
+                .await
+                .expect("attrs")
+                .get(&label)
+                .is_some();
+            seen.push((via, dropped, stored, notice, cached));
+        }
+
+        drop(listener);
+        sqlx::query(&format!("DROP TRIGGER {func} ON transactions"))
+            .execute(&state.pool)
+            .await
+            .expect("drop slow-commit trigger");
+        sqlx::query(&format!("DROP FUNCTION {func}()"))
+            .execute(&state.pool)
+            .await
+            .expect("drop slow-commit function");
+
+        for (via, dropped, stored, notice, cached) in seen {
+            assert!(dropped, "{via}: the caller is dropped mid-commit");
+            let notice = notice.unwrap_or_else(|| panic!("{via}: no tx notice"));
+            assert_eq!(notice["attrs_changed"], json!(true), "{via}");
+            assert_eq!(stored, 1, "{via}: the commit went through");
+            assert!(cached, "{via}: the old catalog is not served any more");
+        }
     }
 }

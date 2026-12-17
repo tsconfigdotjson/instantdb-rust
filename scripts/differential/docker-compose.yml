@@ -28,6 +28,13 @@ services:
       - "max_wal_senders=10"
       - "-c"
       - "shared_preload_libraries=pg_hint_plan"
+      # A throwaway database: a commit must not wait for the host's disk.
+      # A runner disk stall held a COMMIT past the 5s handler timeout both
+      # servers share (run 49953898886, docs/PARITY.md "How parity is
+      # verified"). The differential CI job sets the same on the rust
+      # server's Postgres. Only a host crash could tell the difference.
+      - "-c"
+      - "fsync=off"
 
   minio:
     # Upstream MinIO is archived and its images are gone from Docker Hub and
