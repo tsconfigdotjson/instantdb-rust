@@ -1167,11 +1167,16 @@ mod commit_announce_tests {
         let (app_id, items) = ts::items_app(&state).await;
         load_attrs(&state, app_id).await.expect("warm attr cache");
 
-        // hold this app's commits open: a deferred trigger runs at COMMIT
+        // hold this app's commits open: a deferred trigger runs at COMMIT.
+        // Like a WAL flush, it doesn't give way to a cancel request
         let func = format!("rust_test_slow_commit_{}", app_id.simple());
         sqlx::query(&format!(
             "CREATE FUNCTION {func}() RETURNS trigger LANGUAGE plpgsql
-             AS $$ BEGIN PERFORM pg_sleep(2); RETURN NULL; END $$"
+             AS $$ BEGIN
+               BEGIN PERFORM pg_sleep(2);
+               EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(1); END;
+               RETURN NULL;
+             END $$"
         ))
         .execute(&state.pool)
         .await
@@ -1241,9 +1246,9 @@ mod commit_announce_tests {
 
         for (via, dropped, stored, notice, cached) in seen {
             assert!(dropped, "{via}: the caller is dropped mid-commit");
+            assert_eq!(stored, 1, "{via}: the commit went through");
             let notice = notice.unwrap_or_else(|| panic!("{via}: no tx notice"));
             assert_eq!(notice["attrs_changed"], json!(true), "{via}");
-            assert_eq!(stored, 1, "{via}: the commit went through");
             assert!(cached, "{via}: the old catalog is not served any more");
         }
     }
