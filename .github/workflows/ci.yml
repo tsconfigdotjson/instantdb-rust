@@ -569,7 +569,7 @@ jobs:
           # layer's nightly seed count (and so its legs' share and runtime)
           # what the old fixed nightly lists had (fuzz 22+40, perms 4+12,
           # presence 4+8, fuzzschema 8+4, storage 3+7, sync 3+7, streams 3+5,
-          # webhooks 2+5, auth 3+7, schemapush 5+7, dash 3+9, celerrors 1+7,
+          # webhooks 2+5, auth 5+7, schemapush 5+7, dash 3+9, celerrors 1+7,
           # race 3+7). A dispatch's `seeds` input runs specific extra seeds
           # (and then skips its own fresh ones unless seed_rotation is set).
           # run.sh prints the whole plan first and writes each leg's runs,
@@ -720,11 +720,14 @@ jobs:
           FUZZ_WEBHOOKS_SEEDS: "501 502 103775 104075"
           FUZZ_WEBHOOKS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '36' || '18' }}
           FUZZ_WEBHOOKS_JOBS: "1"
-          # auth flows are cheap HTTP/socket round trips: four seeds on the
-          # replay leg at PR depth, ten at nightly depth. 104831 (nightly run
+          # auth flows are cheap HTTP/socket round trips: five seeds on the
+          # replay leg at PR depth, twelve at nightly depth. 104831 (nightly run
           # 47770264863) deleted a user a guest was linked to; its action is
           # past PR depth, so the fixed-prefix U5 delete pins that shape.
-          FUZZ_AUTH_SEEDS: "501 502 503 104831"
+          # 105790 (scheduled run 50194974977) deleted a user that two plan
+          # labels shared by email, then upgraded with the other label's dead
+          # token; the plan now tracks users, not labels (auth-plan.mjs).
+          FUZZ_AUTH_SEEDS: "501 502 503 104831 105790"
           FUZZ_AUTH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '30' }}
           FUZZ_AUTH_JOBS: "1"
           # server-side schema planner (push/plan + push/apply): a seed is
