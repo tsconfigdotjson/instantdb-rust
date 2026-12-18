@@ -988,8 +988,19 @@ rotation doesn't run it twice).
   values one of those linked guests holds, with `linkedPrimaryUser` = the
   user's id; a fixed U5 user + linked guest G5 delete hits it on every seed
   (the seed fails if it stops), and the guest's token is checked dead after.
-  `node fuzz-auth.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-503 and
-  104831 at 30 rounds per PR (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`), 10
+  The plan (`auth-plan.mjs`, pinned by `auth-plan.test.mjs`) picks the tail's
+  users and tokens from a model of the servers' auth state keyed on the user,
+  not the plan label: the tail reuses emails, so two labels can be one user
+  (seed 105790, run 50194974977: deleted through one label, its other label's
+  token was still used for an upgrade, which both servers must reject). Each
+  sign-in carries the model's claim (`mints`); legacy answering otherwise
+  fails the seed as `PLAN DRIFT <action>`. An action whose token, user or code
+  a server never produced is recorded as `unsent` for that server instead of
+  ending the run, so the earlier failing action is still compared. Upgrades
+  with a deleted, signed-out or cascade-deleted token are fixed-prefix probes
+  on the runtime and admin routes: both reject them and keep the code usable.
+  `node fuzz-auth.mjs <app> <app> <token> [seed] [rounds]`; seeds 501-503,
+  104831 and 105790 at 30 rounds per PR (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`), 12
   seeds at 80 nightly through `run_seeded_layer` on the replay leg.
 - `fuzz-schema-push.mjs` — seeded **server-side schema planner**: the
   `POST /dash/apps/:id/schema/push/{plan,apply}` routes and their

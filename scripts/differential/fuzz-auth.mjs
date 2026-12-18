@@ -37,6 +37,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildAuthPlan, missingState, planDrift } from "./auth-plan.mjs";
 import {
   canon,
   connect,
@@ -88,503 +89,6 @@ const VOLATILE_KEYS = new Set([
   "tx-id",
   "processed-tx-id",
 ]);
-
-function prng(a) {
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const addBlob = (id, label, extra = {}) => [
-  "add-attr",
-  {
-    id,
-    "forward-identity": [id, "$users", label],
-    "value-type": "blob",
-    cardinality: "one",
-    "unique?": false,
-    "index?": false,
-    isUnsynced: true,
-    ...extra,
-  },
-];
-
-function buildPlan() {
-  const rand = prng(seed * 104729 + 991);
-  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
-  const chance = (p) => rand() < p;
-  const mk = makeIdFactory(appIdLegacy);
-  const attrIds = { username: mk(), displayName: mk(), tier: mk() };
-  const fixedIds = { U1: mk(), U2: mk(), U3: mk(), U4: mk(), U5: mk() };
-  const emailFor = (name) => `authfuzz-${seed}-${name}@fuzz.example`;
-  const emails = {
-    U1: emailFor("u1"),
-    U2: emailFor("u2"),
-    U3: emailFor("u3"),
-    U4: emailFor("u4"),
-    U5: emailFor("u5"),
-    M1: emailFor("m1"),
-    M2: emailFor("m2"),
-    M3: emailFor("m3"),
-    M4: emailFor("m4"),
-    blocked: `authfuzz-${seed}-blocked@denied.example`,
-    malformed: "not an email",
-  };
-
-  // Generated $users schema: signup extra-fields must name one of these attrs.
-  const schema = [
-    addBlob(attrIds.username, "username"),
-    addBlob(attrIds.displayName, "displayName"),
-    addBlob(attrIds.tier, "tier"),
-  ];
-
-  // Both rules are generated from the seed. Every create rule lets guests
-  // (no email) and @fuzz.example signups through, so the fuzz always has real
-  // tokens to exercise; @denied.example only passes when the open rule wins.
-  const createRule = pick([
-    "data.email == null || data.email.endsWith('@fuzz.example')",
-    "newData.email == null || newData.email.endsWith('@fuzz.example')",
-    "true",
-    "data.username != null || data.email == null || data.email.endsWith('@fuzz.example')",
-    "data.email == null || auth.email != null && auth.email.endsWith('@fuzz.example')",
-  ]);
-  const viewRule = pick([
-    "auth.id == data.id || (data.linkedPrimaryUser != null && auth.id == data.linkedPrimaryUser)",
-    "auth.id == data.id",
-    "true",
-    "data.email != null",
-    "auth.email != null",
-    "auth.id == data.id || data.email == auth.email",
-    "data.username != null || auth.id == data.id",
-    "false",
-  ]);
-  const rules = { $users: { allow: { create: createRule, view: viewRule } } };
-
-  const script = [];
-  const planUsers = {};
-  const planTokens = {};
-  const planCodes = {};
-  let seq = 0;
-  let dyn = 0;
-
-  const push = (action) => {
-    script.push({ name: `${action.kind}-${seq++}`, ...action });
-  };
-  const setUser = (label, { id = null, email = null, deleted = false } = {}) => {
-    const prev = planUsers[label] ?? {};
-    planUsers[label] = { id: id ?? prev.id ?? null, email: email ?? prev.email ?? null, deleted };
-  };
-  const addToken = (label, user) => {
-    planTokens[label] = { user, active: true };
-  };
-  const markUserTokens = (user, active = false) => {
-    for (const [label, t] of Object.entries(planTokens)) {
-      if (t.user === user) t.active = active;
-    }
-  };
-  const activeTokens = () =>
-    Object.keys(planTokens).filter((label) => {
-      const t = planTokens[label];
-      return t.active && !planUsers[t.user]?.deleted;
-    });
-  const activeUsers = () => Object.keys(planUsers).filter((label) => !planUsers[label].deleted);
-  const nextToken = () => `t${dyn++}`;
-  const freshEmail = () => emailFor(`r${dyn}`);
-  const validExtra = () =>
-    pick([
-      { username: `u${Math.floor(rand() * 1000)}` },
-      { displayName: `Display ${Math.floor(rand() * 1000)}` },
-      { tier: Math.floor(rand() * 5) },
-      {
-        username: `u${Math.floor(rand() * 1000)}`,
-        displayName: `Display ${Math.floor(rand() * 1000)}`,
-        tier: Math.floor(rand() * 5),
-      },
-    ]);
-
-  const adminRefresh = ({ email, id, idLabel, extraFields, assignUser, assignToken }) => {
-    push({ kind: "admin_refresh", email, id, idLabel, extraFields, assignUser, assignToken });
-    if (assignUser) setUser(assignUser, { email: email ?? planUsers[assignUser]?.email ?? null, id });
-    if (assignToken && assignUser) addToken(assignToken, assignUser);
-    return assignToken;
-  };
-  const guest = ({ admin = false, extraFields, assignUser, assignToken }) => {
-    push({ kind: guestKind(admin), extraFields, assignUser, assignToken });
-    if (assignUser) setUser(assignUser, {});
-    if (assignUser && assignToken) addToken(assignToken, assignUser);
-  };
-  const guestKind = (admin) => (admin ? "admin_guest" : "guest");
-  const adminCode = (email, codeLabel) => {
-    push({ kind: "admin_code", email, codeLabel });
-    planCodes[codeLabel] = { email, used: false, expired: false };
-  };
-  const adminSendCode = (email, codeLabel) => {
-    push({ kind: "admin_send_code", email, codeLabel });
-    planCodes[codeLabel] = { email, used: false, expired: false };
-  };
-  const expireCode = (codeLabel, email) => {
-    push({ kind: "expire_code", codeLabel, email });
-    if (planCodes[codeLabel]) planCodes[codeLabel].expired = true;
-  };
-  const verify = ({
-    admin = false,
-    email,
-    codeLabel,
-    literalCode,
-    guestToken,
-    extraFields,
-    assignUser,
-    assignToken,
-    consumes = true,
-  }) => {
-    push({
-      kind: admin ? "admin_verify_code" : "verify_code",
-      email,
-      codeLabel,
-      literalCode,
-      guestToken,
-      extraFields,
-      assignUser,
-      assignToken,
-    });
-    if (codeLabel && consumes && planCodes[codeLabel]) planCodes[codeLabel].used = true;
-    if (assignUser) {
-      setUser(assignUser, { email });
-      if (assignToken) addToken(assignToken, assignUser);
-      // a guest upgrading to a fresh email keeps its id and its old tokens
-      if (guestToken && planTokens[guestToken]) planTokens[guestToken].user = assignUser;
-    }
-  };
-  const runtimeSendCode = ({ email, missingEmail = false }) => push({ kind: "runtime_send_code", email, missingEmail });
-  const verifyRefresh = ({ tokenLabel, literalToken, missing = false }) =>
-    push({ kind: "verify_refresh", tokenLabel, literalToken, missing });
-  const runtimeSignout = ({ tokenLabel, literalToken, missingApp = false, missingToken = false }) => {
-    push({ kind: "runtime_signout", tokenLabel, literalToken, missingApp, missingToken });
-    if (tokenLabel && planTokens[tokenLabel]) planTokens[tokenLabel].active = false;
-  };
-  const adminSignout = ({ by, user, token, literal }) => {
-    push({ kind: "admin_signout", by, user, token, literal });
-    if (by === "email" || by === "id") markUserTokens(user);
-    if (by === "refresh_token" && planTokens[token]) planTokens[token].active = false;
-  };
-  const usersGet = ({ by, user, token, rawQuery, none = false }) => push({ kind: "users_get", by, user, token, rawQuery, none });
-  const usersDelete = ({ by, user, token, rawQuery, none = false }) => {
-    push({ kind: "users_delete", by, user, token, rawQuery, none });
-    if (by === "email" || by === "id") {
-      markUserTokens(user);
-      if (planUsers[user]) planUsers[user].deleted = true;
-    } else if (by === "refresh_token") {
-      const owner = planTokens[token]?.user;
-      if (owner) {
-        markUserTokens(owner);
-        planUsers[owner].deleted = true;
-      }
-    }
-  };
-  // `versions` replaces the default init versions map; `noVersions` sends none
-  const init = ({ tokenLabel, literalToken, admin = false, query = false, anonymous = false, name, versions, noVersions = false }) =>
-    push({
-      kind: "init",
-      tokenLabel,
-      literalToken,
-      admin,
-      query,
-      anonymous,
-      ...(name ? { name } : {}),
-      ...(versions !== undefined ? { versions } : {}),
-      ...(noVersions ? { noVersions } : {}),
-    });
-
-  // ---- fixed prefix: every surface, security sequence and malformed shape
-  adminRefresh({
-    email: emails.U1,
-    id: fixedIds.U1,
-    extraFields: { username: "u1", displayName: "User One", tier: 1 },
-    assignUser: "U1",
-    assignToken: "tU1",
-  });
-  verifyRefresh({ tokenLabel: "tU1" });
-  usersGet({ by: "email", user: "U1" });
-  usersGet({ by: "id", user: "U1" });
-  usersGet({ by: "refresh_token", token: "tU1" });
-  init({ tokenLabel: "tU1", query: true });
-
-  guest({ extraFields: { username: "guest1" }, assignUser: "G1", assignToken: "tG1" });
-  verifyRefresh({ tokenLabel: "tG1" });
-  usersGet({ by: "refresh_token", token: "tG1" });
-  init({ tokenLabel: "tG1", query: true });
-
-  // guest upgrade with a fresh email keeps the guest id and writes new extra-fields
-  adminCode(emails.M1, "cM1");
-  verify({
-    email: emails.M1,
-    codeLabel: "cM1",
-    guestToken: "tG1",
-    extraFields: { username: "m1", tier: 2 },
-    assignUser: "M1",
-    assignToken: "tM1",
-  });
-  verifyRefresh({ tokenLabel: "tM1" });
-  init({ tokenLabel: "tM1", query: true });
-
-  // runtime send + an admin-read code for an existing user: a returning signup
-  // ignores invalid extra-fields instead of failing
-  runtimeSendCode({ email: emails.M1 });
-  adminCode(emails.M1, "cM1b");
-  verify({
-    email: emails.M1,
-    codeLabel: "cM1b",
-    extraFields: { unknown: "ignored" },
-    assignUser: "M1",
-    assignToken: "tM1b",
-  });
-
-  // wrong then correct then reused
-  adminCode(emails.M2, "cM2");
-  verify({ email: emails.M2, literalCode: "000000", consumes: false });
-  verify({
-    email: emails.M2,
-    codeLabel: "cM2",
-    extraFields: { username: "m2" },
-    assignUser: "M2",
-    assignToken: "tM2",
-  });
-  verify({ email: emails.M2, codeLabel: "cM2" });
-
-  // expired-shaped code
-  adminCode(emails.M3, "cM3");
-  expireCode("cM3", emails.M3);
-  verify({ email: emails.M3, codeLabel: "cM3" });
-
-  // admin send / admin verify (the admin SDK's magic-code routes)
-  adminSendCode(emails.M4, "cM4");
-  verify({
-    admin: true,
-    email: emails.M4,
-    codeLabel: "cM4",
-    extraFields: { username: "admin-m4" },
-    assignUser: "M4",
-    assignToken: "tM4",
-  });
-  verifyRefresh({ tokenLabel: "tM4" });
-  init({ tokenLabel: "tM4", query: true });
-  verify({ admin: true, email: emails.U1 });
-  verify({ admin: true, email: emails.malformed, literalCode: "000000" });
-
-  // denied-domain signup (open rule seeds allow it; gated seeds compare denial)
-  adminCode(emails.blocked, "cBlocked");
-  verify({ email: emails.blocked, codeLabel: "cBlocked", consumes: false });
-
-  // existing admin user: create=false and extra-fields are ignored
-  adminRefresh({ email: emails.U1, extraFields: { username: "ignored" }, assignUser: "U1", assignToken: "tU1b" });
-  // new user by id only
-  adminRefresh({ id: fixedIds.U2, extraFields: { username: "u2" }, assignUser: "U2", assignToken: "tU2" });
-  // admin guest, then link it to an existing primary by upgrading with its email
-  guest({ admin: true, assignUser: "G2", assignToken: "tG2" });
-  adminCode(emails.U1, "cU1");
-  verify({ email: emails.U1, codeLabel: "cU1", guestToken: "tG2", assignUser: "U1", assignToken: "tU1c" });
-
-  // sign out by email invalidates every token for that user
-  adminSignout({ by: "email", user: "U1" });
-  verifyRefresh({ tokenLabel: "tU1" });
-  init({ tokenLabel: "tU1" });
-
-  // delete by refresh token deletes the user and all of its tokens
-  adminRefresh({ email: emails.U3, id: fixedIds.U3, assignUser: "U3", assignToken: "tU3" });
-  adminRefresh({ email: emails.U3, assignUser: "U3", assignToken: "tU3b" });
-  usersDelete({ by: "refresh_token", token: "tU3b" });
-  verifyRefresh({ tokenLabel: "tU3" });
-  usersGet({ by: "id", user: "U3" });
-
-  // runtime signout, then again (idempotent), and the token stays rejected
-  runtimeSignout({ tokenLabel: "tU2" });
-  verifyRefresh({ tokenLabel: "tU2" });
-  runtimeSignout({ tokenLabel: "tU2" });
-
-  // admin signout by id and by refresh token
-  adminSignout({ by: "id", user: "M1" });
-  verifyRefresh({ tokenLabel: "tM1" });
-  verifyRefresh({ tokenLabel: "tM1b" });
-  adminSignout({ by: "refresh_token", token: "tM2" });
-  verifyRefresh({ tokenLabel: "tM2" });
-
-  // missing / malformed parameters across the auth surface
-  verifyRefresh({ literalToken: "nope" });
-  verifyRefresh({ missing: true });
-  usersGet({ none: true });
-  usersDelete({ none: true });
-  usersGet({ rawQuery: "?id=not-a-uuid" });
-  usersDelete({ rawQuery: "?email=not%20an%20email" });
-  usersGet({ rawQuery: "?refresh_token=nope" });
-  usersGet({ rawQuery: "?foo=bar" });
-  adminSignout({ by: "none" });
-  adminSignout({ by: "id", literal: "nope" });
-  adminSignout({ by: "email", literal: emails.malformed });
-  adminSignout({ by: "refresh_token", literal: "nope" });
-  adminRefresh({});
-  adminRefresh({ email: emails.malformed });
-  adminRefresh({ id: "not-a-uuid" });
-  runtimeSignout({ tokenLabel: "tG2", missingApp: true });
-  planTokens.tG2.active = false;
-  runtimeSignout({ missingToken: true });
-  runtimeSignout({ literalToken: "nope" });
-  runtimeSendCode({ email: emails.malformed });
-  runtimeSendCode({ missingEmail: true });
-  verify({ email: emails.U1 });
-  verify({ email: emails.U1, literalCode: "nope", consumes: false });
-  verify({ email: emails.malformed, literalCode: "000000", consumes: false });
-  adminCode(emails.malformed, "cBadEmail");
-  guest({ extraFields: { unknown: "x" } });
-  guest({ admin: true, extraFields: { email: "evil@fuzz.example" } });
-  adminRefresh({ email: freshEmail(), extraFields: { unknown: "x" } });
-  init({ literalToken: "nope", name: "init-malformed-token" });
-  init({ literalToken: uuid(), name: "init-unknown-token" });
-  // init `versions` shapes: legacy's get-supported-features ignores a missing
-  // map and an unparseable string (no features), but runs a non-string core
-  // version through re-matches and fails the init with an untyped 500
-  // (allowed-divergences.json `init-versions-non-string`)
-  init({ noVersions: true, query: true, name: "init-no-versions" });
-  init({ versions: { "@instantdb/core": "v1.0.66-beta.0" }, query: true, name: "init-versions-prerelease" });
-  init({ versions: "v1.0.66", name: "init-versions-not-a-map" });
-  init({ versions: { "@instantdb/core": 21 }, name: "init-versions-non-string" });
-
-  // a fresh socket session still sees the generated view rule
-  adminRefresh({ email: emails.U4, id: fixedIds.U4, assignUser: "U4", assignToken: "tU4" });
-  init({ tokenLabel: "tU4", query: true });
-  usersGet({ by: "email", user: "U4" });
-  usersDelete({ by: "email", user: "U4" });
-  verifyRefresh({ tokenLabel: "tU4" });
-  init({ tokenLabel: "tU4" });
-
-  // deleting a user also deletes the guests linked to it ($users
-  // .linkedPrimaryUser is on-delete cascade), and legacy's `deleted` body
-  // folds the cascaded guest's triples into the user's (exception
-  // deletedFoldsLinkedGuests; nightly seed 104831 users_delete-154). Both
-  // users carry a displayName, so the folded body can take either value.
-  adminRefresh({ email: emails.U5, id: fixedIds.U5, extraFields: { displayName: "User Five" }, assignUser: "U5", assignToken: "tU5" });
-  guest({ extraFields: { displayName: "Guest Five" }, assignUser: "G5", assignToken: "tG5" });
-  adminCode(emails.U5, "cU5");
-  verify({ email: emails.U5, codeLabel: "cU5", guestToken: "tG5", assignUser: "U5", assignToken: "tU5b" });
-  usersDelete({ by: "id", user: "U5" });
-  // the cascade itself is compared strictly: the guest's token is gone on both
-  verifyRefresh({ tokenLabel: "tG5" });
-
-  // ---- random tail: mixtures and repeat visits
-  for (let i = 0; i < rounds; i++) {
-    const r = rand();
-    if (r < 0.17) {
-      const label = `rndU${dyn}`;
-      const token = nextToken();
-      adminRefresh({ email: freshEmail(), extraFields: chance(0.65) ? validExtra() : undefined, assignUser: label, assignToken: token });
-    } else if (r < 0.31) {
-      const label = pick(activeUsers());
-      if (!label) continue;
-      const u = planUsers[label];
-      const token = nextToken();
-      adminRefresh({
-        ...(u.email ? { email: u.email } : { idLabel: label }),
-        extraFields: chance(0.5) ? validExtra() : undefined,
-        assignUser: label,
-        assignToken: token,
-      });
-    } else if (r < 0.45) {
-      const label = `rndG${dyn}`;
-      guest({ admin: chance(0.3), extraFields: chance(0.6) ? validExtra() : undefined, assignUser: label, assignToken: nextToken() });
-    } else if (r < 0.61) {
-      const label = `rndM${dyn}`;
-      const email = freshEmail();
-      const code = `c${dyn}`;
-      const guests = activeTokens();
-      const guestToken = chance(0.35) && guests.length ? pick(guests) : undefined;
-      adminCode(email, code);
-      verify({
-        email,
-        codeLabel: code,
-        guestToken,
-        extraFields: chance(0.65) ? validExtra() : undefined,
-        assignUser: label,
-        assignToken: nextToken(),
-      });
-    } else if (r < 0.68) {
-      const email = freshEmail();
-      runtimeSendCode({ email });
-      if (chance(0.5)) {
-        const code = `s${dyn}`;
-        adminCode(email, code);
-        verify({ email, codeLabel: code, extraFields: chance(0.5) ? validExtra() : undefined });
-      }
-    } else if (r < 0.76) {
-      if (chance(0.35)) {
-        const email = freshEmail();
-        const code = `w${dyn}`;
-        adminCode(email, code);
-        verify({ email, literalCode: "000000", consumes: false });
-        if (chance(0.5)) verify({ email, codeLabel: code, extraFields: chance(0.5) ? validExtra() : undefined });
-      } else if (chance(0.5)) {
-        const email = freshEmail();
-        const code = `r${dyn}`;
-        adminCode(email, code);
-        verify({ email, codeLabel: code, extraFields: chance(0.5) ? validExtra() : undefined });
-        verify({ email, codeLabel: code });
-      } else {
-        const email = freshEmail();
-        const code = `e${dyn}`;
-        adminCode(email, code);
-        expireCode(code, email);
-        verify({ email, codeLabel: code });
-      }
-    } else if (r < 0.84) {
-      const all = Object.keys(planTokens);
-      const token = all.length ? pick(all) : null;
-      if (token) verifyRefresh({ tokenLabel: token });
-    } else if (r < 0.88) {
-      const tokens = activeTokens();
-      if (tokens.length) runtimeSignout({ tokenLabel: pick(tokens) });
-    } else if (r < 0.92) {
-      const tokens = activeTokens();
-      const by = pick(["email", "id", "refresh_token"]);
-      if (by === "refresh_token") {
-        if (tokens.length) adminSignout({ by, token: pick(tokens) });
-      } else {
-        const users = activeUsers();
-        if (users.length) adminSignout({ by, user: pick(users) });
-      }
-    } else if (r < 0.96) {
-      const by = pick(["email", "id", "refresh_token", "malformed", "missing", "unknown"]);
-      if (by === "malformed") {
-        (chance(0.5) ? usersGet : usersDelete)({ rawQuery: pick(["?id=nope", "?email=nope", "?refresh_token=nope"]) });
-      } else if (by === "missing") {
-        (chance(0.5) ? usersGet : usersDelete)({ none: true });
-      } else if (by === "unknown") {
-        (chance(0.5) ? usersGet : usersDelete)({ rawQuery: "?foo=bar" });
-      } else if (by === "refresh_token") {
-        const tokens = activeTokens();
-        if (tokens.length) {
-          const token = pick(tokens);
-          const del = chance(0.5);
-          if (del) usersDelete({ by, token });
-          else usersGet({ by, token });
-        }
-      } else {
-        const users = activeUsers();
-        if (users.length) {
-          const user = pick(users);
-          const del = chance(0.5);
-          if (del) usersDelete({ by, user });
-          else usersGet({ by, user });
-        }
-      }
-    } else {
-      const tokens = activeTokens();
-      if (tokens.length) init({ tokenLabel: pick(tokens), query: chance(0.5) });
-    }
-  }
-
-  return { schema, rules, script };
-}
 
 // ---------------------------------------------------------------------------
 // comparison helpers
@@ -717,14 +221,7 @@ async function runOn(serverName, plan) {
   const tokenOf = (action) => {
     if (action.literalToken !== undefined) return action.literalToken;
     if (!action.tokenLabel) return undefined;
-    const t = state.tokens[action.tokenLabel];
-    if (!t) throw new Error(`[${serverName}] token state ${action.tokenLabel} missing`);
-    return t.token;
-  };
-  const userOf = (label) => {
-    const u = state.users[label];
-    if (!u) throw new Error(`[${serverName}] user state ${label} missing`);
-    return u;
+    return state.tokens[action.tokenLabel].token;
   };
   const rememberToken = (label, user, token) => {
     if (label) state.tokens[label] = { token, user };
@@ -764,13 +261,21 @@ async function runOn(serverName, plan) {
   };
 
   for (const action of plan.script) {
+    // An earlier sign-in (or code) this action builds on failed here. Keep
+    // going: that earlier action is what the comparison / planDrift reports,
+    // and a server that did produce the state still mismatches this outcome.
+    const missing = missingState(action, state);
+    if (missing) {
+      outcomes.push({ name: action.name, kind: "unsent", missing });
+      continue;
+    }
     let outcome;
     switch (action.kind) {
       case "admin_refresh": {
         const body = {};
         if (action.email !== undefined) body.email = action.email;
         if (action.id !== undefined) body.id = action.id;
-        if (action.idLabel) body.id = userOf(action.idLabel).id;
+        if (action.idLabel) body.id = state.users[action.idLabel].id;
         if (action.extraFields !== undefined) body["extra-fields"] = action.extraFields;
         const res = await httpJson(url, "POST", "/admin/refresh_tokens", { body, headers: adminHeaders });
         if (res.body?.user) {
@@ -806,8 +311,7 @@ async function runOn(serverName, plan) {
         break;
       }
       case "expire_code": {
-        const code = state.codes[action.codeLabel]?.code;
-        if (!code) throw new Error(`[${serverName}] code state ${action.codeLabel} missing`);
+        const { code } = state.codes[action.codeLabel];
         const hash = createHash("sha256").update(code).digest("hex");
         const email = String(action.email).replaceAll("'", "''");
         psql(
@@ -946,7 +450,7 @@ async function runOn(serverName, plan) {
 // ---------------------------------------------------------------------------
 // both servers + comparison
 
-const plan = buildPlan();
+const plan = buildAuthPlan({ seed, rounds, mk: makeIdFactory(appIdLegacy) });
 console.log(
   `fuzz-auth: seed=${seed} rounds=${rounds} actions=${plan.script.length} create=${JSON.stringify(plan.rules.$users.allow.create)} view=${JSON.stringify(plan.rules.$users.allow.view)}`,
 );
@@ -1049,6 +553,14 @@ if (!fixedCascade || !foldedDeletes.has(fixedCascade.name)) {
   console.error(
     `authfuzz:${fixedCascade?.name ?? "users_delete U5"} did not show legacy's folded linked-guest body; ` +
       "if legacy now returns the user's own record, drop deletedFoldsLinkedGuests and its PARITY.md row",
+  );
+}
+
+for (const { name, expected, outcome } of planDrift(plan.script, legacy.outcomes)) {
+  mismatches++;
+  console.error(
+    `PLAN DRIFT authfuzz:${name}: the plan's model says this action ${expected ? "signs a user in" : "is rejected"}, ` +
+      `legacy answered ${JSON.stringify(outcome)?.slice(0, 600)}; fix makeAuthModel (auth-plan.mjs)`,
   );
 }
 
