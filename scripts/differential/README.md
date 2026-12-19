@@ -977,6 +977,13 @@ rotation doesn't run it twice).
   `versions` and a non-string core version; legacy fails the last one with an
   untyped 500 (`init-versions-non-string` in allowed-divergences.json, this
   server answers init-ok with no version-gated features).
+  A fixed suffix sets `$users.allow.create` to `false` and then to an email
+  rule, and verifies wrong, valid and expired codes for new and existing
+  emails on the client and admin routes (`closed-*`, `open-*`): which error
+  wins, that a denied signup keeps its code, and that an expired code stays
+  `record-expired`. Legacy checks a new email's signup before the code, which
+  tells new emails from registered ones; the client route here looks the code
+  up first (`signup-check-before-code-*` in allowed-divergences.json).
   Before every `/admin/users` DELETE each server lists the guests linked to
   a primary user (`/admin/query` over `$users.linkedPrimaryUser`), compared
   as `<action>/linked-guests`. Deleting a user cascades its linked guests

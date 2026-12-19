@@ -100,6 +100,37 @@ const signup = (m, email, n, extra = {}) => {
   );
 }
 
+// --- every plan ends with the signup-check probes: wrong, valid and expired
+// codes for new and existing emails, with signups closed and then open
+for (const seed of [501, 502, 105790]) {
+  const script = planFor(seed, 30);
+  const tail = script.slice(script.findIndex((a) => a.kind === "set_rules"));
+  assert.deepEqual(
+    tail.map((a) => [a.kind === "set_rules" ? a.rules.$users.allow.create : a.name, a.mints]),
+    [
+      ["false", undefined],
+      ["signup-check-before-code-denied", undefined],
+      ["signup-check-before-code-denied-nocode", undefined],
+      ["signup-check-before-code-unknown-field", undefined],
+      ["closed-existing-wrong-code", undefined],
+      ["closed-existing-unknown-field", undefined],
+      ["closed-admin-wrong-code", undefined],
+      ["closed-admin-unknown-field", undefined],
+      ["closed-admin-system-field", undefined],
+      ["closed-admin-existing-unknown-field", undefined],
+      ["closed-valid-code", undefined],
+      ["closed-expired-code", false],
+      ["closed-existing-valid-code", true],
+      ["data.email != null && data.email.endsWith('@fuzz.example')", undefined],
+      ["open-wrong-code", undefined],
+      ["open-valid-code", true],
+      ["open-expired-code", false],
+      ["open-expired-code-again", false],
+    ],
+    `seed ${seed}`,
+  );
+}
+
 // --- drift and missing state are reported, not thrown
 {
   const ok = { status: 200, body: { user: { refresh_token: "<token:t1>" } } };

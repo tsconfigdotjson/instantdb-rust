@@ -354,6 +354,105 @@ async fn verify_magic_code_impl(state: &AppState, body: &Value, admin: bool) -> 
     verify_magic_code_core(state, app_id, email, code, body, admin).await
 }
 
+/// Legacy `assert-signup!` as `verify!` calls it (magic_code_auth.clj:277-288):
+/// only when the email has no user yet. Admin flows still validate
+/// extra-fields; `skip-perm-check?` only skips the rule.
+async fn assert_new_user_signup(
+    state: &AppState,
+    app_id: Uuid,
+    prospective_id: Uuid,
+    email: &str,
+    extra_fields: Option<&Map<String, Value>>,
+    admin: bool,
+) -> Result<()> {
+    if auth::user_by_email(state, app_id, email).await?.is_some() {
+        return Ok(());
+    }
+    auth::assert_signup(
+        state,
+        app_id,
+        prospective_id,
+        Some(email),
+        extra_fields,
+        admin,
+    )
+    .await
+}
+
+/// A stored, not yet consumed `$magicCodes` row.
+struct MagicCode {
+    entity: Uuid,
+    created_at: i64,
+    /// the lookup params, legacy's hint args for the not-found and the
+    /// expired case alike (app_user_magic_code.clj:50-66)
+    args: Value,
+}
+
+/// The code sent to this email, or `record-not-found`.
+async fn find_magic_code(
+    state: &AppState,
+    app_id: Uuid,
+    email: &str,
+    code: &str,
+) -> Result<MagicCode> {
+    let row = sqlx::query(
+        r#"
+        SELECT c.entity_id, cid.created_at
+        FROM triples c
+        JOIN triples e ON e.app_id = c.app_id AND e.entity_id = c.entity_id AND e.attr_id = $3
+        JOIN triples cid ON cid.app_id = c.app_id AND cid.entity_id = c.entity_id AND cid.attr_id = $4
+        WHERE c.app_id = $1 AND c.attr_id = $2
+          AND c.value = to_jsonb($5::text) AND e.value = to_jsonb($6::text)
+        LIMIT 1
+        "#,
+    )
+    .bind(app_id)
+    .bind(sc::attr_id("$magicCodes", "codeHash"))
+    .bind(sc::attr_id("$magicCodes", "email"))
+    .bind(sc::attr_id("$magicCodes", "id"))
+    .bind(auth::hash_string(code))
+    .bind(email)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(InstantError::from)?;
+    let args = json!({"app-id": app_id, "code": code, "email": email});
+    match row {
+        Some(row) => Ok(MagicCode {
+            entity: row.get("entity_id"),
+            created_at: row.get::<Option<i64>, _>("created_at").unwrap_or(0),
+            args,
+        }),
+        None => Err(InstantError::record_not_found_args(
+            "app-user-magic-code",
+            args,
+        )),
+    }
+}
+
+impl MagicCode {
+    /// Per-app expiry column; default 1440 minutes.
+    async fn assert_not_expired(&self, state: &AppState, app_id: Uuid) -> Result<()> {
+        let expiry_minutes: i64 = sqlx::query(
+            "SELECT coalesce(magic_code_expiry_minutes, 1440) AS m FROM apps WHERE id = $1",
+        )
+        .bind(app_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(InstantError::from)?
+        .get::<i32, _>("m") as i64;
+        let age_ms = chrono::Utc::now().timestamp_millis() - self.created_at;
+        if age_ms > expiry_minutes * 60_000 {
+            return Err(InstantError::new(
+                "record-expired",
+                400,
+                "Record expired: app-user-magic-code",
+                Some(json!({"args": [self.args]})),
+            ));
+        }
+        Ok(())
+    }
+}
+
 async fn verify_magic_code_core(
     state: &AppState,
     app_id: Uuid,
@@ -362,8 +461,6 @@ async fn verify_magic_code_core(
     body: &Value,
     admin: bool,
 ) -> Result<Value> {
-    let code_hash = auth::hash_string(&code);
-
     // guest-upgrade token must resolve if provided; legacy only treats it
     // as a guest upgrade when that user's type is "guest" (routes.clj:99-104)
     let mut guest_user: Option<auth::AppUser> = None;
@@ -389,88 +486,40 @@ async fn verify_magic_code_core(
         }
     }
 
-    // find code entity by (codeHash, email)
-    let code_attr = sc::attr_id("$magicCodes", "codeHash");
-    let email_attr = sc::attr_id("$magicCodes", "email");
-    let row = sqlx::query(
-        r#"
-        SELECT c.entity_id, cid.created_at
-        FROM triples c
-        JOIN triples e ON e.app_id = c.app_id AND e.entity_id = c.entity_id AND e.attr_id = $3
-        JOIN triples cid ON cid.app_id = c.app_id AND cid.entity_id = c.entity_id AND cid.attr_id = $4
-        WHERE c.app_id = $1 AND c.attr_id = $2
-          AND c.value = to_jsonb($5::text) AND e.value = to_jsonb($6::text)
-        LIMIT 1
-        "#,
-    )
-    .bind(app_id)
-    .bind(code_attr)
-    .bind(email_attr)
-    .bind(sc::attr_id("$magicCodes", "id"))
-    .bind(&code_hash)
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(InstantError::from)?;
-    // legacy consume! (app_user_magic_code.clj:50-66): the lookup params
-    // are the hint args, for the not-found and the expired case alike
-    let args = json!({"app-id": app_id, "code": code, "email": email});
-    let Some(row) = row else {
-        return Err(InstantError::record_not_found_args(
-            "app-user-magic-code",
-            args,
-        ));
-    };
-    let entity: Uuid = row.get("entity_id");
-    let created_at: i64 = row.get::<Option<i64>, _>("created_at").unwrap_or(0);
-
-    // legacy checks `$users.allow.create` before consuming the code so a
-    // failed check doesn't burn it (magic_code_auth.clj:277-288); the id a
-    // new user would get is the guest's when upgrading
+    let extra_fields = auth::extra_fields_of(body, "extra-fields");
+    // the id a new user would get is the guest's when upgrading
     let prospective_id = guest_user
         .as_ref()
         .map(|g| g.id)
         .unwrap_or_else(Uuid::new_v4);
-    let extra_fields = auth::extra_fields_of(body, "extra-fields");
-    if auth::user_by_email(state, app_id, &email).await?.is_none() {
-        // admin flows still validate extra-fields (skip-perm-check? only
-        // skips the rule, magic_code_auth.clj:277-288)
-        auth::assert_signup(
-            state,
-            app_id,
-            prospective_id,
-            Some(&email),
-            extra_fields,
-            admin,
-        )
-        .await?;
-    }
+    let signup_check =
+        assert_new_user_signup(state, app_id, prospective_id, &email, extra_fields, admin);
+    // Legacy verify! runs assert-signup! before it looks the code up, on both
+    // routes (magic_code_auth.clj:277-289). The admin route does the same.
+    // The client route deliberately looks the code up first: the check only
+    // runs for an email without a user, so a caller with no valid code could
+    // tell registered emails from new ones by the error (an unknown
+    // extra-fields key is enough, whatever the app's rules). A code proves the
+    // caller reads that inbox. Either way a failed check doesn't burn the
+    // code. docs/PARITY.md, "magic-code verify: signup check before the code".
+    let code = if admin {
+        signup_check.await?;
+        find_magic_code(state, app_id, &email, &code).await?
+    } else {
+        let code = find_magic_code(state, app_id, &email, &code).await?;
+        signup_check.await?;
+        code
+    };
+    // legacy consume! throws inside the transaction that deletes the code, so
+    // an expired one is rolled back and stays record-expired on a retry
+    code.assert_not_expired(state, app_id).await?;
     // consume (one-time)
     service::run_system_transact(
         state,
         app_id,
-        &json!([["delete-entity", entity, "$magicCodes"]]),
+        &json!([["delete-entity", code.entity, "$magicCodes"]]),
     )
     .await?;
-
-    // expiry (per-app column; default 1440 minutes)
-    let expiry_minutes: i64 = sqlx::query(
-        "SELECT coalesce(magic_code_expiry_minutes, 1440) AS m FROM apps WHERE id = $1",
-    )
-    .bind(app_id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(InstantError::from)?
-    .get::<i32, _>("m") as i64;
-    let age_ms = chrono::Utc::now().timestamp_millis() - created_at;
-    if age_ms > expiry_minutes * 60_000 {
-        return Err(InstantError::new(
-            "record-expired",
-            400,
-            "Record expired: app-user-magic-code",
-            Some(json!({"args": [args]})),
-        ));
-    }
 
     // upsert user
     let existing = auth::user_by_email(state, app_id, &email).await?;
@@ -631,4 +680,217 @@ async fn signout_impl(state: &AppState, body: &Value) -> Result<Value> {
         crate::routes::sse::uuid_param(&["body", "refresh_token"], body.get("refresh_token"))?;
     auth::sign_out(state, app_id, None, Some(&token.to_string())).await?;
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support as ts;
+
+    /// Legacy codes only use the digits 0-8, so this is never a real one.
+    const WRONG: &str = "999999";
+
+    struct VerifyApp {
+        state: Arc<AppState>,
+        app_id: Uuid,
+    }
+
+    impl VerifyApp {
+        async fn new(create_rule: &str) -> Self {
+            let state = ts::bootstrapped_state().await;
+            let app_id = ts::mk_app(&state.pool).await;
+            let app = Self { state, app_id };
+            app.set_create_rule(create_rule).await;
+            app
+        }
+
+        async fn set_create_rule(&self, rule: &str) {
+            sqlx::query(
+                "INSERT INTO rules (app_id, code) VALUES ($1, $2)
+                 ON CONFLICT (app_id) DO UPDATE SET code = EXCLUDED.code",
+            )
+            .bind(self.app_id)
+            .bind(json!({"$users": {"allow": {"create": rule}}}))
+            .execute(&self.state.pool)
+            .await
+            .expect("write rules");
+        }
+
+        async fn add_user(&self, email: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            let steps = json!([
+                ["add-triple", id, sc::attr_id("$users", "id"), id],
+                ["add-triple", id, sc::attr_id("$users", "email"), email]
+            ]);
+            ts::transact(&self.state, self.app_id, steps).await;
+            id
+        }
+
+        /// A stored code for this email, and its `$magicCodes` row.
+        async fn add_code(&self, email: &str, code: &str) -> Uuid {
+            let id = Uuid::new_v4();
+            let steps = json!([
+                ["add-triple", id, sc::attr_id("$magicCodes", "id"), id],
+                [
+                    "add-triple",
+                    id,
+                    sc::attr_id("$magicCodes", "codeHash"),
+                    auth::hash_string(code)
+                ],
+                ["add-triple", id, sc::attr_id("$magicCodes", "email"), email]
+            ]);
+            ts::transact(&self.state, self.app_id, steps).await;
+            id
+        }
+
+        /// The verify both routes share; `admin` picks the admin route's.
+        async fn verify(
+            &self,
+            admin: bool,
+            email: &str,
+            code: &str,
+            extra: Value,
+        ) -> Result<Value> {
+            let body = json!({"extra-fields": extra});
+            verify_magic_code_core(
+                &self.state,
+                self.app_id,
+                email.into(),
+                code.into(),
+                &body,
+                admin,
+            )
+            .await
+        }
+
+        async fn error(&self, admin: bool, email: &str, code: &str, extra: Value) -> InstantError {
+            self.verify(admin, email, code, extra)
+                .await
+                .expect_err("verify must be refused")
+        }
+    }
+
+    /// Without a valid code, the client route answers the same for a
+    /// registered email, a new one the create rule denies and a new one with
+    /// bad extra-fields: no way to tell which emails have an account.
+    #[tokio::test]
+    async fn a_wrong_code_does_not_reveal_whether_an_email_is_registered() {
+        let app = VerifyApp::new("false").await;
+        app.add_user("old@example.com").await;
+        app.add_code("new@example.com", "123456").await;
+        for email in ["old@example.com", "new@example.com", "nocode@example.com"] {
+            for extra in [Value::Null, json!({"nope": 1}), json!({"email": "x"})] {
+                let e = app.error(false, email, WRONG, extra.clone()).await;
+                assert_eq!(
+                    (e.error_type.as_str(), e.status, e.message.as_str()),
+                    (
+                        "record-not-found",
+                        400,
+                        "Record not found: app-user-magic-code"
+                    ),
+                    "{email} {extra}"
+                );
+                let args = json!([{"app-id": app.app_id, "code": WRONG, "email": email}]);
+                assert_eq!(e.hint.expect("hint")["args"], args, "{email} {extra}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_for_an_email_the_rule_allows_is_not_found() {
+        let app = VerifyApp::new("data.email.endsWith('@example.com')").await;
+        app.add_code("new@example.com", "123456").await;
+        let e = app
+            .error(false, "new@example.com", WRONG, Value::Null)
+            .await;
+        assert_eq!(e.error_type, "record-not-found");
+        let ok = app
+            .verify(false, "new@example.com", "123456", Value::Null)
+            .await
+            .expect("the wrong try left the code usable");
+        assert_eq!(ok["created"], json!(true));
+    }
+
+    /// The right code gets the rule's answer, and a denial doesn't burn it.
+    #[tokio::test]
+    async fn a_denied_signup_keeps_its_code() {
+        let app = VerifyApp::new("false").await;
+        app.add_code("new@example.com", "123456").await;
+        for _ in 0..2 {
+            let e = app
+                .error(false, "new@example.com", "123456", Value::Null)
+                .await;
+            assert_eq!(e.error_type, "permission-denied");
+            assert_eq!(e.hint.expect("hint")["input"], json!(["$users", "create"]));
+        }
+        app.set_create_rule("true").await;
+        let ok = app
+            .verify(false, "new@example.com", "123456", Value::Null)
+            .await
+            .expect("allowed now");
+        assert_eq!(ok["created"], json!(true));
+        // and it works once
+        let e = app
+            .error(false, "new@example.com", "123456", Value::Null)
+            .await;
+        assert_eq!(e.error_type, "record-not-found");
+    }
+
+    /// The create rule is about new users only.
+    #[tokio::test]
+    async fn an_existing_user_signs_in_when_signups_are_closed() {
+        let app = VerifyApp::new("false").await;
+        let id = app.add_user("old@example.com").await;
+        app.add_code("old@example.com", "123456").await;
+        let e = app
+            .error(false, "old@example.com", WRONG, Value::Null)
+            .await;
+        assert_eq!(e.error_type, "record-not-found");
+        let ok = app
+            .verify(false, "old@example.com", "123456", Value::Null)
+            .await
+            .expect("sign in");
+        assert_eq!(
+            (&ok["created"], &ok["user"]["id"]),
+            (&json!(false), &json!(id))
+        );
+    }
+
+    /// The admin route keeps legacy's order: a new user's extra-fields are
+    /// validated before the code is looked up. The rule is never checked.
+    #[tokio::test]
+    async fn admin_verify_validates_extra_fields_before_the_code() {
+        let app = VerifyApp::new("false").await;
+        app.add_user("old@example.com").await;
+        let bad = json!({"nope": 1});
+        let e = app.error(true, "new@example.com", WRONG, bad.clone()).await;
+        assert_eq!(e.error_type, "validation-failed");
+        let e = app.error(true, "new@example.com", WRONG, Value::Null).await;
+        assert_eq!(e.error_type, "record-not-found");
+        // a returning user's extra-fields are ignored
+        let e = app.error(true, "old@example.com", WRONG, bad).await;
+        assert_eq!(e.error_type, "record-not-found");
+    }
+
+    /// Legacy rolls the delete back, so a retry is told the same thing.
+    #[tokio::test]
+    async fn an_expired_code_stays_expired() {
+        let app = VerifyApp::new("true").await;
+        let code = app.add_code("new@example.com", "123456").await;
+        sqlx::query(
+            "UPDATE triples SET created_at = created_at - 3 * 24 * 60 * 60 * 1000::bigint
+              WHERE app_id = $1 AND entity_id = $2",
+        )
+        .bind(app.app_id)
+        .bind(code)
+        .execute(&app.state.pool)
+        .await
+        .expect("age the code");
+        for _ in 0..2 {
+            let e = app
+                .error(false, "new@example.com", "123456", Value::Null)
+                .await;
+            assert_eq!(e.error_type, "record-expired");
+        }
+    }
 }
