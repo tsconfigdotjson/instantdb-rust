@@ -574,17 +574,19 @@ rotation doesn't run it twice).
   inferred type reaches a session only through a refresh that reads the
   catalog after the first write landed: the attr insert refreshes every
   session, but the later inferred-types attrs-row update (and any flag flip)
-  only reaches sessions whose query topics name the attr. Two attrs are
+  only reaches sessions whose query topics name the attr. Two sets of attrs are
   never named by any subscription the layer holds and are written right after
-  their add-attr: `schowner.id` (seed-link targets; seed 33 under #80, seed
-  34 nightly) and the cardinality-many `sch.dynMany` (not in the `{sch: {}}`
+  their add-attr: the six the seed-link-target transact types at once (`id`
+  plus `schowner.name` / `schtag.label` / `schprofile.handle`; seeds 33, 34,
+  42) and the cardinality-many `sch.dynMany` (not in the `{sch: {}}`
   entity fetch, which legacy limits to card-one attrs; seed 42 nightly saw
   rust `null` / legacy `["number"]`, seed 35 the reverse). Their
   inferred-types field is masked only when exactly one side is `null`, the
   other is an observed type list, and both servers' fresh-session probes at
   that checkpoint carry the same non-null list containing it (so a server
   that never recorded the type still fails); every other attr,
-  field and session still has to match. Admin-gated schema
+  field and session still has to match
+  (`inferredTypeRaceView` in lib.mjs, pinned by `inferred-race.test.mjs`). Admin-gated schema
   mutations run on the admin session; inline add-attr and data transacts use
   both sessions. Raw `update-attr` checked-type changes are no-ops in legacy
   and here (they go through indexing jobs instead), and the layer pins that
@@ -1050,7 +1052,12 @@ rotation doesn't run it twice).
   already live (another attr's forward name, while also flipping `unique?`
   over duplicates, a link's reverse name, and a reverse onto a forward name),
   which legacy refuses from the attrs table ("Record not unique: attr",
-  seed 610 round 71, push run 47728203792). A fixed prefix
+  seed 610 round 71, push run 47728203792). The fixed `fixed/dup-order`
+  probe makes two attrs unique in the background over three duplicated values
+  each: the job walks the triples by `(created_at, entity_id)`, so which value
+  it names follows from the data and is compared exactly, with no
+  `duplicateChoices` allowance (seed 105832 round 60, scheduled run
+  50374858438). A fixed prefix
   per seed covers a realistic first push (pulled system namespaces plus user
   entities and links), data that breaks every job kind (duplicates under
   `unique`, a missing / null value under `required`, a string under a
@@ -1091,8 +1098,9 @@ rotation doesn't run it twice).
   only planned in random rounds. A seed fails unless it saw an errored job,
   a completed job, a refused plan and an in-order step comparison.
   `node fuzz-schema-push.mjs <app> <app> <token> [seed] [rounds]`; seeds
-  601-603 and 607 at 30 rounds per PR (`FUZZ_SCHEMAPUSH_SEEDS` /
-  `FUZZ_SCHEMAPUSH_ROUNDS`), 12 seeds at 100 nightly, three at a time
+  601-603 and 607 at 30 rounds plus 610 and 105832 at 100 per PR
+  (`FUZZ_SCHEMAPUSH_SEEDS` / `FUZZ_SCHEMAPUSH_ROUNDS` /
+  `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 13 seeds at 100 nightly, three at a time
   (`FUZZ_SCHEMAPUSH_JOBS`), on the perms legs (a seed is seconds of work).
 - `fuzz-dash.mjs` — seeded **dashboard / platform route** sequences: the
   routes the self-hosted dashboard and instant-cli call, driven by five

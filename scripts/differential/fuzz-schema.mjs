@@ -56,6 +56,9 @@ import {
   describeAllowVerdict,
   DIVERGENCE_PREFIXES,
   firstDifference,
+  INFERRED,
+  INFERRED_RACE_ATTRS,
+  inferredTypeRaceView,
   isFixedId,
   loadAllowlist,
   makeIdFactory,
@@ -1095,56 +1098,6 @@ function legacyStaleState(l, r, masked = []) {
 }
 let staleLegacy = 0;
 
-// An attr's first inferred type reaches a session only through a refresh
-// that reads the catalog after the first write landed. Legacy refreshes every
-// session for the attr insert (schema-changes-require-refreshing-sessions?),
-// but the later inferred-types attrs-row update is a `[_ #{attr} _]` topic
-// that only matches queries whose topics name the attr. For these attrs no
-// subscription the layer holds ever does, so whether a session shows null or
-// the type depends on whether the insert's refresh was computed before or
-// after the next write committed, on either server:
-//   - `schowner.id`: written by the seed-link-target transact right after the
-//     schema transact; no query of the layer touches `schowner` (seed 33 under
-//     #80, seed 34 nightly);
-//   - `sch.dynMany`: cardinality many, so it is not in the `{sch: {}}` entity
-//     fetch (legacy ea-ids-for-etype is card-one only), and its first numbers
-//     follow "add many attr" immediately (seed 42 nightly: rust null, legacy
-//     ["number"]; seed 35: legacy null, rust ["number"]). Its "many index
-//     off" flip is an attrs-row update with the same reach, so the session
-//     keeps whatever the insert refresh delivered.
-// Mask only that field, only when exactly one side is null and the other an
-// observed type list, and only when both servers recorded the type: their
-// fresh-session probes at this checkpoint carry the same non-null list and it
-// includes every observed type. A server that failed to record the type still
-// fails; every other attr, field and session still has to match.
-const INFERRED_RACE_ATTRS = ["schowner.id", "sch.dynMany"];
-const INFERRED = "inferred-types";
-function inferredTypeRaceView(op, lv, rv) {
-  if (!["checkpoint", "final-state"].includes(op?.kind ?? lv?.kind)) return null;
-  if (!lv || !rv || lv.i !== rv.i) return null;
-  const lf = legacy.freshCheckpoints[lv.i];
-  const rf = rust.freshCheckpoints[rv.i];
-  const left = JSON.parse(JSON.stringify(lv));
-  const right = JSON.parse(JSON.stringify(rv));
-  const masked = [];
-  for (const s of SESSIONS) {
-    const attrs = [left.state?.[s]?.attrs, right.state?.[s]?.attrs];
-    for (const key of INFERRED_RACE_ATTRS) {
-      const values = attrs.map((a) => a?.[key]?.[INFERRED]);
-      if (values.some((v) => v === undefined)) continue;
-      const [la, ra] = values;
-      const observed = la === null && Array.isArray(ra) ? ra : Array.isArray(la) && ra === null ? la : null;
-      if (!observed) continue;
-      const fl = lf?.[s]?.attrs?.[key]?.[INFERRED];
-      const fr = rf?.[s]?.attrs?.[key]?.[INFERRED];
-      if (!Array.isArray(fl) || canon(fl) !== canon(fr) || !observed.every((t) => fl.includes(t))) continue;
-      attrs[0][key][INFERRED] = null;
-      attrs[1][key][INFERRED] = null;
-      masked.push(`${s}:${key}`);
-    }
-  }
-  return masked.length ? { left, right, masked } : null;
-}
 let inferredTypeRace = 0;
 
 // An update-attr unique? flip rewrites av for every triple of the attr in one
@@ -1222,7 +1175,7 @@ for (let k = 0; k < n; k++) {
   if (canon(l) === canon(r)) continue;
   const op = plan.script[l?.i ?? r?.i];
   const p = outcomePath(op, l?.i ?? r?.i);
-  const race = inferredTypeRaceView(op, l, r);
+  const race = inferredTypeRaceView(op, l, r, { legacy: legacy.freshCheckpoints, rust: rust.freshCheckpoints }, SESSIONS);
   if (race && canon(race.left) === canon(race.right)) {
     inferredTypeRace++;
     console.log(`${p}: inferred-types of ${race.masked.join(", ")} landed on only one side (refresh timing; both servers recorded it); compared every other field`);
