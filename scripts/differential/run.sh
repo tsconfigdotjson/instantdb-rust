@@ -222,6 +222,8 @@ echo "== differential cancelled-refresh self-test =="
 node cancelled-refresh.test.mjs
 echo "== differential legacy attr-cache lag self-test =="
 node attr-cache-lag.test.mjs
+echo "== differential inferred-type refresh race self-test =="
+node inferred-race.test.mjs
 echo "== differential attr-cache drift self-test =="
 node attr-cache-stale.test.mjs
 echo "== differential string-order page flags self-test =="

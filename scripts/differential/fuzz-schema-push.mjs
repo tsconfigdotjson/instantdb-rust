@@ -840,6 +840,7 @@ async function push(label, route, op, body) {
       }
       const jv = (n) => (settled[n].status === 200 ? { status: 200, jobs: sortCanon((settled[n].body.jobs ?? []).map((j) => jobView(n, j))) } : errView(n, settled[n]));
       compare(`${label}/jobs`, { legacy: jv("legacy"), rust: jv("rust") });
+      res.jobs = { legacy: settled.legacy.body?.jobs ?? [], rust: settled.rust.body?.jobs ?? [] };
     }
   }
   return res;
@@ -1141,6 +1142,47 @@ async function uniqueLinkProbe() {
   await push("fixed/dup-link/unique", "dash", "apply", { schema: d, check_types: true, supports_background_updates: true });
 }
 
+// A background `unique` job over several duplicated values (seed 105832 round
+// 60, scheduled run 50374858438: legacy named "", rust "dup"). Unlike the
+// update-attr rewrite above, which duplicate legacy names here is fixed by the
+// data: its batch flags the triples in (created_at, entity_id) order
+// (indexing_jobs.clj unique--update-triples, index scans pinned with
+// pg_hint_plan), so it collides on the value whose second holder comes first.
+// Nothing is normalized: both servers must name that value and sample its
+// holders. dupOrd.v is written one transaction per entity against the entity
+// ids' order (created_at decides), dupOrd.w in a single transaction (one
+// created_at, so the entity id decides). "oldest" has the oldest first holder
+// but collides last; "later" collides first when the rows are walked backwards.
+async function uniqueJobOrderProbe() {
+  const defs = (unique) => ({
+    entities: { dupOrd: { attrs: { v: attrDef("string", { unique, required: false }), w: attrDef("string", { unique, required: false }) }, links: {} } },
+    links: {},
+    rooms: {},
+  });
+  await push("fixed/dup-order/add", "dash", "apply", { schema: defs(false), check_types: true, supports_background_updates: false });
+  const values = [null, null, "oldest", "first", "first", "later", "later", "oldest"];
+  const ids = values.map(() => mk()).sort();
+  const byTime = [...ids].reverse();
+  for (const [i, v] of values.entries()) {
+    await writeData(`fixed/dup-order/data-v-${i}`, [["update", "dupOrd", byTime[i], { v }]]);
+    await sleep(5); // created_at is in milliseconds
+  }
+  await writeData("fixed/dup-order/data-w", values.map((w, i) => ["update", "dupOrd", ids[i], { w }]).reverse());
+  await pullBoth("fixed/dup-order/pull");
+  const { jobs } = await push("fixed/dup-order/unique", "dash", "apply", { schema: defs(true), ...PLATFORM_OPTS });
+  // the comparison above passed, so this pins the order itself: should legacy
+  // ever name another value, the rule rust implements is wrong
+  for (const [attr, holders] of [["dupOrd.v", byTime.slice(3, 5)], ["dupOrd.w", ids.slice(3, 5)]]) {
+    const want = canon({ error: "triple-not-unique-error", value: "first", holders: [...holders].sort() });
+    for (const n of NAMES) {
+      const j = (jobs?.[n] ?? []).find((x) => x.attr_name === attr && x.job_type === "unique");
+      const got = canon({ error: j?.error, value: j?.invalid_unique_value, holders: (j?.invalid_triples_sample ?? []).map((t) => t.entity_id).sort() });
+      if (got !== want) throw new Error(`fixed/dup-order: ${n}'s unique job on ${attr} reported ${got}, expected ${want}`);
+    }
+  }
+  await pullBoth("fixed/dup-order/pull-after");
+}
+
 // Indexing jobs of different serial keys on one attr run at the same time on
 // both servers, and their triple batches lock rows in different orders
 // (remove-data-type by created_at, remove-index / remove-unique in scan
@@ -1295,6 +1337,7 @@ async function renameCollisionProbe() {
 async function fixedSuffix() {
   await renameCollisionProbe();
   await uniqueLinkProbe();
+  await uniqueJobOrderProbe();
   await deadlockProbe();
   const pulled = await pullBoth("fixed/pull-final");
   const d = pulledToDefs(pulled.schema);
