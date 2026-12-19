@@ -1537,14 +1537,26 @@ async fn rewrite_failure(state: &AppState, job: &Job, e: &InstantError) -> JobEr
     }
 }
 
-/// A value held by more than one triple of the attr (nulls never collide:
-/// av_index ignores them).
+/// The value legacy's `unique` job reports: the one in the `av_index`
+/// violation its batch raises. The batch flags the triples in (created_at,
+/// entity_id, value_md5) order (indexing_jobs.clj `unique--update-triples`,
+/// index scans pinned with pg_hint_plan), so it stops at the first triple in
+/// that order whose value an earlier one already holds. With several
+/// duplicated values that is the one whose *second* holder comes first, not
+/// the one whose first holder is oldest (schema-push seed 105832). It is read
+/// back here rather than taken from our own violation because an UPDATE has
+/// no guaranteed row order and this server doesn't hint its plan. Nulls never
+/// collide: av_index ignores them.
 async fn duplicate_value(state: &AppState, job: &Job) -> Result<Option<Value>> {
     let row = sqlx::query(
-        "SELECT value FROM triples
-          WHERE app_id = $1 AND attr_id = $2 AND value <> 'null'::jsonb
-          GROUP BY value HAVING count(*) > 1
-          ORDER BY min(created_at) LIMIT 1",
+        "SELECT value FROM (
+           SELECT value, created_at, entity_id, value_md5,
+                  row_number() OVER (PARTITION BY value
+                                     ORDER BY created_at, entity_id, value_md5) AS holder
+             FROM triples
+            WHERE app_id = $1 AND attr_id = $2 AND value <> 'null'::jsonb) t
+          WHERE holder = 2
+          ORDER BY created_at, entity_id, value_md5 LIMIT 1",
     )
     .bind(job.app_id)
     .bind(job.attr_id)
@@ -1615,4 +1627,102 @@ pub async fn sweep_once(state: &Arc<AppState>) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unique_job_tests {
+    use super::*;
+    use crate::test_support as ts;
+
+    /// Run a `unique` job on `attr_id` to its end; the job as the CLI polls it.
+    async fn run_unique_job(state: &Arc<AppState>, app_id: Uuid, attr_id: Uuid) -> Value {
+        let (job_id, group_id) = (Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO indexing_jobs
+               (id, group_id, app_id, attr_id, job_type, job_serial_key, job_stage, job_status)
+             VALUES ($1, $2, $3, $4, 'unique', 'unique', 'update-attr-start', 'waiting')",
+        )
+        .bind(job_id)
+        .bind(group_id)
+        .bind(app_id)
+        .bind(attr_id)
+        .execute(&state.pool)
+        .await
+        .expect("insert job");
+        process_job(state, job_id, 0).await;
+        let jobs = get_by_group_for_client(state, app_id, group_id)
+            .await
+            .expect("read job");
+        assert_eq!(jobs.len(), 1);
+        jobs[0].clone()
+    }
+
+    /// schema-push seed 105832 (scheduled run 50374858438): with several
+    /// duplicated values the job names the one legacy's ordered batch
+    /// collides on first, i.e. whose second holder comes first by
+    /// (created_at, entity_id).
+    #[tokio::test]
+    async fn the_unique_job_names_the_first_collision_in_batch_order() {
+        // "oldest" has the oldest first holder but collides last, and "later"
+        // would collide first if the rows were walked backwards
+        let values = [
+            Value::Null,
+            Value::Null,
+            json!("oldest"),
+            json!("first"),
+            json!("first"),
+            json!("later"),
+            json!("later"),
+            json!("oldest"),
+        ];
+        let state = ts::bootstrapped_state().await;
+        for one_tx in [false, true] {
+            let (app_id, items) = ts::items_app(&state).await;
+            let mut ids: Vec<Uuid> = values.iter().map(|_| Uuid::new_v4()).collect();
+            ids.sort();
+            if !one_tx {
+                // created_at decides, against the entity ids' order
+                ids.reverse();
+            }
+            let mut writes: Vec<Vec<Value>> = ids
+                .iter()
+                .zip(&values)
+                .map(|(e, v)| {
+                    vec![
+                        json!(["add-triple", e, items.id, e]),
+                        json!(["add-triple", e, items.rank, v]),
+                    ]
+                })
+                .collect();
+            if one_tx {
+                // one created_at for every row: the entity id decides, not
+                // the order of the steps
+                writes.reverse();
+                writes = vec![writes.concat()];
+            }
+            for steps in writes {
+                ts::transact(&state, app_id, Value::Array(steps)).await;
+                // created_at is in milliseconds
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+
+            let job = run_unique_job(&state, app_id, items.rank).await;
+            assert_eq!(job["job_status"], "errored", "one_tx={one_tx}: {job}");
+            assert_eq!(job["error"], TRIPLE_NOT_UNIQUE_ERROR, "one_tx={one_tx}");
+            assert_eq!(job["invalid_unique_value"], "first", "one_tx={one_tx}");
+            let mut sample: Vec<(Value, Value)> = job["invalid_triples_sample"]
+                .as_array()
+                .expect("sample")
+                .iter()
+                .map(|t| (t["entity_id"].clone(), t["value"].clone()))
+                .collect();
+            sample.sort_by_key(|(e, _)| e.to_string());
+            let mut holders = vec![
+                (json!(ids[3]), json!("first")),
+                (json!(ids[4]), json!("first")),
+            ];
+            holders.sort_by_key(|(e, _)| e.to_string());
+            assert_eq!(sample, holders, "one_tx={one_tx}");
+        }
+    }
 }

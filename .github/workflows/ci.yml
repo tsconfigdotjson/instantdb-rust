@@ -740,11 +740,13 @@ jobs:
           # FUZZ_SCHEMAPUSH_SEED_ROUNDS. A seed's rounds follow server state
           # (job timing, pulled schemas), so it does not replay those rounds;
           # the fixed/dup-link and fixed/deadlock probes cover the shapes on
-          # every seed.
-          FUZZ_SCHEMAPUSH_SEEDS: "601 602 603 607 610"
+          # every seed. 105832 (scheduled run 50374858438, a unique job over
+          # two duplicated values at round 60) rides perms-2 at 100 rounds the
+          # same way; fixed/dup-order covers its shape on every seed.
+          FUZZ_SCHEMAPUSH_SEEDS: "601 602 603 607 610 105832"
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
           # (PR depth only; `cond && '' || x` would yield x, '' being falsy)
-          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:100' || '' }}
+          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:100 105832:100' || '' }}
           FUZZ_SCHEMAPUSH_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
           # dashboard / platform route fuzz (fuzz-dash.mjs): three seeds per
           # PR, twelve nightly at a longer script, three at a time on the
