@@ -12,6 +12,9 @@
 //   - /admin/refresh_tokens creation by email / id / both, and
 //     /admin/users GET+DELETE by email / id / refresh_token, including missing,
 //     malformed and unknown parameters;
+//   - the signup check against the code lookup (wrong, valid and expired
+//     codes for new and existing emails while the create rule denies, then
+//     allows): which error wins, and that a refused verify keeps the code;
 //   - extra-fields signups against generated $users attrs and generated
 //     $users.allow.create / $users.allow.view rules;
 //   - socket init with every resulting token, comparing the auth identity in
@@ -207,11 +210,15 @@ async function setupSchema(url, appId, schema) {
   if (reply.op !== "transact-ok") throw new Error(`schema setup failed: ${JSON.stringify(reply).slice(0, 400)}`);
 }
 
+async function installRules(db, appId, rules) {
+  psql(db, `UPDATE rules SET code = $rules$${JSON.stringify(rules)}$rules$::jsonb WHERE app_id = '${appId}'; INSERT INTO rules (app_id, code) SELECT '${appId}', $rules$${JSON.stringify(rules)}$rules$::jsonb WHERE NOT EXISTS (SELECT 1 FROM rules WHERE app_id = '${appId}')`);
+  await new Promise((r) => setTimeout(r, RULES_SETTLE_MS));
+}
+
 async function runOn(serverName, plan) {
   const { url, db, appId } = SERVERS[serverName];
   await setupSchema(url, appId, plan.schema);
-  psql(db, `UPDATE rules SET code = $rules$${JSON.stringify(plan.rules)}$rules$::jsonb WHERE app_id = '${appId}'; INSERT INTO rules (app_id, code) SELECT '${appId}', $rules$${JSON.stringify(plan.rules)}$rules$::jsonb WHERE NOT EXISTS (SELECT 1 FROM rules WHERE app_id = '${appId}')`);
-  await new Promise((r) => setTimeout(r, RULES_SETTLE_MS));
+  await installRules(db, appId, plan.rules);
 
   const state = { users: {}, tokens: {}, codes: {} };
   const adminHeaders = { "app-id": appId, authorization: `Bearer ${adminToken}` };
@@ -319,6 +326,11 @@ async function runOn(serverName, plan) {
           `UPDATE triples SET created_at = created_at - 3 * 24 * 60 * 60 * 1000 WHERE app_id = '${appId}' AND entity_id IN (SELECT a.entity_id FROM triples a JOIN triples b ON b.app_id = a.app_id AND b.entity_id = a.entity_id WHERE a.app_id = '${appId}' AND a.value = to_jsonb('${email}'::text) AND b.value = to_jsonb('${hash}'::text))`,
         );
         outcome = { kind: "expire", code: `<code:${action.codeLabel}>`, email: action.email };
+        break;
+      }
+      case "set_rules": {
+        await installRules(db, appId, action.rules);
+        outcome = { kind: "rules", rules: action.rules };
         break;
       }
       case "runtime_send_code": {
@@ -569,7 +581,7 @@ if (mismatches || stale) {
   console.error(`FUZZ-AUTH FAILED: ${mismatches} mismatches, ${stale} stale allowlist entries (seed ${seed})`);
   process.exit(1);
 }
-const httpActions = plan.script.filter((a) => !["init", "expire_code"].includes(a.kind)).length;
+const httpActions = plan.script.filter((a) => !["init", "expire_code", "set_rules"].includes(a.kind)).length;
 const inits = plan.script.filter((a) => a.kind === "init").length;
 console.log(
   `FUZZ-AUTH PASSED: ${plan.script.length} actions (${httpActions} HTTP, ${inits} socket inits), ${allowed} allowed divergences, ${foldedDeletes.size} legacy folded linked-guest deletes (seed ${seed})`,

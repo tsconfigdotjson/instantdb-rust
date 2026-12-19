@@ -1157,6 +1157,120 @@
     "citation": "LEGACY/server/src/instant/util/semver.clj:6-11; LEGACY/server/src/instant/reactive/session.clj:102-115, :174; LEGACY/client/packages/core/src/Reactor.js:316"
   },
   {
+    "path": "^authfuzz:signup-check-before-code-denied(-nocode)?$",
+    "differs": [
+      "^\\.(body\\.)?(type|message|hint)$"
+    ],
+    "legacy": {
+      "kind": "http",
+      "status": 400,
+      "type": "permission-denied",
+      "message": "Permission denied: not perms-pass?",
+      "hint": {
+        "input": [
+          "$users",
+          "create"
+        ],
+        "expected": "perms-pass?"
+      },
+      "body": {
+        "type": "permission-denied",
+        "message": "Permission denied: not perms-pass?",
+        "hint": {
+          "input": [
+            "$users",
+            "create"
+          ],
+          "expected": "perms-pass?"
+        }
+      }
+    },
+    "rust": {
+      "kind": "http",
+      "status": 400,
+      "type": "record-not-found",
+      "message": "Record not found: app-user-magic-code",
+      "hint": {
+        "record-type": "app-user-magic-code",
+        "args": [
+          {
+            "code": "<code>"
+          }
+        ]
+      },
+      "body": {
+        "type": "record-not-found",
+        "message": "Record not found: app-user-magic-code",
+        "hint": {
+          "record-type": "app-user-magic-code",
+          "args": [
+            {
+              "code": "<code>"
+            }
+          ]
+        }
+      }
+    },
+    "reason": "Legacy's verify! runs assert-signup! before it looks the magic code up, so a wrong code for a new email the `$users` create rule denies is permission-denied. Deliberate hardening on /runtime/auth/verify_magic_code only: the check runs only for an email that has no user, so on legacy an unauthenticated caller with any wrong code tells registered emails (record-not-found) from new ones. This server looks the code up first and answers record-not-found for both; a caller with the right code gets the same signup error as on legacy. The same action on an existing email, the valid code, the expired code and the admin route are compared strictly right next to it (closed-* actions). docs/PARITY.md records the hardening.",
+    "citation": "LEGACY/server/src/instant/runtime/magic_code_auth.clj:262-289; LEGACY/server/src/instant/model/app_user.clj:22-86; crates/instant-server/src/routes/runtime.rs verify_magic_code_core"
+  },
+  {
+    "path": "^authfuzz:signup-check-before-code-unknown-field$",
+    "differs": [
+      "^\\.(body\\.)?(type|message|hint)$"
+    ],
+    "legacy": {
+      "kind": "http",
+      "status": 400,
+      "type": "validation-failed",
+      "message": "Validation failed for extra-fields: Unknown field: unknown. It must be defined in your $users schema.",
+      "hint": {
+        "data-type": "extra-fields",
+        "input": {
+          "unknown": "x"
+        }
+      },
+      "body": {
+        "type": "validation-failed",
+        "message": "Validation failed for extra-fields: Unknown field: unknown. It must be defined in your $users schema.",
+        "hint": {
+          "data-type": "extra-fields",
+          "input": {
+            "unknown": "x"
+          }
+        }
+      }
+    },
+    "rust": {
+      "kind": "http",
+      "status": 400,
+      "type": "record-not-found",
+      "message": "Record not found: app-user-magic-code",
+      "hint": {
+        "record-type": "app-user-magic-code",
+        "args": [
+          {
+            "code": "<code>"
+          }
+        ]
+      },
+      "body": {
+        "type": "record-not-found",
+        "message": "Record not found: app-user-magic-code",
+        "hint": {
+          "record-type": "app-user-magic-code",
+          "args": [
+            {
+              "code": "<code>"
+            }
+          ]
+        }
+      }
+    },
+    "reason": "The extra-fields half of the same check: legacy's validate-extra-fields! refuses an unknown field for a new email before the code is looked up, whatever the app's rules say, and ignores it for an existing one. Deliberate hardening on /runtime/auth/verify_magic_code only: the check runs only for an email that has no user, so on legacy an unauthenticated caller with any wrong code tells registered emails (record-not-found) from new ones. This server looks the code up first and answers record-not-found for both; a caller with the right code gets the same signup error as on legacy. The admin route validates before the code on both servers (closed-admin-unknown-field, strict). docs/PARITY.md records the hardening.",
+    "citation": "LEGACY/server/src/instant/runtime/magic_code_auth.clj:262-289; LEGACY/server/src/instant/model/app_user.clj:22-86; crates/instant-server/src/routes/runtime.rs verify_magic_code_core"
+  },
+  {
     "path": "^schemapush:.*/apply$",
     "differs": [
       "^\\.transaction\\.results$"

@@ -269,6 +269,7 @@ export function buildAuthPlan({ seed, rounds, mk }) {
     assignUser,
     assignToken,
     consumes = true,
+    name,
   }) =>
     pushSignIn(
       {
@@ -280,9 +281,11 @@ export function buildAuthPlan({ seed, rounds, mk }) {
         extraFields,
         assignUser,
         assignToken,
+        ...(name ? { name } : {}),
       },
       codeLabel && consumes ? model.verify({ email, codeLabel, guestToken, assignUser, assignToken }) : undefined,
     );
+  const setCreateRule = (create) => push({ kind: "set_rules", rules: { $users: { allow: { create, view: viewRule } } } });
   const runtimeSendCode = ({ email, missingEmail = false }) => push({ kind: "runtime_send_code", email, missingEmail });
   const verifyRefresh = ({ tokenLabel, literalToken, missing = false }) =>
     push({ kind: "verify_refresh", tokenLabel, literalToken, missing });
@@ -606,6 +609,53 @@ export function buildAuthPlan({ seed, rounds, mk }) {
       if (tokens.length) init({ tokenLabel: pick(tokens), query: chance(0.5) });
     }
   }
+
+  // ---- fixed suffix: the signup check against the code lookup. It sets its
+  // own create rules, so every seed gets the same denials, and comes last so
+  // the tail above still runs under the seed's rule.
+  // WRONG is never a real code: both servers only use the digits 0-8.
+  const WRONG = "999999";
+  const closed = { new: emailFor("closed-new"), old: emailFor("closed-old"), late: emailFor("closed-late") };
+  adminRefresh({ email: closed.old, assignUser: "CO", assignToken: "tCO" });
+  adminCode(closed.new, "cClosedNew");
+  adminCode(closed.old, "cClosedOld");
+  adminCode(closed.late, "cClosedLate");
+  expireCode("cClosedLate", closed.late);
+
+  setCreateRule("false");
+  // Legacy's client route checks a new email's signup before it looks the
+  // code up, so these answers tell new emails from registered ones; this
+  // server answers record-not-found like it does for closed.old
+  // (allowed-divergences.json `signup-check-before-code-*`)
+  verify({ email: closed.new, literalCode: WRONG, name: "signup-check-before-code-denied" });
+  verify({ email: emailFor("closed-nocode"), literalCode: WRONG, name: "signup-check-before-code-denied-nocode" });
+  verify({
+    email: closed.new,
+    literalCode: WRONG,
+    extraFields: { unknown: "x" },
+    name: "signup-check-before-code-unknown-field",
+  });
+  // an existing user never reaches the check, with or without extra-fields
+  verify({ email: closed.old, literalCode: WRONG, name: "closed-existing-wrong-code" });
+  verify({ email: closed.old, literalCode: WRONG, extraFields: { unknown: "x" }, name: "closed-existing-unknown-field" });
+  // the admin route skips the rule but validates a new user's extra-fields,
+  // before the code on both servers
+  verify({ admin: true, email: closed.new, literalCode: WRONG, name: "closed-admin-wrong-code" });
+  verify({ admin: true, email: closed.new, literalCode: WRONG, extraFields: { unknown: "x" }, name: "closed-admin-unknown-field" });
+  verify({ admin: true, email: closed.new, literalCode: WRONG, extraFields: { email: "x" }, name: "closed-admin-system-field" });
+  verify({ admin: true, email: closed.old, literalCode: WRONG, extraFields: { unknown: "x" }, name: "closed-admin-existing-unknown-field" });
+  // the right code gets the rule's answer, an expired one too
+  verify({ email: closed.new, codeLabel: "cClosedNew", consumes: false, name: "closed-valid-code" });
+  verify({ email: closed.late, codeLabel: "cClosedLate", name: "closed-expired-code" });
+  verify({ email: closed.old, codeLabel: "cClosedOld", assignUser: "CO", assignToken: "tCOb", name: "closed-existing-valid-code" });
+
+  setCreateRule("data.email != null && data.email.endsWith('@fuzz.example')");
+  verify({ email: closed.new, literalCode: WRONG, name: "open-wrong-code" });
+  // the denied check did not burn the code
+  verify({ email: closed.new, codeLabel: "cClosedNew", assignUser: "CN", assignToken: "tCN", name: "open-valid-code" });
+  // legacy rolls back the delete of an expired code: still expired, not gone
+  verify({ email: closed.late, codeLabel: "cClosedLate", name: "open-expired-code" });
+  verify({ email: closed.late, codeLabel: "cClosedLate", name: "open-expired-code-again" });
 
   return { schema, rules, script };
 }
