@@ -574,17 +574,19 @@ rotation doesn't run it twice).
   inferred type reaches a session only through a refresh that reads the
   catalog after the first write landed: the attr insert refreshes every
   session, but the later inferred-types attrs-row update (and any flag flip)
-  only reaches sessions whose query topics name the attr. Two attrs are
+  only reaches sessions whose query topics name the attr. Two sets of attrs are
   never named by any subscription the layer holds and are written right after
-  their add-attr: `schowner.id` (seed-link targets; seed 33 under #80, seed
-  34 nightly) and the cardinality-many `sch.dynMany` (not in the `{sch: {}}`
+  their add-attr: the six the seed-link-target transact types at once (`id`
+  plus `schowner.name` / `schtag.label` / `schprofile.handle`; seeds 33, 34,
+  42) and the cardinality-many `sch.dynMany` (not in the `{sch: {}}`
   entity fetch, which legacy limits to card-one attrs; seed 42 nightly saw
   rust `null` / legacy `["number"]`, seed 35 the reverse). Their
   inferred-types field is masked only when exactly one side is `null`, the
   other is an observed type list, and both servers' fresh-session probes at
   that checkpoint carry the same non-null list containing it (so a server
   that never recorded the type still fails); every other attr,
-  field and session still has to match. Admin-gated schema
+  field and session still has to match
+  (`inferredTypeRaceView` in lib.mjs, pinned by `inferred-race.test.mjs`). Admin-gated schema
   mutations run on the admin session; inline add-attr and data transacts use
   both sessions. Raw `update-attr` checked-type changes are no-ops in legacy
   and here (they go through indexing jobs instead), and the layer pins that
