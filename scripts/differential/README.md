@@ -42,8 +42,9 @@ costs they are balanced on sits above it.
   of them (nightly schema legs also carry a presence wave).
 - The core fuzz seeds (~35s each, one at a time) and the other short seeds
   fill every leg up to the same total: ~300s of harness work at PR depth,
-  ~700s nightly. The fuzz slots are dealt to the legs in turn, one slot per
-  seed, so the next pinned seeds wrap onto different legs. Deal them again
+  ~700s nightly. The fuzz slots are dealt to the legs in turn, one
+  more than there are seeds, so the next pinned seed takes the free last slot
+  and later ones wrap onto different legs. Deal them again
   when the list has grown enough to matter.
 
 ```

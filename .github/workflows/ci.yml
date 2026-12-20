@@ -359,8 +359,9 @@ jobs:
   # (they mostly wait for streams to settle), so those layers are packed into
   # full waves and the one-at-a-time fuzz seeds fill every leg up to the same
   # total: ~300s at PR depth, ~700s nightly, plus ~60s of job setup. The fuzz
-  # slots are dealt round-robin and there are as many as seeds: a newly pinned
-  # seed wraps to slot 1, the next to slot 2, each on another leg.
+  # slots are dealt round-robin, one more than there are seeds (49 PR, 89
+  # nightly): the next pinned seed takes the free last slot (seeds-10), later
+  # ones wrap to slot 1, 2, ..., each on another leg.
   # Still 14 legs: more would queue for the account's concurrent runners.
   differential:
     name: differential vs legacy (${{ matrix.leg }})
