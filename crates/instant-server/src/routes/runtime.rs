@@ -313,7 +313,9 @@ pub async fn send_magic_code_for(
     ]);
     service::run_system_transact(state, app_id, &steps).await?;
     // Fire-and-forget delivery (log-only by default); the response never
-    // depends on whether the email actually goes out.
+    // depends on whether the email actually goes out. Legacy fails the request
+    // for everyone but test users (suppress-send-failure-for-test-user?):
+    // docs/PARITY.md, "magic-code send: failed delivery".
     crate::email::deliver_magic_code(state, app_id, &app.title, &email, &code);
     Ok(code)
 }
@@ -388,13 +390,18 @@ struct MagicCode {
     args: Value,
 }
 
-/// The code sent to this email, or `record-not-found`.
-async fn find_magic_code(
-    state: &AppState,
-    app_id: Uuid,
-    email: &str,
-    code: &str,
-) -> Result<MagicCode> {
+/// A code `verify!` accepts.
+enum ValidCode {
+    /// sent to the email, works once
+    Sent(MagicCode),
+    /// a dashboard test user's static code: nothing to consume, works again
+    TestUser,
+}
+
+/// The code sent to this email, else the test user's static code (legacy's
+/// `consume-code!` fallback, magic_code_auth.clj:259-268), else
+/// `record-not-found`. A sent code may still be expired.
+async fn find_code(state: &AppState, app_id: Uuid, email: &str, code: &str) -> Result<ValidCode> {
     let row = sqlx::query(
         r#"
         SELECT c.entity_id, cid.created_at
@@ -417,11 +424,14 @@ async fn find_magic_code(
     .map_err(InstantError::from)?;
     let args = json!({"app-id": app_id, "code": code, "email": email});
     match row {
-        Some(row) => Ok(MagicCode {
+        Some(row) => Ok(ValidCode::Sent(MagicCode {
             entity: row.get("entity_id"),
             created_at: row.get::<Option<i64>, _>("created_at").unwrap_or(0),
             args,
-        }),
+        })),
+        None if auth::is_test_user_code(state, app_id, email, code).await? => {
+            Ok(ValidCode::TestUser)
+        }
         None => Err(InstantError::record_not_found_args(
             "app-user-magic-code",
             args,
@@ -431,7 +441,7 @@ async fn find_magic_code(
 
 impl MagicCode {
     /// Per-app expiry column; default 1440 minutes.
-    async fn assert_not_expired(&self, state: &AppState, app_id: Uuid) -> Result<()> {
+    async fn is_expired(&self, state: &AppState, app_id: Uuid) -> Result<bool> {
         let expiry_minutes: i64 = sqlx::query(
             "SELECT coalesce(magic_code_expiry_minutes, 1440) AS m FROM apps WHERE id = $1",
         )
@@ -441,16 +451,41 @@ impl MagicCode {
         .map_err(InstantError::from)?
         .get::<i32, _>("m") as i64;
         let age_ms = chrono::Utc::now().timestamp_millis() - self.created_at;
-        if age_ms > expiry_minutes * 60_000 {
-            return Err(InstantError::new(
-                "record-expired",
-                400,
-                "Record expired: app-user-magic-code",
-                Some(json!({"args": [self.args]})),
-            ));
-        }
-        Ok(())
+        Ok(age_ms > expiry_minutes * 60_000)
     }
+}
+
+/// Use the code up. Legacy's `consume!` throws inside the transaction that
+/// deletes the code, so an expired one is rolled back and stays
+/// `record-expired` on a retry. A test user's static code works in its place.
+async fn consume_code(
+    state: &AppState,
+    app_id: Uuid,
+    email: &str,
+    code: &str,
+    valid: ValidCode,
+) -> Result<()> {
+    let ValidCode::Sent(sent) = valid else {
+        return Ok(());
+    };
+    if sent.is_expired(state, app_id).await? {
+        if auth::is_test_user_code(state, app_id, email, code).await? {
+            return Ok(());
+        }
+        return Err(InstantError::new(
+            "record-expired",
+            400,
+            "Record expired: app-user-magic-code",
+            Some(json!({"args": [sent.args]})),
+        ));
+    }
+    service::run_system_transact(
+        state,
+        app_id,
+        &json!([["delete-entity", sent.entity, "$magicCodes"]]),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn verify_magic_code_core(
@@ -502,24 +537,15 @@ async fn verify_magic_code_core(
     // extra-fields key is enough, whatever the app's rules). A code proves the
     // caller reads that inbox. Either way a failed check doesn't burn the
     // code. docs/PARITY.md, "magic-code verify: signup check before the code".
-    let code = if admin {
+    let valid = if admin {
         signup_check.await?;
-        find_magic_code(state, app_id, &email, &code).await?
+        find_code(state, app_id, &email, &code).await?
     } else {
-        let code = find_magic_code(state, app_id, &email, &code).await?;
+        let valid = find_code(state, app_id, &email, &code).await?;
         signup_check.await?;
-        code
+        valid
     };
-    // legacy consume! throws inside the transaction that deletes the code, so
-    // an expired one is rolled back and stays record-expired on a retry
-    code.assert_not_expired(state, app_id).await?;
-    // consume (one-time)
-    service::run_system_transact(
-        state,
-        app_id,
-        &json!([["delete-entity", code.entity, "$magicCodes"]]),
-    )
-    .await?;
+    consume_code(state, app_id, &email, &code, valid).await?;
 
     // upsert user
     let existing = auth::user_by_email(state, app_id, &email).await?;
@@ -697,7 +723,10 @@ mod tests {
 
     impl VerifyApp {
         async fn new(create_rule: &str) -> Self {
-            let state = ts::bootstrapped_state().await;
+            Self::on(ts::bootstrapped_state().await, create_rule).await
+        }
+
+        async fn on(state: Arc<AppState>, create_rule: &str) -> Self {
             let app_id = ts::mk_app(&state.pool).await;
             let app = Self { state, app_id };
             app.set_create_rule(create_rule).await;
@@ -741,6 +770,31 @@ mod tests {
             ]);
             ts::transact(&self.state, self.app_id, steps).await;
             id
+        }
+
+        async fn add_test_user(&self, email: &str, code: &str) {
+            sqlx::query(
+                "INSERT INTO app_test_users (id, app_id, email, code) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(self.app_id)
+            .bind(email)
+            .bind(code)
+            .execute(&self.state.pool)
+            .await
+            .expect("write test user");
+        }
+
+        async fn expire(&self, code: Uuid) {
+            sqlx::query(
+                "UPDATE triples SET created_at = created_at - 3 * 24 * 60 * 60 * 1000::bigint
+                  WHERE app_id = $1 AND entity_id = $2",
+            )
+            .bind(self.app_id)
+            .bind(code)
+            .execute(&self.state.pool)
+            .await
+            .expect("age the code");
         }
 
         /// The verify both routes share; `admin` picks the admin route's.
@@ -877,20 +931,175 @@ mod tests {
     async fn an_expired_code_stays_expired() {
         let app = VerifyApp::new("true").await;
         let code = app.add_code("new@example.com", "123456").await;
-        sqlx::query(
-            "UPDATE triples SET created_at = created_at - 3 * 24 * 60 * 60 * 1000::bigint
-              WHERE app_id = $1 AND entity_id = $2",
-        )
-        .bind(app.app_id)
-        .bind(code)
-        .execute(&app.state.pool)
-        .await
-        .expect("age the code");
+        app.expire(code).await;
         for _ in 0..2 {
             let e = app
                 .error(false, "new@example.com", "123456", Value::Null)
                 .await;
             assert_eq!(e.error_type, "record-expired");
         }
+    }
+
+    /// Legacy static-test-users-test, on both routes: the static code signs in
+    /// every time and leaves sent codes alone; any other code is still wrong.
+    #[tokio::test]
+    async fn a_test_users_static_code_works_every_time() {
+        for admin in [false, true] {
+            let app = VerifyApp::new("true").await;
+            app.add_test_user("tester@example.com", "424242").await;
+            app.add_code("tester@example.com", "123456").await;
+            let e = app
+                .error(admin, "tester@example.com", WRONG, Value::Null)
+                .await;
+            assert_eq!(
+                (e.error_type.as_str(), e.status),
+                ("record-not-found", 400),
+                "admin {admin}"
+            );
+            let args =
+                json!([{"app-id": app.app_id, "code": WRONG, "email": "tester@example.com"}]);
+            assert_eq!(e.hint.expect("hint")["args"], args, "admin {admin}");
+
+            let mut ids = vec![];
+            for (code, created) in [("424242", true), ("424242", false), ("123456", false)] {
+                let ok = app
+                    .verify(admin, "tester@example.com", code, Value::Null)
+                    .await
+                    .unwrap_or_else(|e| panic!("admin {admin} {code}: {}", e.message));
+                assert_eq!(ok["created"], json!(created), "admin {admin} {code}");
+                ids.push(ok["user"]["id"].clone());
+            }
+            assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+
+            // the sent code is spent, the static one is not
+            let e = app
+                .error(admin, "tester@example.com", "123456", Value::Null)
+                .await;
+            assert_eq!(e.error_type, "record-not-found", "admin {admin}");
+            app.verify(admin, "tester@example.com", "424242", Value::Null)
+                .await
+                .expect("static code again");
+
+            sqlx::query("DELETE FROM app_test_users WHERE app_id = $1")
+                .bind(app.app_id)
+                .execute(&app.state.pool)
+                .await
+                .expect("delete test user");
+            let e = app
+                .error(admin, "tester@example.com", "424242", Value::Null)
+                .await;
+            assert_eq!(e.error_type, "record-not-found", "admin {admin}");
+        }
+    }
+
+    /// A static code is good for its own email in its own app.
+    #[tokio::test]
+    async fn a_static_code_is_bound_to_its_app_and_email() {
+        let app = VerifyApp::new("true").await;
+        app.add_test_user("tester@example.com", "424242").await;
+        app.add_test_user("other@example.com", "313131").await;
+        let elsewhere = VerifyApp::new("true").await;
+        for (app, email, code) in [
+            (&app, "plain@example.com", "424242"),
+            (&app, "other@example.com", "424242"),
+            (&app, "tester@example.com", "42424"),
+            (&app, "tester@example.com", "4242424"),
+            (&app, "tester@example.com", ""),
+            (&elsewhere, "tester@example.com", "424242"),
+        ] {
+            for admin in [false, true] {
+                let e = app.error(admin, email, code, Value::Null).await;
+                assert_eq!(e.error_type, "record-not-found", "{email} {code:?}");
+            }
+        }
+    }
+
+    /// A sent code that happens to equal the static one is used up first; an
+    /// expired one doesn't get in the static code's way.
+    #[tokio::test]
+    async fn a_static_code_outlives_an_equal_sent_code() {
+        let app = VerifyApp::new("true").await;
+        app.add_test_user("tester@example.com", "424242").await;
+        app.add_code("tester@example.com", "424242").await;
+        for _ in 0..2 {
+            app.verify(false, "tester@example.com", "424242", Value::Null)
+                .await
+                .expect("sent, then static");
+        }
+        let expired = app.add_code("tester@example.com", "424242").await;
+        app.expire(expired).await;
+        app.verify(false, "tester@example.com", "424242", Value::Null)
+            .await
+            .expect("static, not the expired one");
+        // a test user's other expired codes are still expired
+        let expired = app.add_code("tester@example.com", "123456").await;
+        app.expire(expired).await;
+        let e = app
+            .error(false, "tester@example.com", "123456", Value::Null)
+            .await;
+        assert_eq!(e.error_type, "record-expired");
+    }
+
+    /// A static code proves the email, it doesn't open closed signups.
+    #[tokio::test]
+    async fn a_test_users_signup_goes_through_the_signup_check() {
+        let app = VerifyApp::new("false").await;
+        app.add_test_user("tester@example.com", "424242").await;
+        let denied = app
+            .error(false, "tester@example.com", "424242", Value::Null)
+            .await;
+        assert_eq!(denied.error_type, "permission-denied");
+        let wrong = app
+            .error(false, "tester@example.com", WRONG, Value::Null)
+            .await;
+        assert_eq!(wrong.error_type, "record-not-found");
+        // the admin route skips the rule, not the extra-fields validation
+        let bad = app
+            .error(true, "tester@example.com", "424242", json!({"nope": 1}))
+            .await;
+        assert_eq!(bad.error_type, "validation-failed");
+        let ok = app
+            .verify(true, "tester@example.com", "424242", Value::Null)
+            .await
+            .expect("admin signup");
+        assert_eq!(ok["created"], json!(true));
+        // and with a user in place the rule no longer applies
+        app.verify(false, "tester@example.com", "424242", Value::Null)
+            .await
+            .expect("returning test user");
+    }
+
+    /// Legacy swallows a failed delivery for a test user
+    /// (suppress-send-failure-for-test-user?). Here no send waits for one.
+    #[tokio::test]
+    async fn a_failed_delivery_does_not_fail_the_send() {
+        let pool = ts::bootstrapped_state().await.pool.clone();
+        let state = AppState::with_email(
+            crate::state::Config::from_env(),
+            pool,
+            crate::email::EmailConfig::unreachable(),
+        );
+        let app = VerifyApp::on(state, "true").await;
+        crate::email::send_test_email(
+            &app.state,
+            app.app_id,
+            "app",
+            "tester@example.com",
+            "s",
+            "b",
+            None,
+            None,
+        )
+        .await
+        .expect_err("the provider must be down");
+        app.add_test_user("tester@example.com", "424242").await;
+        for email in ["tester@example.com", "plain@example.com"] {
+            let body = json!({"app-id": app.app_id, "email": email});
+            let sent = send_magic_code_impl(&app.state, &body).await;
+            assert_eq!(sent.expect("send"), json!({"sent": true}), "{email}");
+        }
+        app.verify(false, "tester@example.com", "424242", Value::Null)
+            .await
+            .expect("static code");
     }
 }

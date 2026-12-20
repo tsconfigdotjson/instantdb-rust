@@ -78,6 +78,36 @@ pub async fn user_by_refresh_token(
     }))
 }
 
+/// Compares secrets without stopping at the first difference.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Legacy `matches-test-user?` (magic_code_auth.clj:250-257): the email is one
+/// of the app's dashboard test users (`/dash/apps/:app_id/test_users`) and
+/// `code` is its static code. `email` is already coerced, as the stored one is.
+pub async fn is_test_user_code(
+    state: &AppState,
+    app_id: Uuid,
+    email: &str,
+    code: &str,
+) -> Result<bool> {
+    if code.len() != 6 {
+        return Ok(false);
+    }
+    let static_code: Option<String> =
+        sqlx::query_scalar("SELECT code FROM app_test_users WHERE app_id = $1 AND email = $2")
+            .bind(app_id)
+            .bind(email)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(InstantError::from)?;
+    Ok(static_code.is_some_and(|c| constant_time_eq(c.as_bytes(), code.as_bytes())))
+}
+
 /// Find a user by email.
 pub async fn user_by_email(state: &AppState, app_id: Uuid, email: &str) -> Result<Option<AppUser>> {
     let email_attr = sc::attr_id("$users", "email");

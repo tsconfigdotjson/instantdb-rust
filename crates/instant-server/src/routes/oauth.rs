@@ -1097,7 +1097,7 @@ pub(crate) fn verify_pkce_for(
     };
     match method {
         Some("plain") => {
-            if constant_time_eq(challenge.as_bytes(), verifier.as_bytes()) {
+            if auth::constant_time_eq(challenge.as_bytes(), verifier.as_bytes()) {
                 Ok(())
             } else {
                 Err(fail("The code_challenge and code_verifier do not match."))
@@ -1114,7 +1114,7 @@ pub(crate) fn verify_pkce_for(
             let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(challenge.trim_end_matches('='))
                 .map_err(|_| fail("Invalid code_verifier. Expected a url-safe Base64 string."))?;
-            if constant_time_eq(&decoded, &hashed) {
+            if auth::constant_time_eq(&decoded, &hashed) {
                 Ok(())
             } else {
                 Err(fail("The code_challenge and code_verifier do not match."))
@@ -1122,13 +1122,6 @@ pub(crate) fn verify_pkce_for(
         }
         _ => Err(fail("Unknown code challenge method.")),
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn token_impl(

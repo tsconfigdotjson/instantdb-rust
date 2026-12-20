@@ -986,6 +986,13 @@ rotation doesn't run it twice).
   `record-expired`. Legacy checks a new email's signup before the code, which
   tells new emails from registered ones; the client route here looks the code
   up first (`signup-check-before-code-*` in allowed-divergences.json).
+  A second suffix covers dashboard test users (`testuser-*`): each server's
+  app creator creates, lists and deletes them over
+  `/dash/apps/:id/test_users`, and their static code is verified on the client
+  and admin routes: before the create, repeatedly, with a padded upper-case
+  email, wrong, for another email, next to sent / reused / expired codes (one
+  expired code equal to the static one), with dead and live guest tokens, with
+  signups closed, and after the delete. Nothing here is allowlisted.
   Before every `/admin/users` DELETE each server lists the guests linked to
   a primary user (`/admin/query` over `$users.linkedPrimaryUser`), compared
   as `<action>/linked-guests`. Deleting a user cascades its linked guests

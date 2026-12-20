@@ -4,6 +4,8 @@
 // (auth-plan.test.mjs) can build any seed's plan.
 import { uuid } from "./lib.mjs";
 
+const coerceEmail = (email) => email.trim().toLowerCase(); // both servers' email/coerce
+
 // The auth state both servers must hold after the actions so far.
 //
 // A plan label (`rndU3`, `rndM4`) is not a user: the random tail reuses fresh
@@ -18,6 +20,7 @@ export function makeAuthModel() {
   const labels = {}; // label -> { user, email }: email as the runner has seen it
   const tokens = {}; // label -> { user, active }
   const codes = {}; // label -> { email, spent }
+  const testUsers = {}; // email -> static code (dashboard test users)
 
   const byEmail = (email) => users.find((u) => !u.deleted && u.email === email);
   const create = ({ id = null, email = null, guest = false }) => {
@@ -71,12 +74,23 @@ export function makeAuthModel() {
       return signIn(existing ?? create({ id, email }), assignUser, assignToken);
     },
     guest: ({ assignUser, assignToken }) => signIn(create({ guest: true }), assignUser, assignToken),
-    // false = rejected: the guest token is resolved first, then the code
-    verify: ({ email, codeLabel, guestToken, assignUser, assignToken }) => {
+    // `code` is the static code itself, or the label of a sent one it equals
+    addTestUser: (email, code) => {
+      testUsers[coerceEmail(email)] = code;
+    },
+    removeTestUser: (email) => {
+      delete testUsers[coerceEmail(email)];
+    },
+    // false = rejected: the guest token is resolved first, then the code. A
+    // sent code works once, a test user's static code every time.
+    verify: ({ email: rawEmail, codeLabel, staticCode, guestToken, assignUser, assignToken }) => {
+      const email = coerceEmail(rawEmail);
       if (guestToken && !tokens[guestToken]?.active) return false;
       const code = codes[codeLabel];
-      if (!code || code.spent || code.email !== email) return false;
-      code.spent = true;
+      const sent = code && !code.spent && code.email === email;
+      const submitted = staticCode?.trim() ?? codeLabel;
+      if (!sent && (submitted === undefined || testUsers[email] !== submitted)) return false;
+      if (sent) code.spent = true;
       const upgrading = guestToken && tokens[guestToken].user.guest ? tokens[guestToken].user : null;
       let user = byEmail(email);
       if (user) {
@@ -128,9 +142,10 @@ export function missingState(action, state) {
   for (const label of [action.idLabel, action.user]) {
     if (label && !state.users[label]) return `user ${label}`;
   }
-  if (["verify_code", "admin_verify_code", "expire_code"].includes(action.kind)) {
+  if (["verify_code", "admin_verify_code", "expire_code", "test_user_create"].includes(action.kind)) {
     if (action.codeLabel && !state.codes[action.codeLabel]) return `code ${action.codeLabel}`;
   }
+  if (action.kind === "test_user_delete" && !state.testUsers[action.testUser]) return `test user ${action.testUser}`;
   return null;
 }
 
@@ -258,12 +273,25 @@ export function buildAuthPlan({ seed, rounds, mk }) {
     push({ kind: "expire_code", codeLabel, email });
     model.expireCode(codeLabel);
   };
-  // consumes: false = a wrong code, or a signup only some create rules allow
+  // the dashboard's test-user routes; `codeLabel` makes a sent code's value the
+  // static code, instead of a literal `code`
+  const testUserCreate = ({ testUser, email, code, codeLabel }) => {
+    push({ kind: "test_user_create", testUser, email, code, codeLabel });
+    model.addTestUser(email, code ?? codeLabel);
+  };
+  const testUserDelete = ({ testUser, email }) => {
+    push({ kind: "test_user_delete", testUser });
+    model.removeTestUser(email);
+  };
+  const testUsersList = () => push({ kind: "test_users_list" });
+  // consumes: false = a wrong code, or a signup only some create rules allow.
+  // staticCode is a literalCode the model checks against the test users.
   const verify = ({
     admin = false,
     email,
     codeLabel,
-    literalCode,
+    staticCode,
+    literalCode = staticCode,
     guestToken,
     extraFields,
     assignUser,
@@ -283,7 +311,9 @@ export function buildAuthPlan({ seed, rounds, mk }) {
         assignToken,
         ...(name ? { name } : {}),
       },
-      codeLabel && consumes ? model.verify({ email, codeLabel, guestToken, assignUser, assignToken }) : undefined,
+      (codeLabel || staticCode) && consumes
+        ? model.verify({ email, codeLabel, staticCode, guestToken, assignUser, assignToken })
+        : undefined,
     );
   const setCreateRule = (create) => push({ kind: "set_rules", rules: { $users: { allow: { create, view: viewRule } } } });
   const runtimeSendCode = ({ email, missingEmail = false }) => push({ kind: "runtime_send_code", email, missingEmail });
@@ -656,6 +686,90 @@ export function buildAuthPlan({ seed, rounds, mk }) {
   // legacy rolls back the delete of an expired code: still expired, not gone
   verify({ email: closed.late, codeLabel: "cClosedLate", name: "open-expired-code" });
   verify({ email: closed.late, codeLabel: "cClosedLate", name: "open-expired-code-again" });
+
+  // ---- fixed suffix, part two: dashboard test users, whose static code signs
+  // them in on both routes whenever no sent code does (legacy
+  // matches-test-user?). A leading 9 keeps the static codes apart from every
+  // sent one, and the modulus apart from WRONG.
+  const test = { new: emailFor("test-new"), guest: emailFor("test-guest"), closed: emailFor("test-closed"), late: emailFor("test-late") };
+  const codeNew = String(900000 + ((seed * 7919) % 49999));
+  const codeGuest = String(950000 + ((seed * 7919) % 49998));
+  verify({ email: test.new, staticCode: codeNew, name: "testuser-not-created" });
+  // stored coerced, so the plain spelling below finds it
+  testUserCreate({ testUser: "TN", email: ` ${test.new.toUpperCase()} `, code: codeNew });
+  testUserCreate({ testUser: "TG", email: test.guest, code: codeGuest });
+  testUsersList();
+  // wrong codes: another one, another test user's, and one that isn't 6 long
+  verify({ email: test.new, staticCode: WRONG, name: "testuser-wrong-code" });
+  verify({ admin: true, email: test.new, staticCode: WRONG, name: "testuser-admin-wrong-code" });
+  verify({ email: test.new, staticCode: codeGuest, name: "testuser-other-static-code" });
+  verify({ email: test.new, staticCode: codeNew.slice(0, 5), name: "testuser-short-code" });
+  verify({ email: closed.old, staticCode: codeNew, name: "testuser-code-for-plain-user" });
+  // a send succeeds and leaves the static code alone
+  runtimeSendCode({ email: test.new });
+  verify({
+    email: test.new,
+    staticCode: codeNew,
+    extraFields: { username: "tester" },
+    assignUser: "TN",
+    assignToken: "tTN",
+    name: "testuser-signup",
+  });
+  init({ tokenLabel: "tTN", query: true, name: "testuser-init" });
+  verify({
+    email: ` ${test.new.toUpperCase()} `,
+    staticCode: ` ${codeNew} `,
+    assignUser: "TN",
+    assignToken: "tTNb",
+    name: "testuser-reuse",
+  });
+  verify({ admin: true, email: test.new, staticCode: codeNew, assignUser: "TN", assignToken: "tTNc", name: "testuser-admin-reuse" });
+  // sent codes still work once, and still expire
+  adminSendCode(test.new, "cTN");
+  verify({ email: test.new, codeLabel: "cTN", assignUser: "TN", assignToken: "tTNd", name: "testuser-sent-code" });
+  verify({ email: test.new, codeLabel: "cTN", name: "testuser-sent-code-again" });
+  adminCode(test.new, "cTNlate");
+  expireCode("cTNlate", test.new);
+  verify({ email: test.new, codeLabel: "cTNlate", name: "testuser-expired-code" });
+  // an expired sent code that equals the static one doesn't shadow it
+  adminCode(test.late, "cTL");
+  testUserCreate({ testUser: "TL", email: test.late, codeLabel: "cTL" });
+  expireCode("cTL", test.late);
+  verify({ email: test.late, codeLabel: "cTL", assignUser: "TL", assignToken: "tTL", name: "testuser-expired-equal-code" });
+  // guests: a dead token is refused, a fresh email upgrades, a taken one links
+  guest({ admin: true, assignUser: "TG1", assignToken: "tTG1" });
+  guest({ admin: true, assignUser: "TG2", assignToken: "tTG2" });
+  verify({ email: test.guest, staticCode: codeGuest, guestToken: "tU3", name: "testuser-dead-guest-token" });
+  verify({ email: test.guest, staticCode: codeGuest, guestToken: "tTG1", assignUser: "TG", assignToken: "tTG", name: "testuser-guest-upgrade" });
+  verify({
+    admin: true,
+    email: test.guest,
+    staticCode: codeGuest,
+    guestToken: "tTG2",
+    assignUser: "TG",
+    assignToken: "tTGb",
+    name: "testuser-admin-guest-link",
+  });
+  // the static code proves the email, it doesn't open closed signups
+  setCreateRule("false");
+  testUserCreate({ testUser: "TC", email: test.closed, code: codeNew });
+  verify({ email: test.closed, staticCode: codeNew, consumes: false, name: "testuser-closed-signup" });
+  verify({ email: test.new, staticCode: codeNew, assignUser: "TN", assignToken: "tTNe", name: "testuser-closed-existing" });
+  verify({
+    admin: true,
+    email: test.closed,
+    staticCode: codeNew,
+    extraFields: { unknown: "x" },
+    consumes: false,
+    name: "testuser-closed-admin-unknown-field",
+  });
+  verify({ admin: true, email: test.closed, staticCode: codeNew, assignUser: "TC", assignToken: "tTC", name: "testuser-closed-admin" });
+  // deleting the test user retires the code, not the sessions
+  testUserDelete({ testUser: "TN", email: test.new });
+  testUsersList();
+  verify({ email: test.new, staticCode: codeNew, name: "testuser-deleted" });
+  verify({ admin: true, email: test.new, staticCode: codeNew, name: "testuser-admin-deleted" });
+  verifyRefresh({ tokenLabel: "tTNe" });
 
   return { schema, rules, script };
 }
