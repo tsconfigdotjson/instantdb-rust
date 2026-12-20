@@ -59,18 +59,43 @@ const signup = (m, email, n, extra = {}) => {
   assert.deepEqual(m.activeUsers(), ["M3"]);
 }
 
+// --- test users: the static code works every time, next to the sent ones,
+// for its own email only, until the test user is deleted
+{
+  const m = makeAuthModel();
+  const statically = (email, staticCode) => m.verify({ email, staticCode, assignUser: "T", assignToken: "t" });
+  assert.equal(statically("r1", "942424"), false);
+  m.addTestUser(" R1 ", "942424");
+  assert.equal(statically("r1", "942424"), true);
+  assert.equal(statically("R1 ", " 942424 "), true);
+  assert.equal(statically("r1", "942425"), false);
+  assert.equal(statically("r2", "942424"), false);
+  assert.equal(m.verify({ email: "r1" }), false, "no code at all");
+  assert.equal(signup(m, "r1", 1), true);
+  assert.equal(m.verify({ email: "r1", codeLabel: "c1" }), false, "a sent code still works once");
+  assert.equal(statically("r1", "942424"), true);
+  m.removeTestUser("r1");
+  assert.equal(statically("r1", "942424"), false);
+  // a static code equal to a sent one outlives it
+  m.code("c2", "r2");
+  m.addTestUser("r2", "c2");
+  m.expireCode("c2");
+  assert.equal(m.verify({ email: "r2", codeLabel: "c2" }), true);
+}
+
 // --- every plan: what an action builds on was produced before it
 {
   const seeds = [501, 502, 503, 104831, 105728, 105790, 105932];
   for (let s = 1; s <= 300; s++) seeds.push(s);
   for (const seed of seeds) {
-    const state = { tokens: {}, users: {}, codes: {} };
+    const state = { tokens: {}, users: {}, codes: {}, testUsers: {} };
     for (const a of planFor(seed)) {
       assert.equal(missingState(a, state), null, `seed ${seed} ${a.name}`);
       if (a.assignUser) assert.equal(a.mints, true, `seed ${seed} ${a.name} assigns ${a.assignUser}`);
       if (a.assignUser) state.users[a.assignUser] = {};
       if (a.assignToken) state.tokens[a.assignToken] = {};
       if (a.kind === "admin_code" || a.kind === "admin_send_code") state.codes[a.codeLabel] = {};
+      if (a.kind === "test_user_create") state.testUsers[a.testUser] = "id";
     }
   }
 }
@@ -101,10 +126,16 @@ const signup = (m, email, n, extra = {}) => {
 }
 
 // --- every plan ends with the signup-check probes: wrong, valid and expired
-// codes for new and existing emails, with signups closed and then open
-for (const seed of [501, 502, 105790]) {
+// codes for new and existing emails, with signups closed and then open. The
+// test-user probes follow them
+const suffixFor = (seed) => {
   const script = planFor(seed, 30);
-  const tail = script.slice(script.findIndex((a) => a.kind === "set_rules"));
+  const start = script.findIndex((a) => a.kind === "set_rules");
+  const testUsers = script.findIndex((a) => a.name === "testuser-not-created");
+  return { signupCheck: script.slice(start, testUsers), testUsers: script.slice(testUsers) };
+};
+for (const seed of [501, 502, 105790]) {
+  const tail = suffixFor(seed).signupCheck;
   assert.deepEqual(
     tail.map((a) => [a.kind === "set_rules" ? a.rules.$users.allow.create : a.name, a.mints]),
     [
@@ -131,6 +162,57 @@ for (const seed of [501, 502, 105790]) {
   );
 }
 
+// --- then the test-user probes: who signs in with a static code, and when
+for (const seed of [501, 502, 105790]) {
+  const tail = suffixFor(seed).testUsers;
+  const named = tail.filter((a) => a.name.startsWith("testuser-") || a.kind.startsWith("test_user") || a.kind === "set_rules");
+  assert.deepEqual(
+    named.map((a) => [a.name.startsWith("testuser-") ? a.name : a.kind, a.mints]),
+    [
+      ["testuser-not-created", false],
+      ["test_user_create", undefined],
+      ["test_user_create", undefined],
+      ["test_users_list", undefined],
+      ["testuser-wrong-code", false],
+      ["testuser-admin-wrong-code", false],
+      ["testuser-other-static-code", false],
+      ["testuser-short-code", false],
+      ["testuser-code-for-plain-user", false],
+      ["testuser-signup", true],
+      ["testuser-init", undefined],
+      ["testuser-reuse", true],
+      ["testuser-admin-reuse", true],
+      ["testuser-sent-code", true],
+      ["testuser-sent-code-again", false],
+      ["testuser-expired-code", false],
+      ["test_user_create", undefined],
+      ["testuser-expired-equal-code", true],
+      ["testuser-dead-guest-token", false],
+      ["testuser-guest-upgrade", true],
+      ["testuser-admin-guest-link", true],
+      ["set_rules", undefined],
+      ["test_user_create", undefined],
+      ["testuser-closed-signup", undefined],
+      ["testuser-closed-existing", true],
+      ["testuser-closed-admin-unknown-field", undefined],
+      ["testuser-closed-admin", true],
+      ["test_user_delete", undefined],
+      ["test_users_list", undefined],
+      ["testuser-deleted", false],
+      ["testuser-admin-deleted", false],
+    ],
+    `seed ${seed}`,
+  );
+  // legacy allows 20 verifies an hour per email, on both routes together
+  const tries = {};
+  for (const a of tail) {
+    if (!a.kind.endsWith("verify_code")) continue;
+    const email = a.email.trim().toLowerCase();
+    tries[email] = (tries[email] ?? 0) + 1;
+  }
+  assert.ok(Math.max(...Object.values(tries)) < 20, JSON.stringify(tries));
+}
+
 // --- drift and missing state are reported, not thrown
 {
   const ok = { status: 200, body: { user: { refresh_token: "<token:t1>" } } };
@@ -140,8 +222,9 @@ for (const seed of [501, 502, 105790]) {
   assert.deepEqual(planDrift(script, [rejected, ok, rejected]).map((d) => d.name), ["a", "b"]);
   assert.deepEqual(planDrift(script, [{ kind: "unsent", missing: "token t0" }, rejected, ok]).map((d) => d.name), ["a"]);
 
-  const state = { tokens: {}, users: {}, codes: {} };
+  const state = { tokens: {}, users: {}, codes: {}, testUsers: {} };
   assert.equal(missingState({ kind: "verify_code", guestToken: "t29" }, state), "token t29");
+  assert.equal(missingState({ kind: "test_user_delete", testUser: "TN" }, state), "test user TN");
   assert.equal(missingState({ kind: "admin_refresh", idLabel: "G1" }, state), "user G1");
   assert.equal(missingState({ kind: "expire_code", codeLabel: "e1" }, state), "code e1");
   assert.equal(missingState({ kind: "admin_code", codeLabel: "e1" }, state), null);

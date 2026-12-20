@@ -15,6 +15,10 @@
 //   - the signup check against the code lookup (wrong, valid and expired
 //     codes for new and existing emails while the create rule denies, then
 //     allows): which error wins, and that a refused verify keeps the code;
+//   - dashboard test users, created, listed and deleted over
+//     /dash/apps/:id/test_users: the static code on both verify routes (again
+//     and again, as a guest, with signups closed, after the delete), next to
+//     wrong, sent and expired codes for the same email;
 //   - extra-fields signups against generated $users attrs and generated
 //     $users.allow.create / $users.allow.view rules;
 //   - socket init with every resulting token, comparing the auth identity in
@@ -219,9 +223,14 @@ async function runOn(serverName, plan) {
   const { url, db, appId } = SERVERS[serverName];
   await setupSchema(url, appId, plan.schema);
   await installRules(db, appId, plan.rules);
+  // a dashboard login of the app's creator, for the test-user routes
+  const dashToken = uuid();
+  psql(db, `INSERT INTO instant_user_refresh_tokens (id, user_id) SELECT '${dashToken}', creator_id FROM apps WHERE id = '${appId}'`);
 
-  const state = { users: {}, tokens: {}, codes: {} };
+  const state = { users: {}, tokens: {}, codes: {}, testUsers: {} };
   const adminHeaders = { "app-id": appId, authorization: `Bearer ${adminToken}` };
+  const testUsersApi = (method, body) =>
+    httpJson(url, method, `/dash/apps/${appId}/test_users`, { body, headers: { authorization: `Bearer ${dashToken}` } });
   const norm = normalizer(state);
   const outcomes = [];
 
@@ -331,6 +340,28 @@ async function runOn(serverName, plan) {
       case "set_rules": {
         await installRules(db, appId, action.rules);
         outcome = { kind: "rules", rules: action.rules };
+        break;
+      }
+      case "test_user_create": {
+        const code = action.code ?? state.codes[action.codeLabel].code;
+        const res = await testUsersApi("POST", { email: action.email, code });
+        const created = res.body?.["test-user"];
+        if (created?.id) state.testUsers[action.testUser] = created.id;
+        // httpOutcome folds every 6-digit `code`; this one is the plan's own
+        outcome = { ...httpOutcome(res, norm), staticCode: norm(created?.code ?? null) };
+        break;
+      }
+      case "test_user_delete": {
+        const res = await testUsersApi("DELETE", { id: state.testUsers[action.testUser] });
+        outcome = { ...httpOutcome(res, norm), staticCode: norm(res.body?.["test-user"]?.code ?? null) };
+        break;
+      }
+      case "test_users_list": {
+        const res = await testUsersApi("GET");
+        // neither server orders the list
+        const list = res.body?.["test-users"];
+        if (Array.isArray(list)) list.sort((a, b) => (a.email < b.email ? -1 : 1));
+        outcome = { ...httpOutcome(res, norm), staticCodes: Array.isArray(list) ? list.map((u) => norm(u.code)) : null };
         break;
       }
       case "runtime_send_code": {

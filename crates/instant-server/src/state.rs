@@ -460,10 +460,14 @@ impl AppState {
     }
 
     pub fn new(cfg: Config, pool: PgPool) -> Arc<Self> {
+        Self::with_email(cfg, pool, crate::email::EmailConfig::from_env())
+    }
+
+    pub fn with_email(cfg: Config, pool: PgPool, email: crate::email::EmailConfig) -> Arc<Self> {
         Arc::new_cyclic(|me| AppState {
             me: me.clone(),
             cfg,
-            email: crate::email::EmailConfig::from_env(),
+            email,
             pool,
             node_id: Uuid::new_v4(),
             sessions: DashMap::new(),
@@ -489,7 +493,7 @@ impl AppState {
 
     /// An owned handle to this state, for a task spawned from a borrow of it.
     pub fn shared(&self) -> Arc<AppState> {
-        // `new` is the only constructor, so a live `&self` is inside its Arc
+        // `with_email` is the only constructor, so a live `&self` is inside its Arc
         self.me.upgrade().expect("AppState lives in an Arc")
     }
 

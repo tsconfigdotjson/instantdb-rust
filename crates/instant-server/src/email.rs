@@ -209,6 +209,24 @@ impl EmailConfig {
             default_sender_email,
         }
     }
+
+    /// A configured provider whose every send fails: nothing listens on port 1.
+    #[cfg(test)]
+    pub fn unreachable() -> Self {
+        let smtp = SmtpConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            tls: SmtpTls::None,
+            username: None,
+            password: None,
+        };
+        EmailConfig {
+            provider: EmailProvider::Smtp {
+                transport: Box::new(smtp.into_transport().expect("plaintext transport")),
+            },
+            default_sender_email: "verify@example.com".into(),
+        }
+    }
 }
 
 struct RenderedEmail {
