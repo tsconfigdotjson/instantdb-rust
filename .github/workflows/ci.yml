@@ -332,35 +332,37 @@ jobs:
           retention-days: 1
 
   # The differential harness (scripts/differential/run.sh) split over parallel
-  # legs: each boots its own legacy stack + rust servers and runs part of the
-  # layers (LAYERS) or every n-th seed of the seeded layers (SHARD), and
-  # uploads its run records + coverage records. differential-merge checks
-  # that the legs together made every run of the full harness exactly once
-  # and enforces the coverage baseline on the union of their records.
-  # Run one after another the layers took ~11 minutes (PR depth). The replay
-  # leg is ~2.5 minutes of harness work; a perms seed is ~2.5-3 minutes on its
-  # own, so each gets its own leg. On run 41160944444 the dash leg carried
-  # dash/storage/storagefuzz/rulewheres/errors and took 356s of harness work
-  # (a 7m15s job) while every other leg was 151-210s. The three storage seeds
-  # alone were 71s/72s/65s, so they get their own leg: storagefuzz takes shard
-  # 1/2 (~137s at PR depth) and dash takes the complementary 2/2 (one ~72s
-  # seed), keeping both near the ~180-210s seeded legs instead of stacking all
-  # three behind dash. The nightly's ten storage seeds split 5/5 the same way.
+  # legs: each boots its own legacy stack + rust servers, makes its share of
+  # the runs (LAYERS, below) and uploads its run records + coverage records.
+  # differential-merge checks that the legs together made every run of the full
+  # harness exactly once and enforces the coverage baseline on the union of
+  # their records.
   #
-  # Cost-weighted seed spread (measured on runs 43817407643 push,
-  # 43859897482/43209401558/43009665975 schedule and 43785298117 PR):
-  #   fuzzschema ~120s PR / ~190s nightly, presence ~130-155s, storage
-  #   ~70s PR / ~140s nightly, perms ~180s PR / ~450s nightly, fuzz
-  #   ~5-15s, race ~33s, conflicts ~25-60s.
-  # Seven seed legs take one PR fuzzschema seed each (seeds-1/2 two, run
-  # concurrently; nightly 13 split 2/2/2/2/2/2/1 by SHARD 7). Presence is
-  # split four ways via LAYER_SHARDS (three nightly seeds per leg, run concurrently with
-  # FUZZ_PRESENCE_JOBS), placed on seeds-2/3/4/7; race and conflicts stay on
-  # seeds-1/5/6, the legs without presence. Schema seeds on the two-seed legs
-  # run concurrently (FUZZ_SCHEMA_JOBS=2), so no leg stacks
-  # two serial schema seeds behind a presence seed. Webhook event-production
-  # seeds share the same SHARD 7, so PR seeds land on seeds-1/2/3 and nightly
-  # seeds one per leg (seeds-1 two; ~40-60s each), adding no new leg.
+  # Each leg has a share per depth: `pr` (push, PR, plain dispatch) and
+  # `nightly` (schedule, nightly dispatch), because the layers' costs scale
+  # differently. `layer` is the whole layer, `layer:1,5/9` slots 1 and 5 of 9
+  # (seed i of the layer, counted from 0, is in slot i % 9 + 1). Balanced on
+  # measured harness seconds (push run 50473670709, scheduled run 50556284131):
+  #                                           PR           nightly
+  #   fuzz, per seed, one at a time           ~36          ~32
+  #   perms, per wave of up to 4 seeds        ~190         ~400-500
+  #   fuzzschema, per wave of 2               ~130         ~200
+  #   presence, per wave of up to 3           ~130-155     ~140
+  #   storagefuzz, per wave (4)               ~100         ~145
+  #   webhookfuzz / race / conflicts, each    ~31/33/17    ~43/33/17
+  #   syncfuzz / authfuzz, each               ~30/12       ~49/15
+  #   streamfuzz / dashfuzz / celerrors, all  ~29/67/12    ~148/144/97
+  #   replay + reftopics + stress             ~155         ~160
+  #   dash + storage + rulewheres + errors    ~175         ~145
+  #   schemapush, all                         ~46          ~60
+  # A wave of perms / presence / fuzzschema seeds takes as long as one seed
+  # (they mostly wait for streams to settle), so those layers are packed into
+  # full waves and the one-at-a-time fuzz seeds fill every leg up to the same
+  # total: ~300s at PR depth, ~700s nightly, plus ~60s of job setup. The fuzz
+  # slots are dealt round-robin, one more than there are seeds (49 PR, 89
+  # nightly): the next pinned seed takes the free last slot (seeds-10), later
+  # ones wrap to slot 1, 2, ..., each on another leg.
+  # Still 14 legs: more would queue for the account's concurrent runners.
   differential:
     name: differential vs legacy (${{ matrix.leg }})
     needs: build-server
@@ -375,85 +377,47 @@ jobs:
       matrix:
         include:
           - leg: replay
-            layers: schema replay reftopics stress syncfuzz streamfuzz authfuzz
-            shard: 1/1
+            pr: schema replay reftopics stress streamfuzz authfuzz syncfuzz:1,2/5
+            nightly: schema replay reftopics stress streamfuzz authfuzz syncfuzz:1/3
           - leg: dash
-            layers: dash storage storagefuzz rulewheres errors dashfuzz
-            shard: 1/1
-            # the storage fuzz seeds have their own leg; take the other half
-            # here so a PR run keeps one ~72s seed and the nightly's ten
-            # seeds divide 5/5 instead of piling onto one leg. The dashboard
-            # route fuzz seeds (dashfuzz) are HTTP round trips against the
-            # same routes dash.mjs replays, so they ride this leg too.
-            layer_shards: storagefuzz:2/2
-          # the CEL runtime-error seeds (celerrors, ~30s at PR depth) ride
-          # the shortest leg whole (layer_shards 1/1 overrides its 1/2), and
-          # so does the one ~280s core fuzz seed (PINNED_RUNS below)
+            pr: dash storage rulewheres errors dashfuzz syncfuzz:3,4/5
+            nightly: dash storage rulewheres errors dashfuzz syncfuzz:2,3/3
           - leg: storagefuzz
-            layers: storagefuzz celerrors
-            shard: 1/2
-            layer_shards: celerrors:1/1
-          # A perms seed is mostly waiting for its streams to settle, so the
-          # four PR seeds get one leg each (the nightly's 16 seeds run four
-          # at a time, one wave per leg) instead of stacking two perms seeds
-          # serially on perms-1. Run 43817407643's perms-1 was 336s of harness
-          # work because it ran seeds 7 and 17 back to back.
-          #
-          # The schema-push planner seeds ride the perms legs (one PR seed on
-          # each of perms-1..4, three nightly seeds per perms leg run
-          # together): a planner seed is seconds of work and a perms leg's
-          # ~180s PR seed leaves it below the seed legs, so they add no leg
-          # and no critical-path time.
-          - leg: perms-1
-            layers: perms schemapush
-            shard: 1/4
-            layer_shards: schemapush:1/4
-          - leg: perms-2
-            layers: perms schemapush
-            shard: 2/4
-            layer_shards: schemapush:2/4
-          - leg: perms-3
-            layers: perms schemapush
-            shard: 3/4
-            layer_shards: schemapush:3/4
-          - leg: perms-4
-            layers: perms schemapush
-            shard: 4/4
-            layer_shards: schemapush:4/4
-          # One schema seed per leg at PR depth (nightly 12 over the same 7
-          # shards). Presence is spread over four legs with LAYER_SHARDS so a
-          # PR run gets one presence seed per leg instead of seeds-7 running
-          # two; nightly gets three per leg, run concurrently. Race and
-          # conflicts go on the three legs without presence. Measured PR
-          # loads after this split: 206-287s of harness work per leg.
+            pr: storagefuzz celerrors syncfuzz:5/5 fuzz:1,13,25/50
+            nightly: storagefuzz celerrors conflicts fuzz:1,13,25/90
           - leg: seeds-1
-            layers: fuzzschema fuzz webhookfuzz race conflicts
-            shard: 1/7
-            layer_shards: race:1/3 conflicts:1/3
+            pr: perms:1/2 fuzz:2,14,26/50
+            nightly: perms:1/5 schemapush:1/5 fuzz:2,14,26,37,48,59,70,81/90
           - leg: seeds-2
-            layers: fuzzschema fuzz webhookfuzz presence
-            shard: 2/7
-            layer_shards: presence:2/4
+            pr: perms:2/2 fuzz:3,15,27/50
+            nightly: perms:2/5 schemapush:2/5 fuzz:3,15,27,38,49,60,71,82/90
           - leg: seeds-3
-            layers: fuzzschema fuzz webhookfuzz presence
-            shard: 3/7
-            layer_shards: presence:3/4
+            pr: presence:1/2 conflicts:1/3 fuzz:4,16,28,37/50
+            nightly: perms:3/5 schemapush:3/5 fuzz:4,16,28,39,50,61,72,83/90
           - leg: seeds-4
-            layers: fuzzschema fuzz webhookfuzz presence
-            shard: 4/7
-            layer_shards: presence:4/4
+            pr: presence:2/2 conflicts:2/3 fuzz:5,17,29,38/50
+            nightly: perms:4/5 schemapush:4/5 fuzz:5,17,29,40,51,62,73,84/90
           - leg: seeds-5
-            layers: fuzzschema fuzz webhookfuzz race conflicts
-            shard: 5/7
-            layer_shards: race:2/3 conflicts:2/3
+            pr: fuzzschema:1/5 webhookfuzz:1/4 fuzz:6,18,30,39/50
+            nightly: perms:5/5 schemapush:5/5 fuzz:6,18,30,41,52,63,74,85/90
           - leg: seeds-6
-            layers: fuzzschema fuzz webhookfuzz race conflicts
-            shard: 6/7
-            layer_shards: race:3/3 conflicts:3/3
+            pr: fuzzschema:2/5 webhookfuzz:2/4 fuzz:7,19,31,40/50
+            nightly: fuzzschema:1/7 presence:1/4 race:1,4,7/10 fuzz:7,19,31,42,53,64,75,86/90
           - leg: seeds-7
-            layers: fuzzschema fuzz webhookfuzz presence
-            shard: 7/7
-            layer_shards: presence:1/4
+            pr: fuzzschema:3/5 webhookfuzz:3/4 fuzz:8,20,32,41/50
+            nightly: fuzzschema:2/7 presence:2/4 race:2,5,8/10 fuzz:8,20,32,43,54,65,76,87/90
+          - leg: seeds-8
+            pr: fuzzschema:4/5 webhookfuzz:4/4 fuzz:9,21,33,42/50
+            nightly: fuzzschema:3/7 presence:3/4 webhookfuzz:1,5/9 fuzz:9,21,33,44,55,66,77,88/90
+          - leg: seeds-9
+            pr: fuzzschema:5/5 conflicts:3/3 fuzz:10,22,34,43/50
+            nightly: fuzzschema:4/7 presence:4/4 webhookfuzz:2,6/9 fuzz:10,22,34,45,56,67,78,89/90
+          - leg: seeds-10
+            pr: schemapush race:1/3 fuzz:11,23,35,44,46,48,50/50
+            nightly: fuzzschema:5/7 race:3,6,9,10/10 webhookfuzz:3,7,9/9 fuzz:11,23,35,46,57,68,79,90/90
+          - leg: seeds-11
+            pr: race:2,3/3 fuzz:12,24,36,45,47,49/50
+            nightly: fuzzschema:6,7/7 webhookfuzz:4,8/9 fuzz:12,24,36,47,58,69,80/90
     services:
       postgres:
         image: postgres:17
@@ -540,23 +504,10 @@ jobs:
                 FOR EACH STATEMENT EXECUTE FUNCTION rust_test_scramble_tx_changes()"
       - name: Wait for legacy server stack
         run: scripts/differential/legacy-stack.sh wait http://localhost:8891/ 180
-      - name: "Differential vs legacy server: ${{ matrix.layers }} (shard ${{ matrix.shard }})"
+      - name: "Differential vs legacy server: ${{ (github.event_name == 'schedule' || inputs.nightly) && matrix.nightly || matrix.pr }}"
         env:
-          LAYERS: ${{ matrix.layers }}
-          SHARD: ${{ matrix.shard }}
-          LAYER_SHARDS: ${{ matrix.layer_shards }}
-          # Single runs moved off the leg their shard picks (run.sh). Core
-          # fuzz seed 130234 is ~280s where every other core seed is ~25-40s
-          # (runs 48977913441 / 48954932162 / 48944203404: 276s / 277s /
-          # 287s, nearly all of it legacy's value-edge battery waiting out
-          # its 10s read barrier on probe 304). SHARD 3/7 put it on seeds-3,
-          # which then ran 12-13.4 minutes while the next leg took ~9 and
-          # set the differential wall time. The storagefuzz leg (~80s of
-          # harness work at PR depth, ~6.6 min nightly) takes it instead.
-          # The seed still counts in the fuzz shard order, so no other fuzz
-          # seed changes leg.
+          LAYERS: ${{ (github.event_name == 'schedule' || inputs.nightly) && matrix.nightly || matrix.pr }}
           LEG: ${{ matrix.leg }}
-          PINNED_RUNS: "fuzz:130234=storagefuzz"
           RUNS_DIR: ${{ github.workspace }}/differential-leg/${{ matrix.leg }}
           COVERAGE_FILE: ${{ github.workspace }}/differential-leg/${{ matrix.leg }}/coverage.jsonl
           # Seeds. Every *_SEEDS list below is the layer's pinned regression
@@ -643,18 +594,17 @@ jobs:
           # first page) is inside the PR depth.
           FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291 108432"
           FUZZ_PERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '300' || '120' }}
-          # four perms legs: 1-2 PR seeds per leg, run at once; the nightly's
-          # 18 (6 pinned + 12 fresh) are 4-5 per leg, so two legs run a
-          # second wave (perms legs are ~8-10 min nightly, under the seed legs).
+          # a leg's perms seeds are one wave of at most four (PR 4 + 3, nightly
+          # 19 = 7 pinned + 12 fresh over five legs)
           FUZZ_PERMS_JOBS: "4"
           # 110 is the re-join-after-leave lost-snapshot seed from the
           # 2026-11-08 scheduled run; run presence at the same depth in PRs so
           # the harness's fresh-snapshot wait is exercised.
           FUZZ_PRESENCE_SEEDS: "101 102 103 110"
           FUZZ_PRESENCE_ROUNDS: "250"
-          # each presence seed mostly waits on its own settle timers; the
-          # nightly's three seeds per presence leg can overlap. PR has one.
-          FUZZ_PRESENCE_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
+          # each presence seed mostly waits on its own settle timers: a leg's
+          # seeds (two per PR leg, three nightly) run together.
+          FUZZ_PRESENCE_JOBS: '3'
           # schema evolution: 7 seeds per PR, 12 nightly (rounds is the total
           # op target; the mandatory schema scenarios are ~170 ops).
           # 31 caught inferred-types lag when a newly added indexed attr was
@@ -662,30 +612,26 @@ jobs:
           # seeds that caught multi-conflict unique values and the legacy
           # refresh re-register race. 42 (nightly) caught a card-many attr's
           # first inferred type landing on only one server's sessions (refresh
-          # timing, see docs/PARITY.md); as the 8th PR seed it shares seeds-1
-          # with 31 and runs concurrently with it (FUZZ_SCHEMA_JOBS=2).
+          # timing, see docs/PARITY.md).
           # 103143 (scheduled run 49188205790) caught legacy's refresh landing
           # after the fixed same-instant date rewrite (its probe then read the
-          # stored value); the probe now waits on an await-held barrier. As the
-          # 9th PR seed it shares seeds-2 with 32, run concurrently.
+          # stored value); the probe now waits on an await-held barrier.
           FUZZ_SCHEMA_SEEDS: "31 32 33 34 36 37 41 42 103143"
           FUZZ_SCHEMA_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '350' || '200' }}
-          # the nightly puts two schema seeds on six of the seven legs (a PR
-          # run on seeds-1 and seeds-2); run them together instead of serialising them
-          # (~370s nightly, ~240s PR) behind each other.
+          # two at a time: a pair takes as long as one seed, so the matrix
+          # gives a leg two (nightly: one leg has three).
           FUZZ_SCHEMA_JOBS: '2'
           # 104830 (nightly run 47770264863) caught legacy's non-snapshot
           # `fields` preload failing a $files view rule on a just-deleted file
-          # and the stale-session rule never matching url-bearing results; it
-          # fills the second two-job wave, so it costs no wall time.
+          # and the stale-session rule never matching url-bearing results.
           # 105648 (scheduled run 49743286620) isn't pinned: it failed at round
           # 124, past the PR's 80, on a read race that oneShot's barrier now
           # waits out on every seed.
           FUZZ_STORAGE_SEEDS: "201 202 203 104830"
           FUZZ_STORAGE_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '160' || '80' }}
-          # storage seeds wait on uploads / downloads; four at a time keeps
-          # the nightly's five-per-leg work to two short waves.
-          FUZZ_STORAGE_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '2' }}
+          # storage seeds wait on uploads / downloads; four at a time makes the
+          # PR's four one wave and the nightly's eleven three.
+          FUZZ_STORAGE_JOBS: "4"
           # sync tables: three cheap seeds per PR; the nightly drives every
           # supported order, reconnect/resync and the >100-tx batch path deeper.
           # 302 caught the order-by validation messages, and (nightly) the
@@ -700,16 +646,14 @@ jobs:
           # streams: three cheap seeds ride the replay leg at PR depth, run
           # together (each ~28s alone on run 46376769940, so the leg spends
           # less wall time on them than the two serial seeds did); the
-          # nightly runs eight and two at a time so the replay leg keeps its
-          # place on the critical path. 407 (nightly) caught a live append's
+          # nightly runs eight, two at a time. 407 (nightly) caught a live append's
           # NOTIFY landing after a new reader's catch-up snapshot already
           # carried it, and the concurrent seeds keep that listener lag in
           # play at PR depth.
           FUZZ_STREAMS_SEEDS: "401 402 407"
           FUZZ_STREAMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '60' || '30' }}
           FUZZ_STREAMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '2' || '3' }}
-          # webhook event production: three cheap seeds per PR (one on each of
-          # the first three seed legs via SHARD), one per seed leg nightly.
+          # webhook event production: four cheap seeds per PR, nine nightly.
           # 103775 (nightly run 48919476557) hooks the child namespace with
           # create-only webhooks; legacy queued create-cascade-child's events
           # after the old quiet window, so every step now waits on a sentinel
@@ -731,18 +675,19 @@ jobs:
           FUZZ_AUTH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '30' }}
           FUZZ_AUTH_JOBS: "1"
           # server-side schema planner (push/plan + push/apply): a seed is
-          # ~3s of harness work at 20 rounds (run 45965397810), so four PR
-          # seeds at 30 rounds ride perms-1..4 and the nightly's twelve run
-          # three at a time per perms leg at 100 rounds. 610 (nightly run
+          # ~3s of harness work at 20 rounds (run 45965397810), so the PR
+          # seeds at 30 rounds run one after another on one leg and the
+          # nightly's thirteen run three at a time at 100 rounds, two or three
+          # per leg. 610 (nightly run
           # 46749339799, a link made unique over duplicated targets at round
           # 65; nightly run 47021167523, an indexing job deadlocked at round
-          # 83) rides perms-1 at its full nightly 100 rounds (~13s) via
+          # 83) runs at its full nightly 100 rounds (~13s) on PRs too, via
           # FUZZ_SCHEMAPUSH_SEED_ROUNDS. A seed's rounds follow server state
           # (job timing, pulled schemas), so it does not replay those rounds;
           # the fixed/dup-link and fixed/deadlock probes cover the shapes on
           # every seed. 105832 (scheduled run 50374858438, a unique job over
-          # two duplicated values at round 60) rides perms-2 at 100 rounds the
-          # same way; fixed/dup-order covers its shape on every seed.
+          # two duplicated values at round 60) runs at 100 rounds the same
+          # way; fixed/dup-order covers its shape on every seed.
           FUZZ_SCHEMAPUSH_SEEDS: "601 602 603 607 610 105832"
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
           # (PR depth only; `cond && '' || x` would yield x, '' being falsy)

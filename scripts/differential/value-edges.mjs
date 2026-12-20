@@ -752,6 +752,13 @@ async function socketTx(conn, steps, timeout = 8000) {
 // docs/PARITY.md; seed 42). This server's watermark is max(tx-id) at query
 // time, so it never waits.
 const BARRIER_DEADLINE_MS = 10000;
+// Once a read waited the whole deadline and the watermark never left value W,
+// the tx it stalls on is a dropped one. Later reads that still see W and wait
+// for the same tx give it this much longer, not the whole deadline again: a
+// walk after such a tx asks up to 25 pages, and waiting 10s on every one took
+// ~250s of seed 130234 (run 50473670709). A watermark that moves at all, or a
+// newer tx, gets the full deadline again.
+const BARRIER_STALLED_MS = 500;
 function readBarrier() {
   return {
     minTx: 0,
@@ -762,6 +769,8 @@ function readBarrier() {
     // the deadline (compared as they are)
     label: null,
     expired: [],
+    // { at, minTx } of the last read that ran into its deadline
+    stalled: null,
     wrote(txId) {
       const n = txId instanceof LNum ? Number(txId.src) : Number(txId);
       if (Number.isFinite(n) && n > this.minTx) this.minTx = n;
@@ -783,7 +792,7 @@ const STRAY_QUERY_ATTEMPTS = 3;
 export async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}) {
   const key = canon(clientValue(q));
   const minTx = conn.barrier?.minTx ?? 0;
-  const deadline = Date.now() + BARRIER_DEADLINE_MS;
+  const asked = Date.now();
   const held = (conn.held ??= new Set());
   let strays = 0;
   const remove = async () => {
@@ -814,8 +823,14 @@ export async function socketQuery(conn, q, { keep = false, timeout = 8000 } = {}
     }
     if (m.op !== "add-query-ok") return { unexpected: m.op };
     const lagging = minTx > 0 && !(m["processed-tx-id"] >= minTx);
-    const behind = lagging && Date.now() < deadline;
-    if (lagging && !behind) conn.barrier.expired.push(`${conn.barrier.label} (processed-tx-id ${m["processed-tx-id"]} < ${minTx})`);
+    const at = m["processed-tx-id"];
+    const stalled = lagging && conn.barrier.stalled?.at === at && conn.barrier.stalled.minTx === minTx;
+    const maxMs = stalled ? BARRIER_STALLED_MS : BARRIER_DEADLINE_MS;
+    const behind = lagging && Date.now() - asked < maxMs;
+    if (lagging && !behind) {
+      conn.barrier.stalled = { at, minTx };
+      conn.barrier.expired.push(`${conn.barrier.label} (processed-tx-id ${at} < ${minTx}) still behind after ${maxMs}ms`);
+    }
     if (!keep || behind) await remove();
     else held.add(key);
     if (behind) {
@@ -955,7 +970,7 @@ export async function runValueEdges(serverName, target, adminToken, plan) {
   conn.close();
   subConn.close();
   console.log(`[${serverName}] value-edge battery: ${plan.steps.length} probes in ${Date.now() - started}ms`);
-  for (const e of barrier.expired) console.log(`[${serverName}] value-edge read barrier: ${e} still behind after ${BARRIER_DEADLINE_MS}ms, compared as is`);
+  for (const e of barrier.expired) console.log(`[${serverName}] value-edge read barrier: ${e}, compared as is`);
   if (barrier.reasked) console.log(`[${serverName}] value-edge read barrier: ${barrier.reasked} read(s) asked again behind the tx watermark (informational)`);
   if (barrier.reregistered) console.log(`[${serverName}] value-edge reads: ${barrier.reregistered} removed quer(ies) legacy's refresh had registered again, removed and asked again (informational)`);
   return out;

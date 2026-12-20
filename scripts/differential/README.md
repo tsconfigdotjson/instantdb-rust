@@ -27,63 +27,41 @@ comparisons are unchanged.
 ### Parallel legs in CI
 
 CI's `differential` job runs `run.sh` as a fourteen-leg matrix. Each leg boots
-its own legacy stack and rust servers and runs part of the harness. The
-unseeded replay layers have a leg each, and the dash/storage/rulewheres/errors
-layers share a leg; the six PR `perms` seeds spread over four legs (one or two
-each, run at once; the nightly's 18 run four at a time per leg) because a
-perms seed is ~2.5-3 minutes on its own.
-The storage/`$files` fuzz seeds also have their own leg: `storagefuzz` takes
-shard 1/2 (~137s at PR depth) while the dash leg takes the complementary 2/2
-(one ~72s seed), so neither stacks all three; the nightly's ten storage seeds
-split 5/5 the same way and run several at a time (`FUZZ_STORAGE_JOBS`). The
-two cheap sync-table seeds ride on the replay leg (and all ten nightly seeds
-there), which is 1/1 so it never owns only part of a seed list; they use
-`run_seeded_layer` with `FUZZ_SYNC_JOBS` defaulting to 1. The two PR stream
-seeds ride the same leg (eight nightly, two at a time with
-`FUZZ_STREAMS_JOBS`): streams are mostly short append / subscribe round trips,
-so this only adds a few tens of seconds to the replay leg instead of a new
-leg. The webhook event-production seeds use `SHARD 1/7` on the seven seed
-legs: the four PR seeds land on the first four legs and the nine nightly
-seeds spread one per leg (two on two), so no leg gets a new job. The auth-flow seeds also ride
-the replay leg (three PR seeds, ten nightly): they are cheap HTTP/socket round
-trips behind a generated setup, so they add no leg to the inventory while still
-getting their own seed list (`FUZZ_AUTH_SEEDS` / `FUZZ_AUTH_ROUNDS`). The
-schema-push planner seeds (`schemapush`) ride the four perms legs through
-`LAYER_SHARDS schemapush:k/4`: one PR seed on each of perms-1..4 and three
-nightly seeds per perms leg run together (`FUZZ_SCHEMAPUSH_JOBS`); a planner
-seed is seconds of work and a perms leg's single PR seed leaves it shorter
-than the seed legs. The dashboard route fuzz seeds (`dashfuzz`) ride the
-dash leg (three PR seeds, twelve nightly, three at a time with
-`FUZZ_DASH_JOBS`): a seed is a few hundred HTTP round trips on its own users,
-apps and orgs. The CEL runtime-error seeds (`celerrors`, ~30s at PR depth)
-ride the storagefuzz leg whole (`LAYER_SHARDS celerrors:1/1` overrides that
-leg's 1/2): one PR seed, eight nightly four at a time
-(`FUZZ_CELERRORS_JOBS`), and the storagefuzz leg is the shortest. It also
-takes core fuzz seed 130234 (`PINNED_RUNS fuzz:130234=storagefuzz`): that
-seed is ~280s where every other core fuzz seed is ~25-40s (legacy's
-value-edge battery waits out its read barrier on one probe), and on its
-shard's leg (seeds-3) it made that leg ~4 minutes longer than any other. The other
-seven legs
-each carry one schema-evolution seed (~2 minutes at PR depth; the nightly's 12
-seeds spread over the same 7 shards, two at a time with `FUZZ_SCHEMA_JOBS`)
-plus a measured-cost share of the remaining seeded layers, which
-`LAYER_SHARDS` spreads independently. Presence is split four ways (one seed
-per PR leg, three concurrent nightly seeds with `FUZZ_PRESENCE_JOBS`) and
-race/conflicts stay on the three legs without a presence seed:
+its own legacy stack and rust servers and makes its share of the runs, given in
+`LAYERS`. The matrix in `ci.yml` has two shares per leg, `pr` and `nightly`,
+since the layers' costs scale differently with depth; the table of measured
+costs they are balanced on sits above it.
+
+- The `replay` leg has the replay layers with the stream and auth-flow seeds,
+  the `dash` leg the dashboard / storage / error routes with the dashboard
+  fuzz, and the `storagefuzz` leg the `$files` and CEL-error seeds. The
+  sync-table seeds are spread over those legs as filler.
+- `perms`, `presence` and `fuzzschema` seeds mostly wait for streams to
+  settle, so several at once (`FUZZ_PERMS_JOBS` 4, `FUZZ_PRESENCE_JOBS` 3,
+  `FUZZ_SCHEMA_JOBS` 2) take as long as one. A leg gets one full wave of one
+  of them (nightly schema legs also carry a presence wave).
+- The core fuzz seeds (~35s each, one at a time) and the other short seeds
+  fill every leg up to the same total: ~300s of harness work at PR depth,
+  ~700s nightly. The fuzz slots are dealt to the legs in turn, one
+  more than there are seeds, so the next pinned seed takes the free last slot
+  and later ones wrap onto different legs. Deal them again
+  when the list has grown enough to matter.
 
 ```
 LAYERS="schema replay stress" ./run.sh   # only these layers
-LAYERS="fuzzschema fuzz presence" SHARD=2/7 LAYER_SHARDS="presence:2/4" ./run.sh
+LAYERS="dash presence:2/4 fuzz:1,5/9" ./run.sh   # dash, every 4th presence seed from the 2nd, 2/9 of the fuzz seeds
 LAYERS="fuzz presence race" SHARD=2/3 ./run.sh   # every 3rd seed of each, from the 2nd
 LEG=b PINNED_RUNS="fuzz:99=b" LAYERS="storagefuzz" ./run.sh   # storagefuzz plus fuzz seed 99
 ```
 
 A seeded layer makes one run per seed (`fuzz:42`, `fuzzschema:31`, `perms:7`, `race:1`, …) and
-an unseeded layer makes one run, which lands in shard 1. `SHARD` applies to
-every layer; a `LAYER_SHARDS` entry (`layer:k/n`, space separated) overrides
-it for that layer, so one leg can take, say, the first presence seed and the
+an unseeded layer makes one run, which lands in shard 1. A shard is `k/n`
+(every n-th run of the layer, from the k-th) or a list of slots, `k1,k2,.../n`.
+`SHARD` applies to every layer; a shard on a `LAYERS` entry, or a
+`LAYER_SHARDS` entry (`layer:k/n`, space separated), overrides it for that
+layer, so one leg can take, say, the first presence seed and the
 third conflicts seed. A `PINNED_RUNS` entry (`<layer>[:<seed>]=<leg>`, space
-separated) moves one run to the leg whose `LEG` names it, whatever that leg's
+separated; CI uses none now) moves one run to the leg whose `LEG` names it, whatever that leg's
 `LAYERS` / `SHARD` say, and every other leg skips it; the run still counts in
 its layer's shard order, so the layer's other runs keep their legs. With `RUNS_DIR` set, a leg lists every run of the full
 harness in `$RUNS_DIR/planned` and the runs it made in `$RUNS_DIR/ran`. A
@@ -801,7 +779,7 @@ rotation doesn't run it twice).
   on both servers and stay raw. `node fuzz-presence.mjs <app> <app> <token>
   [seed] [rounds]`; seeds 101-103 and 110 at 250 rounds per PR
   (`FUZZ_PRESENCE_SEEDS` / `FUZZ_PRESENCE_ROUNDS`), 12 seeds at 250 nightly,
-  `FUZZ_PRESENCE_JOBS` (3 nightly) at a time per leg.
+  `FUZZ_PRESENCE_JOBS` (3) at a time per leg.
 - `fuzz-storage.mjs` — seeded storage / `$files` sequences: admin and client
   uploads, the deprecated signed-upload-url + consume flow, overwrites of the
   same path, odd / unicode / nested / whitespace-padded paths, missing and
@@ -844,7 +822,7 @@ rotation doesn't run it twice).
   never asked twice. `node fuzz-storage.mjs <app> <app> <token>
   [seed] [rounds]`; seeds 201-203 and 104830 at 80 rounds per PR
   (`FUZZ_STORAGE_SEEDS` / `FUZZ_STORAGE_ROUNDS`), 10 seeds at 160 nightly,
-  `FUZZ_STORAGE_JOBS` (4 nightly) at a time per leg.
+  `FUZZ_STORAGE_JOBS` (4) at a time per leg.
 - `fuzz-sync.mjs` — seeded **sync tables**: random `start-sync` subscriptions
   over the shapes legacy supports (one namespace, `$.order` only:
   `serverCreatedAt` asc/desc and typed number / date / string / boolean attrs
@@ -903,7 +881,7 @@ rotation doesn't run it twice).
   messages as regular queries (`order_attr_errors`). `node fuzz-sync.mjs <app> <app>
   <token> [seed] [rounds]`; seeds 301, 302, 308, 104943 and 104969 at 60 rounds per PR
   (`FUZZ_SYNC_SEEDS` / `FUZZ_SYNC_ROUNDS`), 10 seeds at 120 nightly through
-  `run_seeded_layer` on the replay leg (`FUZZ_SYNC_JOBS` defaults to 1).
+  `run_seeded_layer` (`FUZZ_SYNC_JOBS` defaults to 1).
 - `fuzz-streams.mjs` — seeded **streams** over client, signed-in and admin
   writers under generated `$streams` create / view rules. Guest create only
   accepts guest-/public- client ids (a `ruleParams` exception lets a guest
@@ -954,7 +932,7 @@ rotation doesn't run it twice).
   only ISNs and the payload idempotency keys derived from them are normalized.
   `node fuzz-webhooks.mjs <app> <app> <token> [seed] [rounds]`; seeds 501, 502,
   103775 and 104075 at 18 rounds per PR (`FUZZ_WEBHOOKS_SEEDS` / `FUZZ_WEBHOOKS_ROUNDS`),
-  9 seeds at 36 nightly through `run_seeded_layer` on the seed legs.
+  9 seeds at 36 nightly through `run_seeded_layer`.
 - `fuzz-auth.mjs` — seeded **auth-flow** sequences over the client and admin
   auth surface: guest sign-in (runtime and admin), magic-code send + verify
   (codes read through `/admin/magic_code`), wrong / reused / expired-shaped
@@ -1115,7 +1093,7 @@ rotation doesn't run it twice).
   601-603 and 607 at 30 rounds plus 610 and 105832 at 100 per PR
   (`FUZZ_SCHEMAPUSH_SEEDS` / `FUZZ_SCHEMAPUSH_ROUNDS` /
   `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 13 seeds at 100 nightly, three at a time
-  (`FUZZ_SCHEMAPUSH_JOBS`), on the perms legs (a seed is seconds of work).
+  (`FUZZ_SCHEMAPUSH_JOBS`); a seed is seconds of work.
 - `fuzz-dash.mjs` — seeded **dashboard / platform route** sequences: the
   routes the self-hosted dashboard and instant-cli call, driven by five
   dashboard users at once over seeded apps (a Pro-plan and a free personal

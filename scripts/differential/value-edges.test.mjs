@@ -15,7 +15,7 @@ function fakeConn(answers, { legacy = true, minTx = 0 } = {}) {
   return {
     sent,
     legacy,
-    barrier: { minTx, reasked: 0, reregistered: 0, label: "probe", expired: [] },
+    barrier: { minTx, reasked: 0, reregistered: 0, label: "probe", expired: [], stalled: null },
     takeNewFrames: () => [],
     ws: {
       send(text) {
@@ -45,6 +45,27 @@ const empty = { result: { triples: [], pageInfo: null } };
   assert.deepEqual(c.sent, ["add-query", "remove-query", "add-query", "remove-query", "add-query", "remove-query"]);
   assert.equal(c.barrier.reasked, 1);
   assert.equal(c.barrier.reregistered, 1);
+}
+{
+  // a watermark an earlier read waited the whole deadline on (a tx legacy's
+  // invalidator dropped): the next read gives it a moment, not 10s again
+  const c = fakeConn(Array(200).fill(ok(4)), { minTx: 5 });
+  c.barrier.stalled = { at: 4, minTx: 5 };
+  const started = Date.now();
+  assert.deepEqual(await socketQuery(c, Q), empty);
+  const took = Date.now() - started;
+  assert.ok(took >= 500 && took < 5000, `waited ${took}ms`);
+  assert.ok(c.barrier.reasked > 0);
+  assert.equal(c.barrier.expired.length, 1);
+}
+for (const stalled of [{ at: 3, minTx: 5 }, { at: 4, minTx: 4 }]) {
+  // the watermark moved since, or a newer tx is waited for: the full deadline
+  // applies, so an answer past the short wait (15 x 50ms) is still waited for
+  const c = fakeConn([...Array(15).fill(ok(4)), ok(5)], { minTx: 5 });
+  c.barrier.stalled = stalled;
+  assert.deepEqual(await socketQuery(c, Q), empty);
+  assert.equal(c.barrier.reasked, 15);
+  assert.equal(c.barrier.expired.length, 0);
 }
 {
   // a query that never goes away is still reported

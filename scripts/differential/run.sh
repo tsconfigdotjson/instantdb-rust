@@ -14,9 +14,11 @@ KEEP="${KEEP:-0}"
 # ci.yml). LAYERS="replay dash ..." runs only the named layers (default: all);
 # SHARD=k/n runs only every n-th run of each layer, starting at the k-th (a
 # seeded layer runs once per seed, an unseeded one once, so in shard 1).
-# LAYER_SHARDS="presence:1/3 race:2/3" overrides the shard for individual
-# layers, so one leg can spread expensive seeds of different layers apart (CI
-# uses this to keep every seeded leg near the same measured cost). With
+# k may be a comma list of slots: 1,8/14 runs the runs of slots 1 and 8 of 14,
+# twice the share of 8/14. A LAYERS entry can carry its own shard:
+# LAYERS="dash perms:1/2 fuzz:1,13,25/50" (CI gives every leg its share this
+# way, to keep the legs near the same measured cost). LAYER_SHARDS="race:2/3"
+# overrides the shard for single layers without naming them in LAYERS.
 # PINNED_RUNS="fuzz:130234=storagefuzz" moves single runs to a named leg:
 # the leg whose LEG matches makes that run (whatever its LAYERS / SHARD say)
 # and every other leg skips it, so one seed that costs several times its
@@ -26,22 +28,38 @@ KEEP="${KEEP:-0}"
 # run the full script would make is appended to $RUNS_DIR/planned and every
 # run this invocation makes to $RUNS_DIR/ran; legs.sh checks that the legs
 # together made each planned run exactly once.
-LAYERS="${LAYERS:-}"
+
+# check_shard <name> <shard>: <shard> is <slots>/<n>, distinct slots in 1..n
+check_shard() {
+  local k n seen=","
+  if [[ "$2" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*/[1-9][0-9]*$ ]]; then
+    n="${2#*/}"
+    for k in $(tr ',' ' ' <<< "${2%/*}"); do
+      if [ "$k" -gt "$n" ] || [[ "$seen" == *",$k,"* ]]; then n=""; break; fi
+      seen="$seen$k,"
+    done
+    if [ -n "$n" ]; then return 0; fi
+  fi
+  echo "$1 must be k/n or k1,k2,.../n with distinct slots 1 <= k <= n, got: $2"; exit 1
+}
 SHARD="${SHARD:-1/1}"
-SHARD_K="${SHARD%/*}"
-SHARD_N="${SHARD#*/}"
-if ! [[ "$SHARD" =~ ^[0-9]+/[0-9]+$ ]] || [ "$SHARD_K" -lt 1 ] || [ "$SHARD_K" -gt "$SHARD_N" ]; then
-  echo "SHARD must be k/n with 1 <= k <= n, got: $SHARD"; exit 1
-fi
+check_shard SHARD "$SHARD"
 LAYER_SHARDS="${LAYER_SHARDS:-}"
+declare -A LAYER_SHARD=()
+LAYER_NAMES=""
+for spec in ${LAYERS:=}; do
+  LAYER_NAMES="$LAYER_NAMES ${spec%%:*}"
+  if [[ "$spec" == *:* ]]; then
+    check_shard "LAYERS entry ${spec%%:*}" "${spec#*:}"
+    LAYER_SHARD[${spec%%:*}]="${spec#*:}"
+  fi
+done
 for spec in $LAYER_SHARDS; do
   if [[ "$spec" != *:* ]]; then
     echo "LAYER_SHARDS entries must be <layer>:k/n, got: $spec"; exit 1
   fi
-  lk="${spec#*:}"; lk="${lk%/*}"; ln="${spec##*/}"
-  if ! [[ "${spec#*:}" =~ ^[0-9]+/[0-9]+$ ]] || [ "$lk" -lt 1 ] || [ "$lk" -gt "$ln" ]; then
-    echo "LAYER_SHARDS entries must be <layer>:k/n with 1 <= k <= n, got: $spec"; exit 1
-  fi
+  check_shard "LAYER_SHARDS entry ${spec%%:*}" "${spec#*:}"
+  LAYER_SHARD[${spec%%:*}]="${spec#*:}"
 done
 PINNED_RUNS="${PINNED_RUNS:-}"
 LEG="${LEG:-}"
@@ -61,7 +79,7 @@ fi
 declare -A RUN_COUNT=()
 # want <layer>[:<seed>]: whether this invocation makes that run
 want() {
-  local base="${1%%:*}" i k="$SHARD_K" n="$SHARD_N" spec override pinned=""
+  local base="${1%%:*}" i shard spec pinned=""
   i="${RUN_COUNT[$base]:-0}"
   RUN_COUNT[$base]=$((i + 1))
   if [ -n "$RUNS_DIR" ]; then echo "$1" >> "$RUNS_DIR/planned"; fi
@@ -71,15 +89,9 @@ want() {
   if [ -n "$pinned" ]; then
     if [ "$pinned" != "$LEG" ]; then return 1; fi
   else
-    if [ -n "$LAYERS" ] && [[ " $LAYERS " != *" $base "* ]]; then return 1; fi
-    for spec in $LAYER_SHARDS; do
-      if [ "${spec%%:*}" = "$base" ]; then
-        override="${spec#*:}"
-        k="${override%/*}"
-        n="${override#*/}"
-      fi
-    done
-    if [ $((i % n)) -ne $((k - 1)) ]; then return 1; fi
+    if [ -n "$LAYERS" ] && [[ " $LAYER_NAMES " != *" $base "* ]]; then return 1; fi
+    shard="${LAYER_SHARD[$base]:-$SHARD}"
+    if [[ ",${shard%/*}," != *",$((i % ${shard#*/} + 1)),"* ]]; then return 1; fi
   fi
   if [ -n "$RUNS_DIR" ]; then echo "$1" >> "$RUNS_DIR/ran"; fi
 }
@@ -445,7 +457,7 @@ run_seeded_layer fuzzschema "${FUZZ_SCHEMA_JOBS:-1}" $SCHEMA_SEEDS
 # permissions + concurrency fuzz: generated rules, four concurrent sessions,
 # subscriptions compared at settled checkpoints (fuzz-perms.mjs). A seed is
 # mostly waiting for streams to go quiet, so its seeds are the most parallel
-# layer: one per CI leg at PR depth and four at a time at nightly depth.
+# layer: CI runs four at a time.
 PERMS_SEEDS="${PLAN_SEEDS[perms]}"
 run_seeded_layer perms "${FUZZ_PERMS_JOBS:-1}" $PERMS_SEEDS
 # rooms / presence fuzz: concurrent old and new clients join / leave / set
@@ -467,7 +479,7 @@ run_seeded_layer storagefuzz "${FUZZ_STORAGE_JOBS:-1}" $STORAGE_SEEDS
 # remove-sync, reconnects with resync-table from the last seen tx, an attr
 # added after a sub started, and a >100-tx burst (fuzz-sync.mjs). Every sync
 # frame, its batching and tx-id watermarks, and the folded client store are
-# compared. The three PR seeds (and all ten nightly seeds) ride the replay leg.
+# compared.
 SYNC_SEEDS="${PLAN_SEEDS[syncfuzz]}"
 run_seeded_layer syncfuzz "${FUZZ_SYNC_JOBS:-1}" $SYNC_SEEDS
 # stream fuzz: seeded create / append / done / abort / subscribe from an
@@ -476,16 +488,14 @@ run_seeded_layer syncfuzz "${FUZZ_SYNC_JOBS:-1}" $SYNC_SEEDS
 # unicode / empty / multi-chunk / >1MB appends, a writer resume after a flush
 # and every invalid parameter envelope (fuzz-streams.mjs). The folded reader
 # byte stream, delivery projections, writer flush watermarks and acks are
-# compared. The two cheap PR seeds (and all eight nightly seeds) ride the
-# replay leg with the sync seeds.
+# compared.
 STREAM_SEEDS="${PLAN_SEEDS[streamfuzz]}"
 run_seeded_layer streamfuzz "${FUZZ_STREAMS_JOBS:-1}" $STREAM_SEEDS
 # webhook event production: generated namespaces / action subsets, then
 # creates, updates, merges, deletes (including missing and cascades), link /
 # unlink, multi-entity and non-webhook namespaces, and lookup upserts. Every
 # transaction compares the set of events each webhook queued on legacy vs rust
-# and each new event's decoded payload records (fuzz-webhooks.mjs). The two
-# cheap PR seeds ride the seed legs; nightly spreads one per seed leg.
+# and each new event's decoded payload records (fuzz-webhooks.mjs).
 WEBHOOK_SEEDS="${PLAN_SEEDS[webhookfuzz]}"
 run_seeded_layer webhookfuzz "${FUZZ_WEBHOOKS_JOBS:-1}" $WEBHOOK_SEEDS
 # auth-flow fuzz: guest / magic-code / refresh-token / signout / admin user
