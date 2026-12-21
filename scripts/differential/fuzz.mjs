@@ -52,7 +52,7 @@ import {
   uuid,
 } from "./lib.mjs";
 import { buildValueEdges, compareValueEdges, runValueEdges } from "./value-edges.mjs";
-import { cutRolledBack, hollowProjection, mixedLookupShape, pinLeaves, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, hollowProjection, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -1254,6 +1254,52 @@ function buildScript() {
   // the value-edge battery (value-edges.mjs) on its own namespace; its ids
   // come after every other id so the main script's ids do not move
   script.valueEdges = buildValueEdges(mk, seed);
+
+  // Fixed regression from nightly seed 134286: a write that depends on what a
+  // rolled-back mixed lookup tx left behind. The second tx has the mixed
+  // shape and links the holder to a profile through the unique `profile`
+  // link: legacy rolls it back, Rust commits it. The third links another
+  // entity to that profile, which is still free on legacy and taken here
+  // (`unique-value-held-by-rolled-back-write`, checked below as ROLLED-BACK
+  // CLAIM), and the read shows who holds it. Then delete all three so the
+  // final reads agree. Its ids come last, for the same reason as the
+  // battery's; its ops go right before the four final reads.
+  const claimHolder = mk();
+  const claimant = mk();
+  const claimedProfile = mk();
+  const claimLookupCreated = mk();
+  const claimHandle = `rolled-back-claim-${seed}`;
+  const tx = (...steps) => ({ kind: "tx", regression: true, steps });
+  script.splice(
+    script.length - 4,
+    0,
+    tx(
+      ["add-triple", claimHolder, attrs.id, claimHolder],
+      ["add-triple", claimant, attrs.id, claimant],
+      ["add-triple", claimedProfile, attrs.profileId, claimedProfile],
+      ["add-triple", claimedProfile, attrs.profileHandle, claimHandle],
+    ),
+    tx(
+      ["add-triple", claimHolder, attrs.profile, claimedProfile],
+      ["delete-entity", claimLookupCreated, PROFILE],
+      ["add-triple", [attrs.profileId, claimLookupCreated], attrs.profileBio, null],
+    ),
+    tx(
+      ["add-triple", claimant, attrs.labels.p1, claimHandle],
+      ["add-triple", claimant, attrs.profile, claimedProfile],
+    ),
+    {
+      kind: "query",
+      regression: true,
+      rolledBackClaim: { holder: claimHolder, claimant },
+      q: { [PROFILE]: { $: { where: { handle: claimHandle } }, fuzz: {} } },
+    },
+    tx(
+      ["delete-entity", claimHolder, NS],
+      ["delete-entity", claimant, NS],
+      ["delete-entity", claimedProfile, PROFILE],
+    ),
+  );
   return script;
 }
 
@@ -1596,6 +1642,9 @@ const idAttrIds = new Set(
 const refAttrIds = new Set(
   script[0].steps.filter(([o, a]) => o === "add-attr" && a["value-type"] === "ref").map(([, a]) => a.id),
 );
+const uniqueAttrIds = new Set(
+  script[0].steps.filter(([o, a]) => o === "add-attr" && a["unique?"]).map(([, a]) => a.id),
+);
 const knownStepEntity = (e) => stepEntity(e, idAttrIds);
 const mixedLookupCreateDelete = (op) => mixedLookupShape(op, idAttrIds, refAttrIds);
 // attr id -> [namespace, label], to read a lookup ref back as a where query
@@ -1823,15 +1872,18 @@ const EXCEPTIONS = [
 ];
 const exceptionHits = {};
 const exceptionSlots = {};
+// The rolledBack* sets below cover the txs only one server committed: a mixed
+// lookup tx legacy rolled back, or a tx this server refused because of one
+// (`rolledBackClaimRefused`), where the two servers' roles are swapped.
 const rolledBackEntities = new Set();
 // attr id -> entities (canon) a rolled-back tx wrote that attr on, by
 // direct id or `id`-attr lookup (see rolledBackWindowShift)
 const rolledBackWrites = new Map();
 // namespace -> entities (canon) a rolled-back tx deleted there by direct id,
-// its target aside: legacy still has the row, this server doesn't
+// its target aside: only the server that refused the tx still has the row
 const rolledBackDeletes = new Map();
-// every entity (canon) such a tx deleted, the target included: legacy also
-// keeps the links to it that the delete takes away (see cutRolledBack)
+// every entity (canon) such a tx deleted, the target included: that server
+// also keeps the links to it that the delete takes away (see cutRolledBack)
 const rolledBackDeleted = new Set();
 // A mixed lookup rollback tx's non-id lookup targets, kept only where both
 // servers resolved the same lookup to the same entity before the tx.
@@ -1839,6 +1891,21 @@ function resolvedLookupTargets(slot) {
   const l = legacy.lookupTargets[slot] ?? [];
   const r = rust.lookupTargets[slot] ?? [];
   return l.filter((e, k) => e !== null && e === r[k]);
+}
+function recordOneSidedTx(op, entities, { target = null, deletes }) {
+  for (const e of entities) rolledBackEntities.add(canon(e));
+  for (const [kind, e, a] of op.steps) {
+    const entity = knownStepEntity(e);
+    if (!["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) || typeof a !== "string" || !entity) continue;
+    if (!rolledBackWrites.has(a)) rolledBackWrites.set(a, new Set());
+    rolledBackWrites.get(a).add(canon(entity));
+  }
+  for (const [e, etype] of deletes) {
+    rolledBackDeleted.add(canon(e));
+    if (e === target) continue;
+    if (!rolledBackDeletes.has(etype)) rolledBackDeletes.set(etype, new Set());
+    rolledBackDeletes.get(etype).add(canon(e));
+  }
 }
 const matchesReply = (entry, expected) =>
   expected.tx === "ok" ? entry?.tx === "ok" && !entry.error : canon(entry?.error) === canon(expected);
@@ -1859,25 +1926,46 @@ const allowedByException = (l, r) => {
   if (ex) {
     exceptionHits[ex.name] = (exceptionHits[ex.name] ?? 0) + 1;
     (exceptionSlots[ex.name] ??= []).push(l.i);
-    if (ex.record) for (const e of ex.record(op, l.i)) rolledBackEntities.add(canon(e));
-    if (ex.record) {
-      for (const [kind, e, a] of op.steps) {
-        const entity = knownStepEntity(e);
-        if (!["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) || typeof a !== "string" || !entity) continue;
-        if (!rolledBackWrites.has(a)) rolledBackWrites.set(a, new Set());
-        rolledBackWrites.get(a).add(canon(entity));
-      }
-      const { target, deletes } = mixedLookupCreateDelete(op);
-      for (const [e, etype] of deletes) {
-        rolledBackDeleted.add(canon(e));
-        if (e === target) continue;
-        if (!rolledBackDeletes.has(etype)) rolledBackDeletes.set(etype, new Set());
-        rolledBackDeletes.get(etype).add(canon(e));
-      }
-    }
+    if (ex.record) recordOneSidedTx(op, ex.record(op, l.i), mixedLookupCreateDelete(op));
   }
   return ex;
 };
+
+// A tx legacy commits and this server refuses with record-not-unique because
+// a rolled-back mixed lookup tx, which only this server committed, gave the
+// unique value to another entity (nightly seed 134286, slots 249 and 256).
+// The refusal follows from this server's own committed state; the root cause
+// is legacy's rollback of a valid tx (docs/PARITY.md, same row). Accepted
+// only when this server's message names a value `rolledBackClaims` traces to
+// such a write that still stands. Legacy's writes of this tx are then the
+// one-sided ones, and are masked the same way; a non-id lookup in it is
+// not resolved and masks nothing.
+const ROLLED_BACK_CLAIM_EXCEPTION = "unique-value-held-by-rolled-back-write";
+function rolledBackClaimRefused(l, r) {
+  const op = script[l?.i];
+  if (l?.i !== r?.i || op?.kind !== "tx" || !matchesReply(l, { tx: "ok" })) return false;
+  if (!matchesReply(r, { type: "record-not-unique", status: 400 })) return false;
+  const claims = rolledBackClaims(script, l.i, {
+    uniqueAttrIds,
+    idAttrIds,
+    rolledBack: exceptionSlots[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? [],
+    committed: (slot) => rust.queryResults[slot]?.tx === "ok",
+  });
+  const claim = claims.find(({ attr, value }) => {
+    const [ns, label] = attrIdentity.get(attr);
+    return (
+      r.error.message ===
+      `\`${label}\` is a unique attribute on \`${ns}\` and an entity already exists with \`${ns}.${label}\` = ${JSON.stringify(value)}`
+    );
+  });
+  const named = claim && namedByTx(op.steps, idAttrIds, refAttrIds);
+  if (!named) return false;
+  exceptionHits[ROLLED_BACK_CLAIM_EXCEPTION] = (exceptionHits[ROLLED_BACK_CLAIM_EXCEPTION] ?? 0) + 1;
+  (exceptionSlots[ROLLED_BACK_CLAIM_EXCEPTION] ??= []).push(l.i);
+  recordOneSidedTx(op, named.entities, named);
+  console.log(`unique value claimed at slot ${l.i} is held here by the tx legacy rolled back at slot ${claim.slot}; only rust refuses the claim`);
+  return true;
+}
 
 // Result exceptions: a documented legacy defect this server does not copy.
 // Unlike EXCEPTIONS (whole error replies), these allow only named sub-paths
@@ -2355,6 +2443,10 @@ for (let i = 0; i < n; i++) {
       if (script[l?.i]?.kind === "tx") adminTaintedFrom = Math.min(adminTaintedFrom, l.i);
       continue;
     }
+    if (rolledBackClaimRefused(l, r)) {
+      adminTaintedFrom = Math.min(adminTaintedFrom, l.i);
+      continue;
+    }
     if (legacyDropsSameTxDeepMerge(l, r)) {
       adminSkipOps.add(l?.i ?? r?.i);
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
@@ -2604,6 +2696,29 @@ for (const [slot, label] of [
     console.error(
       `MIXED LOOKUP RESOLUTION CASE FAILED at slot ${txSlot}: exception hit=${txHit}, resolved=${resolved}, ` +
         `masked=${masked}, legacy=${JSON.stringify(l)}, rust=${JSON.stringify(r)}`,
+    );
+    mismatches++;
+  }
+}
+// The fixed rolled-back claim regression (nightly seed 134286): the mixed tx
+// and the claim must each hit their exception, and the read right after must
+// show the profile linked from the claimant on legacy and from the holder here.
+{
+  const readSlot = script.findIndex((op) => op.rolledBackClaim);
+  const claimSlot = readSlot - 1;
+  const { holder, claimant } = script[readSlot].rolledBackClaim;
+  const [, claimedBy, linkAttr, profile] = script[claimSlot].steps.at(-1);
+  const linkedFrom = (entry) =>
+    (entry?.result?.triples ?? []).filter(([, a, v]) => a === linkAttr && v === profile).map(([e]) => e);
+  const l = legacy.queryResults[readSlot];
+  const r = rust.queryResults[readSlot];
+  const rolledBackHit = (exceptionSlots[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? []).includes(claimSlot - 1);
+  const claimHit = (exceptionSlots[ROLLED_BACK_CLAIM_EXCEPTION] ?? []).includes(claimSlot);
+  const heldBy = claimedBy === claimant && canon(linkedFrom(l)) === canon([claimant]) && canon(linkedFrom(r)) === canon([holder]);
+  if (!rolledBackHit || !claimHit || !heldBy) {
+    console.error(
+      `ROLLED-BACK CLAIM CASE FAILED at slot ${claimSlot}: rollback hit=${rolledBackHit}, claim hit=${claimHit}, ` +
+        `legacy=${JSON.stringify(l)}, rust=${JSON.stringify(r)}`,
     );
     mismatches++;
   }

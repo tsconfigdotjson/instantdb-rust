@@ -1,9 +1,9 @@
 // Self-test for fuzz-exceptions.mjs, the parts of fuzz.mjs's documented
-// exceptions that nightly seeds 131903, 131915, 131924, 132259 and 132263
-// shaped. Pins those shapes and, above all, what must keep failing.
+// exceptions that nightly seeds 131903, 131915, 131924, 132259, 132263 and
+// 134286 shaped. Pins those shapes and, above all, what must keep failing.
 import assert from "node:assert/strict";
 import { canon } from "./lib.mjs";
-import { cutRolledBack, hollowProjection, mixedLookupShape, pinLeaves, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, hollowProjection, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
 
 const ids = new Set(["fuzz.id", "profile.id"]);
 const refs = new Set(["fuzz.tags"]);
@@ -107,6 +107,65 @@ assert.ok(!agree(blue, []), "a one-sided row no rolled-back entity links to");
 assert.ok(!agree([to34, ["f22", "fuzz.tags", "t34"], ...f22, ...blue], f22), "a tag another row also links to");
 assert.ok(!agree([to34, ...blue], [["f23", "tnum", 1], blue[0], ["t34", "label", "red"]]), "a nested row both sides return");
 assert.ok(!agree([...f22, to39], f22, { ...scope, deleted: new Set() }), "no delete");
+
+// --- seed 134286: tx 187 links #23 to profile #37 and is rolled back on
+// legacy alone, so tx 249's claim of #37 commits there and is refused here
+const link = (e, p) => ["add-triple", e, "fuzz.profile", p];
+const rolledBack187 = [link("f23", "p37"), ["delete-entity", "p39", "profile"], ["add-triple", ["profile.id", "p39"], "bio", null]];
+const claim249 = [["add-triple", "f27", "p2", null], link("f26", "p37"), ["add-triple", "f23", "tbool", true]];
+// txs: the rolled-back one, then `between`, then the claim
+const claimsOf = ({ first = rolledBack187, between = [], claim = claim249, rolledBack = [0], refused = [] } = {}) => {
+  const txs = [first, ...between, claim].map((steps) => ({ kind: "tx", steps }));
+  return rolledBackClaims(txs, txs.length - 1, {
+    uniqueAttrIds: new Set(["fuzz.profile", "profile.handle"]),
+    idAttrIds: ids,
+    rolledBack,
+    committed: (i) => !refused.includes(i),
+  });
+};
+const held = { holder: "f23", claimant: "f26", attr: "fuzz.profile", value: "p37", slot: 0 };
+assert.deepEqual(claimsOf(), [held]);
+assert.deepEqual(
+  claimsOf({ between: [[link("f28", "p38")], [["add-triple", "f23", "p1", 1]], [["delete-entity", "f27", "fuzz"]], [["add-triple", ["profile.id", "p37"], "bio", 1]]] }),
+  [held],
+  "writes that leave the holder's link alone",
+);
+assert.deepEqual(claimsOf({ claim: [link(["fuzz.id", "f26"], "p37")] }), [held], "an id lookup names its entity");
+const handleTx = [["add-triple", "p36", "profile.handle", "h1"], ...rolledBack187.slice(1)];
+assert.deepEqual(
+  claimsOf({ first: handleTx, claim: [["add-triple", "p38", "profile.handle", "h1"]] }),
+  [{ holder: "p36", claimant: "p38", attr: "profile.handle", value: "h1", slot: 0 }],
+  "any unique attr",
+);
+// everything else is a real divergence
+assert.deepEqual(claimsOf({ rolledBack: [] }), [], "both servers committed the holder's link");
+assert.deepEqual(claimsOf({ claim: [link("f26", "p38")] }), [], "another value");
+assert.deepEqual(claimsOf({ claim: [link("f23", "p37")] }), [], "the holder's own link again");
+assert.deepEqual(claimsOf({ claim: [["retract-triple", "f26", "fuzz.profile", "p37"]] }), [], "no claim");
+assert.deepEqual(claimsOf({ claim: [link(["profile.handle", "h1"], "p37")] }), [], "a claimant the harness can't name");
+assert.deepEqual(claimsOf({ claim: [link("f26", ["profile.handle", "h1"])] }), [], "nor a value it can't");
+assert.deepEqual(claimsOf({ first: [["add-triple", "f23", "p1", "p37"], ...rolledBack187.slice(1)], claim: [["add-triple", "f26", "p1", "p37"]] }), [], "an attr that is not unique");
+for (const [release, why] of [
+  [["delete-entity", "f23", "fuzz"], "the holder is deleted"],
+  [["delete-entity", ["fuzz.id", "f23"], "fuzz"], "the same by id lookup"],
+  [["delete-entity", "p37", "profile"], "the link's target is deleted"],
+  [["delete-entity", ["profile.handle", "h1"], "profile"], "a delete by a lookup that may name either"],
+  [["retract-triple", "f23", "fuzz.profile", "p37"], "the holder is unlinked"],
+  [link("f23", "p38"), "the holder is linked elsewhere"],
+  [link("f23", "p37"), "both servers write the holder's link again"],
+  [["delete-attr", "fuzz.profile"], "the attr is deleted"],
+  [["update-attr", { id: "fuzz.profile", "unique?": false }], "the attr is changed"],
+]) {
+  assert.deepEqual(claimsOf({ between: [[release]] }), [], why);
+  assert.deepEqual(claimsOf({ between: [[release]], refused: [1] }), [held], `${why}, in a tx refused here`);
+  assert.deepEqual(claimsOf({ claim: [release, ...claim249] }), [], `${why}, in the claiming tx`);
+  assert.deepEqual(claimsOf({ first: [...rolledBack187, release] }), [], `${why}, in the rolled-back tx`);
+}
+// what legacy alone wrote is masked like the rolled-back tx's writes
+const named = namedByTx([...claim249, ["delete-entity", "f21", "fuzz"], ["add-triple", ["profile.handle", "h1"], "bio", 1]], ids, new Set(["fuzz.profile"]));
+assert.deepEqual([...named.entities].sort(), ["f21", "f23", "f26", "f27", "p37"]);
+assert.deepEqual(named.deletes, [["f21", "fuzz"]]);
+assert.deepEqual(named.unknownLookups, [["profile.handle", "h1"]], "a non-id lookup masks nothing by itself");
 
 // --- seed 132259: after legacy skipped a tie at a year-0 cursor, only this
 // server's page 22 ended on the first of two -0.5 rows

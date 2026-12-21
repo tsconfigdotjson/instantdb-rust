@@ -332,6 +332,17 @@ rotation doesn't run it twice).
   reaches it (`cutRolledBack`; nightly seed 132263: #22's link to the deleted
   profile #39, and tag #34 under #23). A root of the query is never cut that
   way.
+  A later write can depend on what such a tx left behind: nightly seed
+  134286's tx 187 also linked #23 to profile #37 through the unique `profile`
+  link, so tx 249, which links #26 to #37, commits on legacy and is
+  `record-not-unique` here. `unique-value-held-by-rolled-back-write` accepts
+  that pair of replies only when this server's message names a value a
+  recorded rolled-back tx gave to another entity and no step this server
+  committed since may have released (`rolledBackClaims`); legacy's writes of
+  the refused tx are then masked like the rolled-back ones. The opposite pair
+  (legacy refuses, this server commits) still fails. Every seed appends the
+  shape as a fixed regression, whose read must show the profile linked from
+  the claimant on legacy and from the holder here.
   The shape matcher, the leaf pinning and the admin projection check below
   live in `fuzz-exceptions.mjs`, pinned by `fuzz-exceptions.test.mjs`.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
@@ -509,10 +520,10 @@ rotation doesn't run it twice).
   subscription report also prints what legacy's own fresh and uncached reads
   hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs forty-nine seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs fifty seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263 and 132410); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410 and 134286); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
