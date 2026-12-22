@@ -53,12 +53,12 @@
 // prefix of every seed, so a stale entry fails too.
 //
 // Usage: node fuzz-schema-push.mjs <app-id-legacy> <app-id-rust> <admin-token> [seed] [rounds]
-// Env: LEGACY_URL, RUST_URL, RUST_DATABASE_URL, DUMP=1 (print every compared pair)
+// Env: LEGACY_URL, RUST_URL, LEGACY_DATABASE_URL, RUST_DATABASE_URL, DUMP=1 (print every compared pair)
 
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -73,8 +73,12 @@ const SERVERS = {
   legacy: { url: process.env.LEGACY_URL || "http://localhost:8891", appId: appIdLegacy },
   rust: { url: process.env.RUST_URL || "http://localhost:8888", appId: appIdRust },
 };
-// the rust server's own database, for the deadlock probe (fixedSuffix)
-const RUST_DB = process.env.RUST_DATABASE_URL || "postgres://instant:instant@localhost:5432/instant";
+// the servers' own databases, for the deadlock probes (fixedSuffix) and
+// legacy's recorded job failures (rerunLegacyDeadlockVictims)
+const DBS = {
+  legacy: process.env.LEGACY_DATABASE_URL || "postgres://instant:instant@localhost:8890/instant",
+  rust: process.env.RUST_DATABASE_URL || "postgres://instant:instant@localhost:5432/instant",
+};
 const NAMES = ["legacy", "rust"];
 const DUMP = process.env.DUMP === "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -294,7 +298,7 @@ function txView(name, res) {
 // comparison
 
 const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), { prefixes: DIVERGENCE_PREFIXES.schemapush });
-const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0, legacyAttrCacheLag: 0 };
+const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0, legacyAttrCacheLag: 0, legacyDeadlockVictims: 0 };
 class Divergence extends Error {}
 
 function compare(label, views, raw) {
@@ -711,15 +715,57 @@ async function writeData(label, steps) {
 let lastPull = null;
 const plainSchema = (n, r) => (r.status === 200 ? { status: 200, keys: Object.keys(r.body).sort(), schema: norm(n, r.body.schema) } : errView(n, r));
 
+const unsettled = (j) => j?.job_status === "waiting" || j?.job_status === "processing";
+
 async function settleJobs(name, groupId) {
   let last;
   for (let i = 0; i < 600; i++) {
     last = await call(name, "GET", `/dash/apps/:app/indexing-jobs/group/${groupId}`);
-    const jobs = last.body?.jobs ?? [];
-    if (last.status !== 200 || !jobs.some((j) => j.job_status === "waiting" || j.job_status === "processing")) return last;
+    if (last.status !== 200 || !(last.body?.jobs ?? []).some(unsettled)) return last;
     await sleep(100);
   }
   return last;
+}
+
+// Legacy errors an indexing job whose batch Postgres picked as a deadlock
+// victim and leaves its attr half rewritten; rust runs the batch again
+// (docs/PARITY.md, "indexing-job deadlock victims"). Which job loses, if any,
+// is lock timing: seed 106031 round 97 (run 50916468102), a push dropping
+// posts.title's type, index and uniqueness at once, errored legacy's
+// remove-index. When legacy's database records a deadlock as the reason, ask
+// legacy to run that same job again (the route the dashboard starts jobs
+// with), now that the group has settled and nothing competes for the rows, and
+// compare the second run's outcome, exactly. It also finishes the attr, so the
+// later rounds compare the same schema on both. Any other `unexpected-error`
+// is left as it is, with legacy's recorded reason in the log.
+async function rerunLegacyDeadlockVictims(label, jobs) {
+  const errored = jobs.filter((j) => j.job_status === "errored" && j.error === "unexpected-error");
+  if (!errored.length) return { jobs, victims: [] };
+  // to_json keeps a multi-line message on one row; '' for a null detail
+  const rows = psqlRows(DBS.legacy, `SELECT id, to_json(error_detail) FROM indexing_jobs WHERE id IN (${errored.map((j) => `${sqlStr(j.id)}::uuid`).join(", ")})`);
+  const details = Object.fromEntries(rows.map(([id, d]) => [id, d ? JSON.parse(d) : null]));
+  for (const j of errored) console.log(`${label}: legacy's ${j.attr_name} ${j.job_type} errored at ${j.job_stage}; recorded reason: ${JSON.stringify(details[j.id] ?? null)}`);
+  const victims = legacyDeadlockVictims(jobs, details);
+  const second = new Map();
+  for (const v of victims) {
+    const posted = await call("legacy", "POST", `/dash/apps/:app/indexing-jobs`, {
+      "attr-id": v.attr_id,
+      "job-type": v.job_type,
+      ...(v.checked_data_type ? { "checked-data-type": v.checked_data_type } : {}),
+    });
+    if (posted.status !== 200) throw new Error(`${label}: legacy refused to run ${v.job_type} again: ${JSON.stringify(posted)}`);
+    let job = posted.body.job;
+    for (let i = 0; i < 600 && unsettled(job); i++) {
+      if (i > 0) await sleep(100);
+      const got = await call("legacy", "GET", `/dash/apps/:app/indexing-jobs/${posted.body.job.id}`);
+      if (got.status !== 200) throw new Error(`${label}: legacy's second ${v.job_type} run could not be read: ${JSON.stringify(got)}`);
+      job = got.body.job;
+    }
+    second.set(v.id, rerunInPlaceOf(v, job));
+    stats.legacyDeadlockVictims++;
+    console.log(`${label}: legacy's ${v.attr_name} ${v.job_type} lost a deadlock; its second run ${job.job_status}`);
+  }
+  return { jobs: jobs.map((j) => second.get(j.id) ?? j), victims };
 }
 
 // Values that more than one entity holds for an attr, as canonical JSON, read
@@ -834,6 +880,11 @@ async function push(label, route, op, body) {
     if (gl && gr) {
       const settled = { legacy: await settleJobs("legacy", gl), rust: await settleJobs("rust", gr) };
       stats.jobGroups++;
+      if (settled.legacy.status === 200) {
+        const { jobs, victims } = await rerunLegacyDeadlockVictims(label, settled.legacy.body.jobs ?? []);
+        settled.legacy.body.jobs = jobs;
+        res.legacyDeadlockVictims = victims;
+      }
       for (const j of settled.legacy.body?.jobs ?? []) {
         if (j.job_status === "errored") stats.jobsErrored++;
         if (j.job_status === "completed") stats.jobsCompleted++;
@@ -1190,15 +1241,21 @@ async function uniqueJobOrderProbe() {
 // round 83 (run 47021167523), a dash push dropping tags.level's type, index
 // and uniqueness at once, deadlocked rust's remove-index against its
 // remove-data-type and errored it with unexpected-error while legacy's
-// completed. Which job loses is timing, so this probe makes it happen on
-// purpose: a psql session on the rust database holds one of dlk.v's indexed
-// triples, the push that drops the index is applied on both servers, rust's
-// remove-index batch blocks on that row while holding others, and the session
-// then asks for the rest. The batch waited first, so its deadlock check fires
-// first and it is the victim. Rust must run the batch again and complete the
-// job, as legacy (no lock held) does; the settled jobs are compared as usual.
-// Legacy would error such a victim (PARITY.md, "Indexing-job deadlock
-// victims"), so the lock is only ever taken on rust.
+// completed; in seed 106031 round 97 (run 50916468102) the same push shape on
+// posts.title errored legacy's remove-index while rust's completed. Which job
+// loses is timing, so this probe makes it happen on purpose, once per server:
+// a psql session on that server's database holds one of the attr's indexed
+// triples, the push that drops the index is applied on both servers, the
+// server's remove-index batch blocks on that row while holding others, and the
+// session then asks for the rest. The batch waited first, so its deadlock
+// check fires first and it is the victim.
+//   - rust (fixed/deadlock) must run the batch again by itself and complete
+//     the job, as legacy (no lock held) does;
+//   - legacy (fixed/legacy-deadlock) errors the job and records the deadlock,
+//     which rerunLegacyDeadlockVictims must recognize; its second run must
+//     then come out as rust's only one, leave no indexed triple behind, and
+//     the pulled schemas must agree. If legacy ever starts retrying, this
+//     fails and the PARITY.md row ("indexing-job deadlock victims") is stale.
 const sqlStr = (v) => `'${String(v).replaceAll("'", "''")}'`;
 const dbWithAppName = (url, name) => `${url}${url.includes("?") ? "&" : "?"}application_name=${name}`;
 
@@ -1207,71 +1264,82 @@ async function waitFor(what, fn, ms = 10000) {
   for (;;) {
     const v = fn();
     if (v) return v;
-    if (Date.now() > until) throw new Error(`fixed/deadlock: timed out waiting for ${what}`);
+    if (Date.now() > until) throw new Error(`deadlock probe: timed out waiting for ${what}`);
     await sleep(25);
   }
 }
 
-async function deadlockProbe() {
-  const d = { entities: { dlk: { attrs: { v: attrDef("string", { indexed: true, required: false }) }, links: {} } }, links: {}, rooms: {} };
-  await push("fixed/deadlock/add", "dash", "apply", { schema: d, check_types: true, supports_background_updates: false });
+async function deadlockProbe(server) {
+  const probe = server === "rust" ? "fixed/deadlock" : "fixed/legacy-deadlock";
+  const ns = server === "rust" ? "dlk" : "dlkLegacy";
+  const DB = DBS[server];
+  const d = { entities: { [ns]: { attrs: { v: attrDef("string", { indexed: true, required: false }) }, links: {} } }, links: {}, rooms: {} };
+  await push(`${probe}/add`, "dash", "apply", { schema: d, check_types: true, supports_background_updates: false });
   const ids = [mk(), mk(), mk(), mk(), mk(), mk()];
-  await writeData("fixed/deadlock/data", ids.map((id, i) => ["update", "dlk", id, { v: `v${i}` }]));
+  await writeData(`${probe}/data`, ids.map((id, i) => ["update", ns, id, { v: `v${i}` }]));
   const attrSql = `(SELECT a.id FROM attrs a JOIN idents i ON i.id = a.forward_ident
-                     WHERE a.app_id = ${sqlStr(SERVERS.rust.appId)} AND i.etype = 'dlk' AND i.label = 'v')`;
-  const rowsSql = `FROM triples WHERE app_id = ${sqlStr(SERVERS.rust.appId)} AND attr_id = ${attrSql}`;
-  const total = Number(psqlRows(RUST_DB, `SELECT count(*) ${rowsSql} AND ave`)[0][0]);
-  if (total !== ids.length) throw new Error(`fixed/deadlock: expected ${ids.length} indexed dlk.v triples on rust, found ${total}`);
+                     WHERE a.app_id = ${sqlStr(SERVERS[server].appId)} AND i.etype = '${ns}' AND i.label = 'v')`;
+  const rowsSql = `FROM triples WHERE app_id = ${sqlStr(SERVERS[server].appId)} AND attr_id = ${attrSql}`;
+  const total = Number(psqlRows(DB, `SELECT count(*) ${rowsSql} AND ave`)[0][0]);
+  if (total !== ids.length) throw new Error(`${probe}: expected ${ids.length} indexed ${ns}.v triples on ${server}, found ${total}`);
   // a held row that comes first in the batch's scan order leaves the batch
   // holding nothing; another row is then tried (they cannot both be first)
   const candidates = [ids[ids.length - 1], ids[0], ids[ids.length - 1], ids[0]];
   for (let attempt = 0; attempt < candidates.length; attempt++) {
     if (attempt > 0) {
-      d.entities.dlk.attrs.v = attrDef("string", { indexed: true, required: false });
-      await push(`fixed/deadlock/reindex-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
+      d.entities[ns].attrs.v = attrDef("string", { indexed: true, required: false });
+      await push(`${probe}/reindex-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
     }
-    const appName = `deadlock_probe_${seed}_${attempt}`;
-    const holder = spawn("psql", [dbWithAppName(RUST_DB, appName), "-q", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "pipe"] });
+    const appName = `deadlock_probe_${server}_${seed}_${attempt}`;
+    const holder = spawn("psql", [dbWithAppName(DB, appName), "-q", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "pipe"] });
     let stderr = "";
     holder.stderr.setEncoding("utf8").on("data", (c) => (stderr += c));
     const closed = new Promise((r) => holder.on("close", (code) => r(code)));
     holder.stdin.write(`BEGIN;\nSELECT 1 ${rowsSql} AND entity_id = ${sqlStr(candidates[attempt])} FOR UPDATE;\n`);
     const pid = await waitFor("the holder's row lock", () =>
-      psqlRows(RUST_DB, `SELECT pid FROM pg_stat_activity WHERE application_name = ${sqlStr(appName)} AND state = 'idle in transaction' AND query LIKE '%FOR UPDATE%'`)[0]?.[0],
+      psqlRows(DB, `SELECT pid FROM pg_stat_activity WHERE application_name = ${sqlStr(appName)} AND state = 'idle in transaction' AND query LIKE '%FOR UPDATE%'`)[0]?.[0],
     );
-    d.entities.dlk.attrs.v = attrDef("string", { indexed: false, required: false });
-    const pushed = push(`fixed/deadlock/remove-index-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
+    d.entities[ns].attrs.v = attrDef("string", { indexed: false, required: false });
+    const pushing = push(`${probe}/remove-index-${attempt}`, "dash", "apply", { schema: d, ...PLATFORM_OPTS });
     // awaited below; a divergence must not surface as an unhandled rejection
     // while the holder still waits
-    pushed.catch(() => {});
-    await waitFor("rust's remove-index batch to block on the held row", () =>
-      psqlRows(RUST_DB, `SELECT count(*) FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid)) AND query LIKE '%UPDATE triples SET ave = false%'`)[0][0] === "1",
+    pushing.catch(() => {});
+    await waitFor(`${server}'s remove-index batch to block on the held row`, () =>
+      psqlRows(DB, `SELECT count(*) FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid)) AND query ILIKE '%UPDATE triples SET ave = false%'`)[0][0] === "1",
     );
     // rows neither the holder nor the batch has locked (taken and released
     // again in this one statement)
-    const free = Number(psqlRows(RUST_DB, `SELECT count(*) FROM (SELECT 1 ${rowsSql} AND ave FOR UPDATE SKIP LOCKED) s`)[0][0]);
+    const free = Number(psqlRows(DB, `SELECT count(*) FROM (SELECT 1 ${rowsSql} AND ave FOR UPDATE SKIP LOCKED) s`)[0][0]);
     const heldByBatch = total - 1 - free;
     holder.stdin.end(heldByBatch > 0 ? `SELECT count(*) FROM (SELECT 1 ${rowsSql} FOR UPDATE) s;\nCOMMIT;\n` : "COMMIT;\n");
     const code = await closed;
-    await pushed;
+    const pushed = await pushing;
     if (heldByBatch === 0) {
-      console.log(`fixed/deadlock: attempt ${attempt}: the held row was first in the batch's scan order; no deadlock`);
+      console.log(`${probe}: attempt ${attempt}: the held row was first in the batch's scan order; no deadlock`);
       continue;
     }
     if (code !== 0) {
       // the holder's own deadlock check fired first (it began waiting more
       // than deadlock_timeout after the batch did): the batch was not the victim
-      if (!/deadlock detected/.test(stderr)) throw new Error(`fixed/deadlock: holder session failed: ${stderr.trim()}`);
-      console.log(`fixed/deadlock: attempt ${attempt}: the holder was the deadlock victim; retrying`);
+      if (!/deadlock detected/.test(stderr)) throw new Error(`${probe}: holder session failed: ${stderr.trim()}`);
+      console.log(`${probe}: attempt ${attempt}: the holder was the deadlock victim; retrying`);
       continue;
     }
     // the holder got a row the batch held while the batch still waited on
     // the holder: only a deadlock abort of the batch frees it
-    stats.jobDeadlockVictims = (stats.jobDeadlockVictims ?? 0) + 1;
-    console.log(`fixed/deadlock: rust's remove-index batch was the deadlock victim (holding ${heldByBatch} of ${total} rows); jobs compared`);
+    if (server === "rust") stats.jobDeadlockVictims = (stats.jobDeadlockVictims ?? 0) + 1;
+    else {
+      const lost = (pushed.legacyDeadlockVictims ?? []).map((j) => `${j.attr_name} ${j.job_type}`);
+      if (canon(lost) !== canon([`${ns}.v remove-index`])) throw new Error(`${probe}: legacy's remove-index lost the deadlock, but the recognized victims are ${canon(lost)}`);
+    }
+    // the job really finished: no triple is still marked indexed
+    const indexed = Number(psqlRows(DB, `SELECT count(*) ${rowsSql} AND ave`)[0][0]);
+    if (indexed !== 0) throw new Error(`${probe}: ${indexed} ${ns}.v triples are still indexed on ${server}`);
+    await pullBoth(`${probe}/pull-after`);
+    console.log(`${probe}: ${server}'s remove-index batch was the deadlock victim (holding ${heldByBatch} of ${total} rows); jobs compared`);
     return;
   }
-  throw new Error("fixed/deadlock: no attempt made rust's remove-index batch a deadlock victim");
+  throw new Error(`${probe}: no attempt made ${server}'s remove-index batch a deadlock victim`);
 }
 
 // update-attr renames onto a name that is already live, the way instant-cli
@@ -1338,7 +1406,8 @@ async function fixedSuffix() {
   await renameCollisionProbe();
   await uniqueLinkProbe();
   await uniqueJobOrderProbe();
-  await deadlockProbe();
+  await deadlockProbe("rust");
+  await deadlockProbe("legacy");
   const pulled = await pullBoth("fixed/pull-final");
   const d = pulledToDefs(pulled.schema);
   d.links.postsReviewer = { forward: { on: "posts", has: "few", label: "reviewer" }, reverse: { on: "$users", has: "many", label: "reviewed" } };

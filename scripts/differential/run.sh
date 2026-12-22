@@ -256,6 +256,8 @@ echo "== differential value-edge battery self-test =="
 node value-edges.test.mjs
 echo "== differential auth fuzz plan self-test =="
 node auth-plan.test.mjs
+echo "== differential legacy job deadlock self-test =="
+node job-deadlock.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 
