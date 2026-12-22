@@ -1049,7 +1049,18 @@ rotation doesn't run it twice).
   each: the job walks the triples by `(created_at, entity_id)`, so which value
   it names follows from the data and is compared exactly, with no
   `duplicateChoices` allowance (seed 105832 round 60, scheduled run
-  50374858438). A fixed prefix
+  50374858438). Jobs on one attr run concurrently and lock its rows in
+  different orders, so either server's batch can lose a Postgres deadlock.
+  `fixed/deadlock` makes rust's remove-index lose one (rust must retry and
+  complete), `fixed/legacy-deadlock` makes legacy's lose one: legacy errors
+  the job with `unexpected-error` and doesn't retry. Whenever legacy's own
+  `indexing_jobs.error_detail` says `deadlock-detected`, the layer has legacy
+  run that one job again (`POST /dash/apps/:id/indexing-jobs`) and compares
+  the second run exactly (`legacyDeadlockVictims` / `rerunInPlaceOf` in
+  lib.mjs, pinned by `job-deadlock.test.mjs`; counted as
+  `legacyDeadlockVictims`; seed 106031 round 97, scheduled run 50916468102).
+  Any other `unexpected-error` fails, with legacy's recorded reason in the
+  log. A fixed prefix
   per seed covers a realistic first push (pulled system namespaces plus user
   entities and links), data that breaks every job kind (duplicates under
   `unique`, a missing / null value under `required`, a string under a
@@ -1090,9 +1101,9 @@ rotation doesn't run it twice).
   only planned in random rounds. A seed fails unless it saw an errored job,
   a completed job, a refused plan and an in-order step comparison.
   `node fuzz-schema-push.mjs <app> <app> <token> [seed] [rounds]`; seeds
-  601-603 and 607 at 30 rounds plus 610 and 105832 at 100 per PR
+  601-603 and 607 at 30 rounds plus 610, 105832 and 106031 at 100 per PR
   (`FUZZ_SCHEMAPUSH_SEEDS` / `FUZZ_SCHEMAPUSH_ROUNDS` /
-  `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 13 seeds at 100 nightly, three at a time
+  `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 14 seeds at 100 nightly, three at a time
   (`FUZZ_SCHEMAPUSH_JOBS`); a seed is seconds of work.
 - `fuzz-dash.mjs` — seeded **dashboard / platform route** sequences: the
   routes the self-hosted dashboard and instant-cli call, driven by five

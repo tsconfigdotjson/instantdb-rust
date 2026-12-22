@@ -1101,6 +1101,47 @@ export function legacyInferredTypesLag(legacy, rust) {
   return walk(legacy, rust, null) && lagging;
 }
 
+// Indexing jobs of different serial keys on one attr run at the same time on
+// legacy's 32 workers, and their triple batches lock the attr's rows in
+// different orders (indexing_jobs.clj:642-697, 919-939, 1067-1087), so
+// Postgres can abort one batch as a deadlock victim. Legacy doesn't retry:
+// handle-process's catch-all marks the job errored with `unexpected-error` and
+// stores the exception's message in `indexing_jobs.error_detail`
+// (indexing_jobs.clj:1280-1302), a column no client response carries
+// (job->client-format). Only that recorded message proves the deadlock; a
+// timeout, a crash or any other `unexpected-error` has another one (or none).
+// The job types are those whose batches reach that catch-all; an `index` /
+// `unique` batch has its own catch, which undoes the flag and records no
+// detail, so such a victim is not recognized here and still fails.
+export const LEGACY_DEADLOCK_DETAIL = "[instant-exception] SQL Exception: deadlock-detected";
+const LEGACY_DEADLOCK_JOB_TYPES = ["check-data-type", "remove-data-type", "remove-index", "remove-unique"];
+
+// The jobs of one settled legacy group (client format) that lost a deadlock.
+// details: job id -> error_detail, read from legacy's own database.
+export function legacyDeadlockVictims(jobs, details) {
+  return jobs.filter(
+    (j) =>
+      j.job_status === "errored" &&
+      j.error === "unexpected-error" &&
+      j.job_stage === "update-triples" &&
+      LEGACY_DEADLOCK_JOB_TYPES.includes(j.job_type) &&
+      details[j.id] === LEGACY_DEADLOCK_DETAIL,
+  );
+}
+
+// The job to compare in a victim's place: what legacy's own second run of the
+// same job came to. The id and group are the victim's (a job posted on its own
+// has no group); everything else is the second run's, so an outcome that
+// differs from rust's still fails. Throws when `rerun` is another job.
+export function rerunInPlaceOf(victim, rerun) {
+  for (const k of ["app_id", "attr_id", "attr_name", "job_type", "checked_data_type"]) {
+    if (canon(victim[k] ?? null) !== canon(rerun?.[k] ?? null)) {
+      throw new Error(`legacy's second run of job ${victim.id} is another job: ${k} is ${canon(rerun?.[k] ?? null)}, not ${canon(victim[k] ?? null)}`);
+    }
+  }
+  return { ...rerun, id: victim.id, group_id: victim.group_id };
+}
+
 // An attr's first inferred type reaches a session only through a refresh
 // that reads the catalog after the first write landed. Legacy refreshes every
 // session for the attr insert (schema-changes-require-refreshing-sessions?),
