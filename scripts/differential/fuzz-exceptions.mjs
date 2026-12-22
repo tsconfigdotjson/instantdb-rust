@@ -6,6 +6,52 @@ import { canon } from "./lib.mjs";
 export const stepEntity = (e, idAttrIds) =>
   Array.isArray(e) ? (idAttrIds.has(e[0]) && typeof e[1] === "string" ? e[1] : null) : typeof e === "string" ? e : null;
 
+// What a tx's write steps name, for masking a tx only one server committed:
+//   written         the entity each step writes, where named statically
+//   entities        those plus the target of each link step
+//   deletes         [entity, etype] of each delete step by direct id
+//   unknownLookups  the non-id lookups the harness still has to resolve
+// Null when a step is anything but a triple write, a delete or rule-params,
+// or has no entity at all.
+export function namedByTx(steps, idAttrIds, refAttrIds) {
+  const written = new Set();
+  const entities = new Set();
+  const unknownLookups = [];
+  for (const step of steps) {
+    const [kind, e] = step;
+    if (kind === "rule-params") continue;
+    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
+    // a link step's target (`fuzz.tags -> [tag.label, "green"]`, nightly
+    // seed 130445 tx 273): its reverse link changed too, so the rollback
+    // leaves it different as well. Resolved like an entity-position
+    // lookup; an unresolved one masks nothing.
+    const v = step[3];
+    if (kind !== "delete-entity" && refAttrIds.has(step[2]) && v != null) {
+      const linked = stepEntity(v, idAttrIds);
+      if (linked) entities.add(linked);
+      else if (Array.isArray(v)) unknownLookups.push(v);
+    }
+    const entity = stepEntity(e, idAttrIds);
+    if (entity) {
+      written.add(entity);
+      entities.add(entity);
+    } else if (Array.isArray(e)) {
+      // A non-id lookup step names no entity statically. Seed 31299 mixes
+      // such a step (`profile[lookup('handle', 'h4')]...`) into this shape.
+      // runOn resolves it on each server right before the tx
+      // (`lookupTargets`), and the exception masks the target only when both
+      // servers resolved it to the same scenario-chosen entity: nightly seed
+      // 32446's tx140 deep-merged `profile[lookup('handle', 'h0')].bio`,
+      // legacy rolled it back, Rust committed it, and a page walk at slot
+      // 177 read that bio. An unresolved lookup masks nothing, so every later
+      // read still compares that entity strictly.
+      unknownLookups.push(e);
+    } else return null;
+  }
+  const deletes = steps.filter(([o, e]) => o === "delete-entity" && typeof e === "string").map(([, e, etype]) => [e, etype]);
+  return { written, entities, deletes, unknownLookups };
+}
+
 // The mixed lookup rollback shape (docs/PARITY.md,
 // `lookup-created-entity-deleted-with-other-writes`): an `id`-attr lookup
 // writes an entity the same tx deletes, next to other writes. Legacy refuses
@@ -23,7 +69,9 @@ export function mixedLookupShape(op, idAttrIds, refAttrIds) {
       .map(([, e]) => e[1])
       .filter((v) => typeof v === "string"),
   );
-  const deletes = op.steps.filter(([o, e]) => o === "delete-entity" && typeof e === "string").map(([, e, etype]) => [e, etype]);
+  const named = namedByTx(op.steps, idAttrIds, refAttrIds);
+  if (!named) return null;
+  const { written, deletes, unknownLookups } = named;
   const targets = [...createdByLookup].filter((t) => deletes.some(([e]) => e === t));
   // Exactly one lookup-created id is deleted (the shape seed 32063 caught).
   // Deletes of other entities are writes like any other: legacy's refusal
@@ -32,44 +80,60 @@ export function mixedLookupShape(op, idAttrIds, refAttrIds) {
   // deletes fuzz #27).
   if (targets.length !== 1) return null;
   const target = targets[0];
-  const entities = new Set([target]);
-  let hasUnrelatedWrite = false;
-  const unknownLookups = [];
-  for (const step of op.steps) {
-    const [kind, e] = step;
-    if (kind === "rule-params") continue;
-    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(kind)) return null;
-    // a link step's target (`fuzz.tags -> [tag.label, "green"]`, nightly
-    // seed 130445 tx 273): its reverse link changed too, so the rollback
-    // leaves it different as well. Resolved like an entity-position
-    // lookup; an unresolved one masks nothing.
-    const v = step[3];
-    if (["add-triple", "deep-merge-triple", "retract-triple"].includes(kind) && refAttrIds.has(step[2]) && v != null) {
-      const linked = stepEntity(v, idAttrIds);
-      if (linked) entities.add(linked);
-      else if (Array.isArray(v)) unknownLookups.push(v);
-    }
-    const entity = stepEntity(e, idAttrIds);
-    if (!entity) {
-      // A non-id lookup step names no entity statically. Seed 31299 mixes
-      // such a step (`profile[lookup('handle', 'h4')]...`) into this shape.
-      // runOn resolves it on each server right before the tx
-      // (`lookupTargets`), and the exception masks the target only when both
-      // servers resolved it to the same scenario-chosen entity: nightly seed
-      // 32446's tx140 deep-merged `profile[lookup('handle', 'h0')].bio`,
-      // legacy rolled it back, Rust committed it, and a page walk at slot
-      // 177 read that bio. An unresolved lookup masks nothing, so every later
-      // read still compares that entity strictly.
-      if (Array.isArray(e)) {
-        unknownLookups.push(e);
-        continue;
-      }
-      return null;
-    }
-    entities.add(entity);
-    if (entity !== target) hasUnrelatedWrite = true;
-  }
+  const entities = new Set([target, ...named.entities]);
+  const hasUnrelatedWrite = [...written].some((entity) => entity !== target);
   return hasUnrelatedWrite || unknownLookups.length ? { target, entities: [...entities], deletes, unknownLookups } : null;
+}
+
+// The unique values a tx claims that this server still holds for another
+// entity only because it committed a tx legacy rolled back (the mixed lookup
+// rollback above). Nightly seed 134286: tx 187 links #23.profile to #37 next
+// to an id-lookup write of profile #39 it also deletes; legacy refuses it,
+// this server commits it. Tx 249 then links #26.profile to #37: free on
+// legacy, held by #23 here, so this server is right to answer
+// record-not-unique.
+//
+// One entry per claim, { holder, claimant, attr, value, slot }, where `slot`
+// is the rolled-back tx whose write still stands on this server:
+//   - the claim is an add-triple of a plain value on a unique attr, of an
+//     entity named statically;
+//   - a rolled-back tx (`rolledBack`: slots) wrote that same attr and value
+//     on another entity, the holder, and no other step of it touched that;
+//   - no tx this server committed since (`committed(slot)`), nor the claiming
+//     tx itself, touched it either: a write or retract of the attr on the
+//     holder, a delete of the holder or of the link's target, a change of the
+//     attr, or a lookup step that may have done one of these.
+// So a value this server should have let go of again is no such claim.
+export function rolledBackClaims(script, slot, { uniqueAttrIds, idAttrIds, rolledBack, committed }) {
+  const op = script[slot];
+  if (op?.kind !== "tx") return [];
+  const claims = [];
+  for (const [kind, e, attr, value] of op.steps) {
+    const claimant = stepEntity(e, idAttrIds);
+    if (kind !== "add-triple" || !claimant || !uniqueAttrIds.has(attr) || value === null || typeof value === "object") continue;
+    for (const s of rolledBack) {
+      if (s >= slot) continue;
+      for (const [k, h, a, v] of script[s].steps) {
+        const holder = stepEntity(h, idAttrIds);
+        if (k !== "add-triple" || a !== attr || v !== value || !holder || holder === claimant) continue;
+        const touches = ([step, x, y]) => {
+          if (step === "rule-params") return false;
+          const entity = stepEntity(x, idAttrIds);
+          if (step === "delete-entity") return !entity || entity === holder || entity === value;
+          if (["add-triple", "deep-merge-triple", "retract-triple"].includes(step)) return y === attr && (!entity || entity === holder);
+          // attr steps: the id itself, or an attr object with it
+          return x === attr || x?.id === attr;
+        };
+        if (script[s].steps.filter(touches).length !== 1) continue;
+        let stands = true;
+        for (let i = s + 1; i <= slot && stands; i++) {
+          if (script[i].kind === "tx" && (i === slot || committed(i)) && script[i].steps.some(touches)) stands = false;
+        }
+        if (stands) claims.push({ holder, claimant, attr, value, slot: s });
+      }
+    }
+  }
+  return claims;
 }
 
 // The rows a page holds only because legacy rolled a mixed lookup tx back (or
