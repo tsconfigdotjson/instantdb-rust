@@ -11,6 +11,7 @@ mod rate_limit;
 mod routes;
 mod s3;
 mod scheduler;
+mod server_triggers;
 mod service;
 mod ssrf;
 mod state;
@@ -126,6 +127,9 @@ async fn main() -> anyhow::Result<()> {
             storage::ensure_blob_table(&pool)
                 .await
                 .map_err(|e| anyhow::anyhow!("blob table bootstrap failed: {e}"))?;
+            webhooks::ensure_tables(&pool)
+                .await
+                .map_err(|e| anyhow::anyhow!("webhook tables bootstrap failed: {e}"))?;
             if cfg.secret.is_empty() {
                 cfg.secret = service::load_or_generate_secret(&pool)
                     .await
@@ -152,9 +156,6 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState::new(cfg.clone(), pool);
 
-    webhooks::ensure_tables(&state.pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("webhook tables: {e}"))?;
     let webhook_key = webhooks::load_or_generate_key(&state.pool)
         .await
         .map_err(|e| anyhow::anyhow!("webhook signing key: {e}"))?;
