@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::server_triggers::TriggerSet;
 use crate::state::AppState;
 
 pub struct AppRow {
@@ -767,6 +768,118 @@ pub async fn load_or_generate_secret(pool: &sqlx::PgPool) -> Result<String> {
     Ok(row.get::<String, _>("value"))
 }
 
+/// Feeds `rust_tx_changes`. Statement-level triggers with transition tables:
+/// one plpgsql call and one INSERT ... SELECT per statement instead of per
+/// row. Postgres needs a trigger per event to name the transition tables.
+const CAPTURE_TRIGGERS: TriggerSet = TriggerSet {
+    table: "triples",
+    function: r#"
+CREATE OR REPLACE FUNCTION rust_capture_triple_change() RETURNS trigger AS $fn$
+DECLARE txid_setting text;
+BEGIN
+  txid_setting := current_setting('instant.rust_tx_id', true);
+  IF txid_setting IS NULL OR txid_setting = '' THEN
+    RETURN NULL;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
+    SELECT txid_setting::bigint, n.app_id, n.entity_id, n.attr_id, n.value, n.created_at, 'added'
+    FROM new_rows n;
+  ELSIF TG_OP = 'DELETE' THEN
+    INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
+    SELECT txid_setting::bigint, o.app_id, o.entity_id, o.attr_id, o.value, o.created_at, 'removed'
+    FROM old_rows o;
+  ELSIF TG_OP = 'UPDATE' THEN
+    -- values only change on cardinality-one rows (unique per e/a), which
+    -- is how old and new rows pair up; flag-only updates log nothing.
+    -- Legacy's WAL :update is one record (old identity, new columns);
+    -- here it is a removed + added pair, and readers replay it by
+    -- seq. Two statements, not one UNION ALL, so every removed row
+    -- gets a lower seq than its added row by construction (issue #129).
+    -- Values compare as text: jsonb equality ignores a number's scale
+    -- (5.0 = 5), but clients read another token, so subscriptions
+    -- must refresh (core fuzz seed 131581).
+    INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
+    SELECT txid_setting::bigint, o.app_id, o.entity_id, o.attr_id, o.value, o.created_at, 'removed'
+    FROM old_rows o
+    JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
+    WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
+    INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
+    SELECT txid_setting::bigint, n.app_id, n.entity_id, n.attr_id, n.value, n.created_at, 'added'
+    FROM old_rows o
+    JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
+    WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
+  END IF;
+  RETURN NULL;
+END $fn$ LANGUAGE plpgsql
+"#,
+    triggers: &[
+        (
+            "rust_capture_ins",
+            "AFTER INSERT ON triples REFERENCING NEW TABLE AS new_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION rust_capture_triple_change()",
+        ),
+        (
+            "rust_capture_upd",
+            "AFTER UPDATE ON triples REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION rust_capture_triple_change()",
+        ),
+        (
+            "rust_capture_del",
+            "AFTER DELETE ON triples REFERENCING OLD TABLE AS old_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION rust_capture_triple_change()",
+        ),
+    ],
+    // the row-level trigger before #11
+    retired: &["rust_capture_trigger"],
+};
+
+/// rules edits (dashboard route, CLI push, psql) invalidate every node's
+/// add-query result cache for the app: cached results embed the rules' view
+/// filtering (legacy evicts its rule cache off the WAL feed).
+const RULES_TRIGGERS: TriggerSet = TriggerSet {
+    table: "rules",
+    function: r#"
+CREATE OR REPLACE FUNCTION rust_notify_rules_changed() RETURNS trigger AS $fn$
+BEGIN
+  PERFORM pg_notify('instant_rules',
+                    json_build_object('app_id', coalesce(NEW.app_id, OLD.app_id))::text);
+  RETURN NULL;
+END $fn$ LANGUAGE plpgsql
+"#,
+    triggers: &[(
+        "rust_rules_trigger",
+        "AFTER INSERT OR DELETE OR UPDATE ON rules \
+         FOR EACH ROW EXECUTE FUNCTION rust_notify_rules_changed()",
+    )],
+    retired: &[],
+};
+
+/// apps.status flips push `app-status-changed` to every session of the app
+/// (legacy: cache_evict.clj notify-app-status-changed off the WAL feed). A row
+/// trigger catches direct SQL edits (dashboard, psql) like the WAL did.
+const APP_STATUS_TRIGGERS: TriggerSet = TriggerSet {
+    table: "apps",
+    function: r#"
+CREATE OR REPLACE FUNCTION rust_notify_app_status() RETURNS trigger AS $fn$
+BEGIN
+  PERFORM pg_notify('instant_app_status',
+                    json_build_object('app_id', NEW.id, 'status', NEW.status)::text);
+  RETURN NULL;
+END $fn$ LANGUAGE plpgsql
+"#,
+    triggers: &[(
+        "rust_app_status_trigger",
+        "AFTER UPDATE OF status ON apps \
+         FOR EACH ROW WHEN (old.status IS DISTINCT FROM new.status) \
+         EXECUTE FUNCTION rust_notify_app_status()",
+    )],
+    retired: &[],
+};
+
+/// The server's own tables and triggers. Runs on every boot, under the
+/// bootstrap advisory lock, while other nodes serve: once the database is up
+/// to date nothing here takes a lock that waits for (and so holds up) writers.
 pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
     sqlx::query(
         r#"
@@ -825,67 +938,39 @@ pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
     // the order the trigger statements ran in. Tables created before the
     // column existed get it here: adding an identity column rewrites the
     // table once (it only holds the last hour of changes) and numbers the
-    // existing rows; after that this is a no-op. Runs under the bootstrap
-    // advisory lock like the rest of this function.
-    sqlx::query(
-        "ALTER TABLE rust_tx_changes
-           ADD COLUMN IF NOT EXISTS seq bigint GENERATED ALWAYS AS IDENTITY",
+    // existing rows. Both this and the index are looked up first because
+    // `IF NOT EXISTS` locks the table before it finds nothing to do, and every
+    // open transact has written to it.
+    let (has_seq, has_index): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute
+                         WHERE attrelid = 'rust_tx_changes'::regclass
+                           AND attname = 'seq' AND NOT attisdropped),
+                EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                         WHERE i.indrelid = 'rust_tx_changes'::regclass
+                           AND c.relname = 'rust_tx_changes_app_tx_idx')",
     )
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .map_err(InstantError::from)?;
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS rust_tx_changes_app_tx_idx
-         ON rust_tx_changes (app_id, tx_id)",
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
-    sqlx::query(
-        r#"
-        CREATE OR REPLACE FUNCTION rust_capture_triple_change() RETURNS trigger AS $fn$
-        DECLARE txid_setting text;
-        BEGIN
-          txid_setting := current_setting('instant.rust_tx_id', true);
-          IF txid_setting IS NULL OR txid_setting = '' THEN
-            RETURN NULL;
-          END IF;
-          IF TG_OP = 'INSERT' THEN
-            INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
-            SELECT txid_setting::bigint, n.app_id, n.entity_id, n.attr_id, n.value, n.created_at, 'added'
-            FROM new_rows n;
-          ELSIF TG_OP = 'DELETE' THEN
-            INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
-            SELECT txid_setting::bigint, o.app_id, o.entity_id, o.attr_id, o.value, o.created_at, 'removed'
-            FROM old_rows o;
-          ELSIF TG_OP = 'UPDATE' THEN
-            -- values only change on cardinality-one rows (unique per e/a), which
-            -- is how old and new rows pair up; flag-only updates log nothing.
-            -- Legacy's WAL :update is one record (old identity, new columns);
-            -- here it is a removed + added pair, and readers replay it by
-            -- seq. Two statements, not one UNION ALL, so every removed row
-            -- gets a lower seq than its added row by construction (issue #129).
-            -- Values compare as text: jsonb equality ignores a number's scale
-            -- (5.0 = 5), but clients read another token, so subscriptions
-            -- must refresh (core fuzz seed 131581).
-            INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
-            SELECT txid_setting::bigint, o.app_id, o.entity_id, o.attr_id, o.value, o.created_at, 'removed'
-            FROM old_rows o
-            JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
-            WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
-            INSERT INTO rust_tx_changes (tx_id, app_id, entity_id, attr_id, value, created_at, action)
-            SELECT txid_setting::bigint, n.app_id, n.entity_id, n.attr_id, n.value, n.created_at, 'added'
-            FROM old_rows o
-            JOIN new_rows n ON n.app_id = o.app_id AND n.entity_id = o.entity_id AND n.attr_id = o.attr_id
-            WHERE n.ea AND n.value::text IS DISTINCT FROM o.value::text;
-          END IF;
-          RETURN NULL;
-        END $fn$ LANGUAGE plpgsql
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
+    if !has_seq {
+        sqlx::query(
+            "ALTER TABLE rust_tx_changes
+               ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY",
+        )
+        .execute(pool)
+        .await
+        .map_err(InstantError::from)?;
+    }
+    if !has_index {
+        sqlx::query(
+            "CREATE INDEX rust_tx_changes_app_tx_idx
+             ON rust_tx_changes (app_id, tx_id)",
+        )
+        .execute(pool)
+        .await
+        .map_err(InstantError::from)?;
+    }
+    CAPTURE_TRIGGERS.ensure(pool).await?;
     // `rateLimit.<name>.limit(key)` bucket state (instant_core::perms): one row
     // per bandwidth of a bucket, shared by every node (legacy: bucket4j in
     // Hazelcast backed by rate_limit_keys)
@@ -901,90 +986,8 @@ pub async fn ensure_server_tables(pool: &sqlx::PgPool) -> Result<()> {
     .execute(pool)
     .await
     .map_err(InstantError::from)?;
-    // rules edits (dashboard route, CLI push, psql) invalidate every node's
-    // add-query result cache for the app: cached results embed the rules'
-    // view filtering (legacy evicts its rule cache off the WAL feed).
-    sqlx::query(
-        r#"
-        CREATE OR REPLACE FUNCTION rust_notify_rules_changed() RETURNS trigger AS $fn$
-        BEGIN
-          PERFORM pg_notify('instant_rules',
-                            json_build_object('app_id', coalesce(NEW.app_id, OLD.app_id))::text);
-          RETURN NULL;
-        END $fn$ LANGUAGE plpgsql
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
-    sqlx::query("DROP TRIGGER IF EXISTS rust_rules_trigger ON rules")
-        .execute(pool)
-        .await
-        .map_err(InstantError::from)?;
-    sqlx::query(
-        "CREATE TRIGGER rust_rules_trigger AFTER INSERT OR UPDATE OR DELETE ON rules
-         FOR EACH ROW EXECUTE FUNCTION rust_notify_rules_changed()",
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
-    // apps.status flips push `app-status-changed` to every session of the app
-    // (legacy: cache_evict.clj notify-app-status-changed off the WAL feed).
-    // A row trigger catches direct SQL edits (dashboard, psql) like the WAL did.
-    sqlx::query(
-        r#"
-        CREATE OR REPLACE FUNCTION rust_notify_app_status() RETURNS trigger AS $fn$
-        BEGIN
-          PERFORM pg_notify('instant_app_status',
-                            json_build_object('app_id', NEW.id, 'status', NEW.status)::text);
-          RETURN NULL;
-        END $fn$ LANGUAGE plpgsql
-        "#,
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
-    sqlx::query("DROP TRIGGER IF EXISTS rust_app_status_trigger ON apps")
-        .execute(pool)
-        .await
-        .map_err(InstantError::from)?;
-    sqlx::query(
-        "CREATE TRIGGER rust_app_status_trigger AFTER UPDATE OF status ON apps
-         FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status)
-         EXECUTE FUNCTION rust_notify_app_status()",
-    )
-    .execute(pool)
-    .await
-    .map_err(InstantError::from)?;
-    sqlx::query("DROP TRIGGER IF EXISTS rust_capture_trigger ON triples")
-        .execute(pool)
-        .await
-        .map_err(InstantError::from)?;
-    // Statement-level triggers with transition tables: one plpgsql call and
-    // one INSERT ... SELECT per statement instead of per row. Postgres needs
-    // a trigger per event to name the transition tables.
-    for (name, event, tables) in [
-        ("rust_capture_ins", "INSERT", "NEW TABLE AS new_rows"),
-        (
-            "rust_capture_upd",
-            "UPDATE",
-            "OLD TABLE AS old_rows NEW TABLE AS new_rows",
-        ),
-        ("rust_capture_del", "DELETE", "OLD TABLE AS old_rows"),
-    ] {
-        sqlx::query(&format!("DROP TRIGGER IF EXISTS {name} ON triples"))
-            .execute(pool)
-            .await
-            .map_err(InstantError::from)?;
-        sqlx::query(&format!(
-            "CREATE TRIGGER {name} AFTER {event} ON triples
-             REFERENCING {tables}
-             FOR EACH STATEMENT EXECUTE FUNCTION rust_capture_triple_change()"
-        ))
-        .execute(pool)
-        .await
-        .map_err(InstantError::from)?;
-    }
+    RULES_TRIGGERS.ensure(pool).await?;
+    APP_STATUS_TRIGGERS.ensure(pool).await?;
     Ok(())
 }
 

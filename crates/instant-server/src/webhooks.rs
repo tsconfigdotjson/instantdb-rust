@@ -31,6 +31,7 @@ use serde_json::{json, Map, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::server_triggers::TriggerSet;
 use crate::service;
 use crate::state::AppState;
 
@@ -969,30 +970,30 @@ pub async fn requeue(
 // ---------------------------------------------------------------------------
 // event production (the transaction-path stand-in for legacy's WAL matching)
 
-pub async fn ensure_tables(pool: &sqlx::PgPool) -> Result<()> {
-    // every node caches an app's active webhooks (active_webhooks); a row
-    // trigger evicts them all on any change, including psql edits
-    sqlx::query(
-        r#"
-        CREATE OR REPLACE FUNCTION rust_notify_webhooks_changed() RETURNS trigger AS $fn$
-        BEGIN
-          PERFORM pg_notify('instant_webhooks',
-                            json_build_object('app_id', coalesce(NEW.app_id, OLD.app_id))::text);
-          RETURN NULL;
-        END $fn$ LANGUAGE plpgsql
-        "#,
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query("DROP TRIGGER IF EXISTS rust_webhooks_changed_trigger ON webhooks")
-        .execute(pool)
-        .await?;
-    sqlx::query(
-        "CREATE TRIGGER rust_webhooks_changed_trigger AFTER INSERT OR UPDATE OR DELETE ON webhooks
+/// Every node caches an app's active webhooks ([`active_webhooks`]); a row
+/// trigger evicts them all on any change, including psql edits.
+const WEBHOOKS_TRIGGERS: TriggerSet = TriggerSet {
+    table: "webhooks",
+    function: r#"
+CREATE OR REPLACE FUNCTION rust_notify_webhooks_changed() RETURNS trigger AS $fn$
+BEGIN
+  PERFORM pg_notify('instant_webhooks',
+                    json_build_object('app_id', coalesce(NEW.app_id, OLD.app_id))::text);
+  RETURN NULL;
+END $fn$ LANGUAGE plpgsql
+"#,
+    triggers: &[(
+        "rust_webhooks_changed_trigger",
+        "AFTER INSERT OR DELETE OR UPDATE ON webhooks \
          FOR EACH ROW EXECUTE FUNCTION rust_notify_webhooks_changed()",
-    )
-    .execute(pool)
-    .await?;
+    )],
+    retired: &[],
+};
+
+/// Bootstrap of the webhook pipeline's table and trigger, under the bootstrap
+/// advisory lock like `service::ensure_server_tables`.
+pub async fn ensure_tables(pool: &sqlx::PgPool) -> Result<()> {
+    WEBHOOKS_TRIGGERS.ensure(pool).await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS rust_webhook_history (
            app_id uuid NOT NULL,
