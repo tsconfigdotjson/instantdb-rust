@@ -147,6 +147,10 @@ the site, if you serve it from Caddy) to the box yourself and run
 `deploy.sh` with the sha you want. The dashboard is never built on the host,
 since a Next.js build needs more memory than a small box can spare.
 
+A `vX.Y.Z` tag also publishes the server image (not the dashboard) as
+`:X.Y.Z` for `linux/amd64` and `linux/arm64`, from
+`.github/workflows/docker-release.yml`.
+
 If your GHCR packages are private, the host needs a token with
 `read:packages` to pull:
 

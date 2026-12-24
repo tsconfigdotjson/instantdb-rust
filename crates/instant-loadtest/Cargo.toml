@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Load-test harness for the sync layer (issue #11): N ws clients x M queries, W writers"
+publish = false
 
 [lints]
 workspace = true

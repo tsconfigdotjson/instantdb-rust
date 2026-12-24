@@ -1,22 +1,23 @@
-# Installing the prebuilt binary
+# Installing
 
-The self-hosted server ships as one binary, `instant-server` (the
-`crates/instant-server` package). It is the only file you need besides a
-Postgres 16–18 database: the database migrations are compiled in.
+There are two ways to run instantdb-rust:
 
-> **0.1.0 is upcoming.** Nothing has been tagged yet, so every
-> `releases/download/...` and `releases/latest/...` link here will 404 until
-> v0.1.0 is published.
+- [**Run it yourself**](#run-it-yourself): a prebuilt binary (recommended) or
+  a Docker image, plus a Postgres 16–18 database you provide.
+- [**Cloudflare (experimental)**](#cloudflare-experimental): upcoming, not
+  available in 0.1.0.
 
-This page covers the self-host binary. A Cloudflare Durable Objects
-deployment is planned as the main hosted path; it is separate work that
-comes after 0.1.0 and is not covered here.
+## Run it yourself
 
-## Release assets
+The server ships as one binary, `instant-server` (the
+`crates/instant-server` package). It is the only file you need besides
+Postgres: the database migrations are compiled in.
+
+### Prebuilt binaries (recommended)
 
 Every `vX.Y.Z` release on
 [GitHub Releases](https://github.com/tsconfigdotjson/instantdb-rust/releases)
-has:
+has:[^binstall]
 
 | asset | |
 |---|---|
@@ -27,17 +28,21 @@ has:
 | `instant-server-x86_64-pc-windows-msvc.zip` | Windows x86_64 |
 | `<asset>.sha256` | the SHA-256 of each archive, in `sha256sum` format |
 | `sha256.sum` | every archive's SHA-256 in one file |
-| `instant-server-installer.sh` / `.ps1` | optional installer scripts (below) |
-| `source.tar.gz` | the source at the tag |
+| `instant-server-installer.sh` / `.ps1` | installer scripts (below) |
 
 Each archive holds `instant-server` (`instant-server.exe` on Windows),
-`README.md`, `LICENSE` (MIT), `NOTICE`, and `LICENSE-APACHE-2.0.md` (the
-licence of the upstream InstantDB migrations embedded in the binary).
+`README.md`, `CHANGELOG.md`, `LICENSE` (MIT), `NOTICE`, and
+`LICENSE-APACHE-2.0.md` (the licence of the upstream InstantDB migrations
+embedded in the binary).
 
-## Download and verify (recommended)
+Either download and verify an archive yourself, or use an
+[installer script](#installer-scripts). **On Windows, prefer the manual
+steps:** the PowerShell installer does not verify checksums.
+
+#### Download and verify
 
 Download the archive and its checksum, check the checksum, and optionally
-check the build provenance, before running anything.
+check the [build provenance](#build-provenance), before running anything.
 
 Linux / macOS:
 
@@ -53,7 +58,8 @@ sudo install "instant-server-$TARGET/instant-server" /usr/local/bin/
 instant-server --version
 ```
 
-Windows (PowerShell):
+Windows (PowerShell), including the SHA-256 check that the PowerShell
+installer below skips:
 
 ```powershell
 $Version = "v0.1.0"
@@ -70,7 +76,34 @@ Expand-Archive $Asset -DestinationPath instant-server
 (`-ne` compares case-insensitively, so the lower-case hash in the `.sha256`
 file matches `Get-FileHash`'s upper-case one.)
 
-### Build provenance
+#### Installer scripts
+
+Each release also has installers that detect your platform, download that
+release's archive and put `instant-server` in `$CARGO_HOME/bin`
+(`~/.cargo/bin`).
+
+Linux / macOS (the script carries the archives' SHA-256 values and checks the
+download against them):
+
+```bash
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.sh | sh
+```
+
+Windows:
+
+> **Warning:** the PowerShell installer does not check the archive's SHA-256.
+> To verify what you install, use the Windows steps under
+> [Download and verify](#download-and-verify) instead.
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.ps1 | iex"
+```
+
+Piping to a shell means trusting the script without reading it. To avoid
+that, download the script, `gh attestation verify` it, read it, then run it.
+Swap `latest/download` for `download/vX.Y.Z` to pin a version.
+
+#### Build provenance
 
 A checksum shows the download wasn't corrupted, but it comes from the same
 place as the file. The release workflow also records a signed
@@ -86,7 +119,7 @@ gh attestation verify instant-server-x86_64-unknown-linux-musl.tar.xz --repo tsc
 This works on the downloaded file under any name, on any OS. It fails for a
 file the release workflow didn't build.
 
-### Platform notes
+#### Platform notes
 
 - **macOS.** The binaries are not notarized. A file downloaded with `curl`
   runs as-is. If a browser download is blocked by Gatekeeper, clear the
@@ -97,40 +130,31 @@ file the release workflow didn't build.
 - **Linux.** The musl builds are fully static. Allocation still goes through
   mimalloc, as in the glibc and Docker builds.
 
-## Optional: installer scripts
+### Docker image
 
-For convenience, each release also has installers that detect your platform,
-download that release's archive and put `instant-server` in
-`$CARGO_HOME/bin` (`~/.cargo/bin`). The shell installer carries the archives'
-SHA-256 values and checks the download against them; the PowerShell installer
-does not check checksums, so on Windows prefer the manual steps above.
+Each release is also published as a versioned image for `linux/amd64` and
+`linux/arm64`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.sh | sh
+IMAGE=ghcr.io/tsconfigdotjson/instantdb-rust-server:0.1.0
+export DATABASE_URL=postgres://instant:<password>@db-host:5432/instant
+docker run --rm -e DATABASE_URL "$IMAGE" instant-server migrate
+docker run -d --name instant-server -p 8888:8888 \
+  -e DATABASE_URL -e BASE_URL=http://localhost:8888 "$IMAGE"
 ```
 
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/tsconfigdotjson/instantdb-rust/releases/latest/download/instant-server-installer.ps1 | iex"
-```
+`db-host` must be reachable from inside the container, where `localhost` is
+the container itself. Pin a version: `:latest` and the `:<commit sha>` tags
+are builds of `main`, not releases.
 
-Piping to a shell means trusting the script without reading it. To avoid
-that, download the script, `gh attestation verify` it, read it, then run it.
-Swap `latest/download` for `download/vX.Y.Z` to pin a version.
+[docs/DEPLOY.md](DEPLOY.md) covers production setups, including a full Docker
+Compose stack.
 
-## Optional: cargo binstall
+## Cloudflare (experimental)
 
-The `instant-server` package carries
-[`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) metadata
-that points at the release archives, so this fetches the prebuilt binary
-instead of compiling:
-
-```bash
-cargo binstall --git https://github.com/tsconfigdotjson/instantdb-rust instant-server
-```
-
-The crate is not on crates.io, so `--git` is needed. Plain
-`cargo binstall instant-server`, crates.io publishing and a Homebrew tap are
-possible follow-ups, not part of 0.1.0.
+A Cloudflare Durable Objects deployment is planned for 0.1.1. It is
+experimental and upcoming: 0.1.0 doesn't include it, and there is nothing to
+install yet. To run instantdb-rust today, [run it yourself](#run-it-yourself).
 
 ## Database migrations
 
@@ -161,32 +185,41 @@ DATABASE_URL=postgres://instant:<password>@db-host:5432/instant instant-server m
 
 ## Upgrading
 
-Download the new release as above, replace the binary, run
-`instant-server migrate`, then restart. Nodes coordinate only through
+Download the new release as above and replace the binary (or change the image
+tag), run `instant-server migrate`, then restart. Nodes coordinate only through
 Postgres, so you can roll them one at a time.
 
 ## Cutting a release (maintainers)
 
 Releases are built by [dist](https://axodotdev.github.io/cargo-dist/)
-(`dist-workspace.toml`, `.github/workflows/release.yml`):
+(`dist-workspace.toml`, `.github/workflows/release.yml`), and the versioned
+Docker image by `.github/workflows/docker-release.yml`:
 
 1. Make sure the workspace version in `Cargo.toml` is the version you are
-   releasing (`dist plan` prints what a tag would announce).
+   releasing (`dist plan` prints what a tag would announce), and that
+   `CHANGELOG.md` has a section for it: that section becomes the release notes.
 2. Push a tag `vX.Y.Z` that matches it on a green `main` commit:
    `git tag v0.1.0 && git push origin v0.1.0`.
 3. The Release workflow builds the five targets on GitHub-hosted runners
    (native arm64 Linux, Intel and Apple Silicon macOS, Windows), attests the
    artifacts, and creates the GitHub Release with them. A tag with a
    pre-release suffix (`v0.2.0-rc.1`) makes a pre-release.
+4. The same tag builds the server image natively on amd64 and arm64 runners
+   and pushes both as `ghcr.io/tsconfigdotjson/instantdb-rust-server:X.Y.Z`.
 
-On pull requests the same workflow runs `dist plan` and the full build
+On pull requests the Release workflow runs `dist plan` and the full build
 (`pr-run-mode = "upload"`, artifacts kept on the run) without attesting or
 publishing anything, so CI proves every target still builds.
 
-The workflow uses only the built-in `GITHUB_TOKEN`: `contents: write` to
-create the release, and `id-token: write` + `attestations: write` (in the
-publishing job only) for the attestations. No secrets need to be added.
+The workflows use only the built-in `GITHUB_TOKEN`: `contents: write` to
+create the release, `packages: write` to push the image, and
+`id-token: write` + `attestations: write` (in the release's publishing job
+only) for the attestations. No secrets need to be added.
 
 To change the config, edit `dist-workspace.toml` and run `dist generate`
 (dist 0.34.0) rather than editing `release.yml` by hand. The plan job fails
 if the workflow and the config disagree.
+
+[^binstall]: With [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall),
+    `cargo binstall --git https://github.com/tsconfigdotjson/instantdb-rust instant-server`
+    fetches the same prebuilt archive. The `--git` is required.

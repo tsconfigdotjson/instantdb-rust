@@ -47,11 +47,6 @@ The server is one self-contained binary, `instant-server`, plus a Postgres
 16–18 database you provide. Prebuilt binaries are published on
 [GitHub Releases](https://github.com/tsconfigdotjson/instantdb-rust/releases).
 
-> **0.1.0 is upcoming.** No version has been tagged yet, so the release
-> download links below (including `releases/latest`) will 404 until v0.1.0
-> is published. Until then use [Docker](#other-ways-to-run-it) or build
-> from source.
-
 ### 1. Download, verify, install
 
 Pick the archive for your platform:
@@ -149,7 +144,7 @@ Create an app (prints its id and an admin token):
 
 ```bash
 psql "$DATABASE_URL" -tA <<'SQL'
-WITH u AS (INSERT INTO instant_users (id, email) VALUES (gen_random_uuid(), 'owner@example.com') RETURNING id),
+WITH u AS (INSERT INTO instant_users (id, email) VALUES (gen_random_uuid(), 'dev-' || gen_random_uuid() || '@example.com') RETURNING id),
      a AS (INSERT INTO apps (id, creator_id, title) SELECT gen_random_uuid(), id, 'my app' FROM u RETURNING id),
      t AS (INSERT INTO app_admin_tokens (app_id, token) SELECT id, gen_random_uuid() FROM a RETURNING app_id, token)
 SELECT 'app_id=' || app_id || E'\nadmin_token=' || token FROM t;
