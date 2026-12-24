@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Self-hosted, wire-compatible InstantDB sync server on Postgres"
+publish = false
 
 [lints]
 workspace = true
@@ -47,6 +48,11 @@ mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 tokio-tungstenite = "0.24"
+
+# The one package the release workflow ships. dist skips `publish = false`
+# packages unless they opt in.
+[package.metadata.dist]
+dist = true
 
 # `cargo binstall --git https://github.com/tsconfigdotjson/instantdb-rust instant-server`
 # fetches the prebuilt archive the dist release workflow uploads (once a

@@ -22,6 +22,9 @@ precise-builds = true
 pr-run-mode = "upload"
 # Checksums: a .sha256 next to every archive plus one combined sha256.sum
 checksum = "sha256"
+# No source.tar.gz: it would be ~103 MB of mostly LEGACY/, and GitHub already
+# offers source archives for every tag.
+source-tarball = false
 # GitHub artifact attestations (build provenance) for the release artifacts
 github-attestations = true
 # Attest in the publishing (host) job only: PR builds are not attested, and
