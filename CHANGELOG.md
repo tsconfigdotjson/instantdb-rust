@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+For 0.1.1.
+
+### Cloudflare Workers (experimental)
+
+- **Deploy to Cloudflare button.** The new
+  [`deploy/cloudflare`](https://github.com/tsconfigdotjson/instantdb-rust/tree/main/deploy/cloudflare)
+  template deploys the server to your own account, with your Postgres behind
+  Hyperdrive. Query caching has to be turned off on the Hyperdrive config by
+  hand; see
+  [docs/CLOUDFLARE.md](https://github.com/tsconfigdotjson/instantdb-rust/blob/main/docs/CLOUDFLARE.md#why-hyperdrive-caching-must-be-off).
+- **Prebuilt Worker.** Releases have a new asset, `instant-worker-wasm.tar.gz`
+  with its `.sha256`, so deploying needs no Rust or Emscripten toolchain.
+- **Migrations on first boot.** With `INSTANT_AUTO_MIGRATE=true` (set in the
+  template, off otherwise) the Worker applies the missing database migrations
+  when it boots. The native server is unchanged: run `instant-server migrate`.
+- The docs now cover using the server from another Worker, on a subdomain or
+  through a Service Binding.
+
 ## 0.1.0
 
 The first release of instantdb-rust: a self-hosted, wire-compatible

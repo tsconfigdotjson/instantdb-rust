@@ -299,6 +299,7 @@ pub async fn run_pooled(pool: &PgPool) -> anyhow::Result<usize> {
             Err(e) => anyhow::bail!("{} failed: {e}", m.file),
         }
     }
+    tracing::info!("applied {count} database migrations");
     Ok(count)
 }
 

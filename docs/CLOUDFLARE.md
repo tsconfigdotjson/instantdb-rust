@@ -9,6 +9,11 @@ the protocol suites passed there after the fixes described under
 preview toolchain. The native server is unchanged by default; this is a
 second way to run the same code.
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/tsconfigdotjson/instantdb-rust/tree/main/deploy/cloudflare)
+
+To deploy it, see [Deploying](#deploying). The rest of this page is how it
+works, what was measured, and the limits.
+
 ## The shape
 
 ```
@@ -85,9 +90,9 @@ these were fixed:
   - `ping()` on release sends no bare `Sync`, which Hyperdrive leaves
     unanswered after a rolled-back transaction. Each one leaked a pooled
     connection.
-- **Turn Hyperdrive's query caching off**
-  (`wrangler hyperdrive update <id> --caching-disabled`). With caching on, a
-  read straight after a write returns the old result.
+- **Hyperdrive's query caching has to be off.** With caching on, a read
+  straight after a write returns the old result. See
+  [Why Hyperdrive caching must be off](#why-hyperdrive-caching-must-be-off).
 - **`INSTANT_HANDLE_RECEIVE_TIMEOUT_MS = "30000"`.** Every statement crosses
   Hyperdrive, and the native 5 s limit cancelled transactions midway.
 
@@ -117,7 +122,10 @@ this target.
 ## What has been verified
 
 CI builds the Worker and, under `wrangler dev`, runs the ws smoke, local-bus
-and webhook suites against it. It also runs the local-bus test against a
+and webhook suites against it. It also packages that build as a release does,
+unpacks it with a copy of the [`deploy/cloudflare`](../deploy/cloudflare)
+template, runs `wrangler deploy --dry-run` there, and boots it on an empty
+database to check the first-boot migrations. It also runs the local-bus test against a
 native node with `INSTANT_BUS=local`.
 
 Everything below was measured in November 2026 on the revision that was
@@ -220,6 +228,12 @@ on the current code.
 - **The current code on Cloudflare.** The deployments above ran an earlier
   revision. In particular, the rebuilt refresh retry has not been tested
   against a connection Hyperdrive drops.
+- **The Deploy to Cloudflare button and first-boot migrations on Cloudflare.**
+  CI covers the template up to `wrangler deploy --dry-run`, and the migrations
+  under `wrangler dev`, which connects to Postgres directly. Each migration
+  file is one multi-statement query, which has not been sent through
+  Hyperdrive. If that fails, set `INSTANT_AUTO_MIGRATE` to `"false"` and run
+  `instant-server migrate` against the database.
 - **On a deployment:** the limit on sessions per object (2000 idle ones
   held; active load at that scale is untested) and anything longer than a
   3 hour soak.
@@ -275,11 +289,156 @@ work, not an adaptation. If that is ever wanted, SQLite inside a Durable
 Object is the better target than D1: it has synchronous transactions and
 sits next to the sessions.
 
-## Trying it
+## Deploying
 
-`wrangler dev` runs locally against a local Postgres. The first build
-installs Rust beta, `worker-build` and the Emscripten SDK (about 1 GB), and
-takes several minutes.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/tsconfigdotjson/instantdb-rust/tree/main/deploy/cloudflare)
+
+The button copies [`deploy/cloudflare`](../deploy/cloudflare) into a new
+repository in your GitHub or GitLab account and deploys it with Workers Builds.
+That directory holds no server code. Its build step downloads the prebuilt
+Worker (`instant-worker-wasm.tar.gz`) from a release of this repository and
+checks its SHA-256, so no Rust or Emscripten is needed. `v0.1.1` is the first
+release that has one.
+
+1. **Database.** Have an empty Postgres 16–18 database that Cloudflare can
+   reach over TLS, and a role that may create tables and the extensions
+   `pgcrypto`, `btree_gist` and `pg_trgm`.
+2. **Click the button.** For `HYPERDRIVE`, enter the database's connection
+   details. Set `NODE_LOCATION_HINT` to its region, and leave the other values.
+3. **Turn query caching off**, with the id that the deploy wrote to your
+   repository's `wrangler.toml`:
+   `npx wrangler hyperdrive update <id> --caching-disabled`.
+4. **Set `BASE_URL`** in `wrangler.toml` to the Worker's public URL, without a
+   trailing slash, and `NODE_NAME` to a new value. Commit and push.
+5. **Open `https://<your worker>/health`.** The first request creates the
+   schema and then answers `ok`; `npx wrangler tail` shows the progress.
+6. **Create an app and connect a client**, as in the
+   [template's README](../deploy/cloudflare/README.md#deploy-with-the-button).
+   It also covers deploying from the command line, running locally and
+   upgrading.
+
+A redeploy does not restart a running Durable Object: its timers and
+websockets keep the old instance resident. Set `NODE_NAME` (a var) to a new
+value to start a fresh node, after an upgrade or a changed setting. Server
+logs reach `wrangler tail --format json`, filtered by `RUST_LOG`.
+
+### Why Hyperdrive caching must be off
+
+Hyperdrive caches the results of read queries for 60 seconds by default, plus
+15 seconds of serving them stale while it refreshes them, and it
+[does not invalidate them when your application writes](https://developers.cloudflare.com/hyperdrive/concepts/query-caching/#read-after-write-behavior).
+A sync server depends on reading its own writes. After every transaction it
+runs the affected queries again and sends clients what changed. If that read
+comes from Hyperdrive's cache, it matches what clients already have, so the
+server sends nothing and the change is lost to them. Permission rules, auth
+tokens and attributes are read the same way, so a revoked permission would
+keep working too.
+
+Caching belongs to the Hyperdrive config, not to the Worker, so no file in the
+template can switch it off. Wrangler ignores the `caching` line in the
+template's `wrangler.toml`, with a warning; it is there as a reminder. Do it on
+the config itself:
+
+```bash
+npx wrangler hyperdrive create instant --connection-string="postgres://..." --caching-disabled
+npx wrangler hyperdrive update <id> --caching-disabled    # one that already exists
+```
+
+Pooling, the reason Hyperdrive is there, works the same without caching. If
+other Workers want cached reads of the same database, give them a Hyperdrive
+config of their own.
+
+### Migrations on first boot
+
+With `INSTANT_AUTO_MIGRATE=true`, which the template sets, the server applies
+the missing Instant migrations when its Durable Object boots, before it answers
+the first request. They are the files that `instant-server migrate` and
+`scripts/apply-migrations.sh` apply, compiled into the Worker and recorded in
+the same `schema_migrations` table, so any of the three can continue after
+another.
+
+- Each file commits together with its `schema_migrations` row, under a
+  transaction-level advisory lock (Hyperdrive does not support session-level
+  ones). An object evicted halfway continues at the next file on its next boot.
+- A failing migration fails the request with an error. The next request tries
+  again from that file.
+- When there is nothing to apply, it costs one statement per boot.
+- A database migrated by the original Clojure server is refused, as by
+  `instant-server migrate`.
+- Hyperdrive ends any statement after 60 seconds. On a large existing database,
+  a new migration may take longer: run `instant-server migrate` against the
+  database directly before upgrading.
+
+It is off unless set. Without it, the Worker expects a migrated database. The
+native server does not read it and never migrates on startup.
+
+## Using it from another Worker
+
+If your app is a Worker too, there are two ways to connect it.
+
+**A subdomain** is the simpler one, and everything works on it. Give the
+instantdb-rust Worker a
+[custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+such as `db.yourapp.com`, set its `BASE_URL` to `https://db.yourapp.com`, and
+point the SDK there:
+
+```js
+const db = init({
+  appId: "<app_id>",
+  apiURI: "https://db.yourapp.com",
+  websocketURI: "wss://db.yourapp.com/runtime/session",
+});
+```
+
+**A [Service Binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/)**
+serves it from your app's own origin, under `/instant`. Requests go from Worker
+to Worker without leaving Cloudflare, browsers send no CORS preflights, and
+instantdb-rust needs no public address of its own (`workers_dev = false`). In
+your app's `wrangler.toml`:
+
+```toml
+[[services]]
+binding = "INSTANT"
+service = "instantdb-rust"   # the Worker's name
+```
+
+In its Worker, strip the prefix and forward the request. A websocket upgrade is
+forwarded the same way:
+
+```js
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/instant/")) {
+      url.pathname = url.pathname.slice("/instant".length);
+      return env.INSTANT.fetch(new Request(url, request));
+    }
+    return new Response("your app");
+  },
+};
+```
+
+On the instantdb-rust Worker, set `BASE_URL` to `https://yourapp.com/instant`.
+In the browser:
+
+```js
+const db = init({
+  appId: "<app_id>",
+  apiURI: "https://yourapp.com/instant",
+  websocketURI: "wss://yourapp.com/instant/runtime/session",
+});
+```
+
+Sign-in through an OAuth redirect (`db.auth.createAuthorizationURL`) does not
+work under a prefix: its cookie is scoped to `/runtime/oauth`, which the browser
+does not send to `/instant/runtime/oauth`. Use a subdomain for that. Magic
+codes and `signInWithIdToken` don't use the cookie.
+
+## Working on the Worker
+
+`wrangler dev` in `crates/instant-worker` compiles the Worker and runs it
+against a local Postgres. The first build installs Rust beta, `worker-build`
+and the Emscripten SDK (about 1 GB), and takes several minutes.
 
 ```bash
 ./scripts/apply-migrations.sh           # schema, against your Postgres
@@ -292,14 +451,12 @@ in `wrangler.toml` `[vars]` (and `wrangler secret put`); every string binding
 reaches the server as the environment variable of the same name
 ([CONFIGURATION.md](CONFIGURATION.md)).
 
-To deploy:
-1. Create a Hyperdrive config for your database with caching off:
-   `npx wrangler hyperdrive create instant --connection-string=postgres://... --caching-disabled`.
-2. Put its id in `wrangler.toml`.
-3. Set `BASE_URL` to the Worker's public URL.
-4. Run `npx wrangler deploy`.
+To deploy your own build, create a Hyperdrive config with caching off (above),
+put its id and your `BASE_URL` in that `wrangler.toml`, and run
+`npx wrangler deploy`. To try your build in the template instead:
 
-A redeploy does not restart a running Durable Object: its timers and
-websockets keep the old instance resident. Set `NODE_NAME` (a var) to a new
-value to start a fresh node. Server logs reach `wrangler tail --format json`,
-filtered by `RUST_LOG`.
+```bash
+./scripts/package-worker.sh /tmp/worker
+cd deploy/cloudflare
+INSTANT_WORKER_TARBALL=/tmp/worker/instant-worker-wasm.tar.gz npm run build
+```

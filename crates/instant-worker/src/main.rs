@@ -114,12 +114,9 @@ async fn boot(env: &Env) -> Result<Server> {
         .await
         .map_err(|e| Error::RustError(format!("postgres: {e}")))?;
     if auto_migrate() {
-        let applied = instant_server::migrate::run_pooled(&pool)
+        instant_server::migrate::run_pooled(&pool)
             .await
             .map_err(|e| Error::RustError(format!("INSTANT_AUTO_MIGRATE: {e}")))?;
-        if applied > 0 {
-            tracing::info!("applied {applied} database migrations");
-        }
     }
     let state = instant_server::bootstrap(cfg, pool)
         .await

@@ -4,8 +4,8 @@ There are two ways to run instantdb-rust:
 
 - [**Run it yourself**](#run-it-yourself): a prebuilt binary (recommended) or
   a Docker image, plus a Postgres 16–18 database you provide.
-- [**Cloudflare (experimental)**](#cloudflare-experimental): upcoming, not
-  available in 0.1.0.
+- [**Cloudflare (experimental)**](#cloudflare-experimental): a one-click
+  deploy to Workers, from 0.1.1 on.
 
 ## Run it yourself
 
@@ -152,9 +152,19 @@ Compose stack.
 
 ## Cloudflare (experimental)
 
-A Cloudflare Durable Objects deployment is planned for 0.1.1. It is
-experimental and upcoming: 0.1.0 doesn't include it, and there is nothing to
-install yet. To run instantdb-rust today, [run it yourself](#run-it-yourself).
+From 0.1.1 on, each release also has the server prebuilt for Cloudflare
+Workers:
+
+| asset | |
+|---|---|
+| `instant-worker-wasm.tar.gz` | the Worker: `index.js`, `index_bg.wasm` and what they load |
+| `instant-worker-wasm.tar.gz.sha256` | its SHA-256, in `sha256sum` format |
+
+You don't download these yourself. The
+[Deploy to Cloudflare template](../deploy/cloudflare) does; see
+[CLOUDFLARE.md](CLOUDFLARE.md#deploying). They are attached by a separate
+workflow some minutes after the release appears, and are not in `sha256.sum`
+or covered by the build attestations.
 
 ## Database migrations
 
@@ -177,7 +187,8 @@ DATABASE_URL=postgres://instant:<password>@db-host:5432/instant instant-server m
   database set up by either one can be upgraded by the other. CI applies both
   to fresh databases and checks that the schema and seeded rows are
   identical (`.github/workflows/migrations.yml`).
-- The server does **not** migrate on startup. If the schema is missing, it
+- The server does **not** migrate on startup (only the Cloudflare Worker can,
+  with [`INSTANT_AUTO_MIGRATE`](CLOUDFLARE.md#migrations-on-first-boot)). If the schema is missing, it
   exits with `run instant-server migrate first`.
 - A database created by the original Clojure server (golang-migrate's
   `schema_migrations` with a `dirty` column) is refused rather than
@@ -206,13 +217,21 @@ Docker image by `.github/workflows/docker-release.yml`:
    pre-release suffix (`v0.2.0-rc.1`) makes a pre-release.
 4. The same tag builds the server image natively on amd64 and arm64 runners
    and pushes both as `ghcr.io/tsconfigdotjson/instantdb-rust-server:X.Y.Z`.
+5. The same tag also builds the Cloudflare Worker
+   (`.github/workflows/cloudflare-worker-release.yml`), which waits for the
+   release from step 3 and attaches `instant-worker-wasm.tar.gz` to it. It
+   never creates a release, and nothing waits for it. If it fails, run it again
+   by hand with the tag: `gh workflow run cloudflare-worker-release.yml -f tag=vX.Y.Z`.
+6. Once the Worker is attached, set `DEFAULT_VERSION` in
+   `deploy/cloudflare/scripts/fetch-worker.mjs` to the new tag, so that new
+   one-click deploys use it. (It already names `v0.1.1`.)
 
 On pull requests the Release workflow runs `dist plan` and the full build
 (`pr-run-mode = "upload"`, artifacts kept on the run) without attesting or
 publishing anything, so CI proves every target still builds.
 
 The workflows use only the built-in `GITHUB_TOKEN`: `contents: write` to
-create the release, `packages: write` to push the image, and
+create the release and attach the Worker, `packages: write` to push the image, and
 `id-token: write` + `attestations: write` (in the release's publishing job
 only) for the attestations. No secrets need to be added.
 

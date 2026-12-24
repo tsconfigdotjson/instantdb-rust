@@ -218,13 +218,31 @@ compiled to WebAssembly, inside a Durable Object, talking to your Postgres
 through Hyperdrive. There is no machine to run. Unmodified `@instantdb`
 clients connect to it the same way.
 
-```bash
-./scripts/apply-migrations.sh           # schema, against your Postgres
-cd crates/instant-worker
-npx wrangler hyperdrive create instant --connection-string="postgres://..." --caching-disabled
-# put the printed id and your BASE_URL in wrangler.toml, then:
-npx wrangler deploy
-```
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/tsconfigdotjson/instantdb-rust/tree/main/deploy/cloudflare)
+
+The button copies [`deploy/cloudflare`](deploy/cloudflare) into a repository of
+yours and deploys a prebuilt Worker from it: no Rust, no Emscripten. It needs
+release `v0.1.1` or later, the first with a prebuilt Worker.
+
+1. Have an empty Postgres 16–18 database that Cloudflare can reach over TLS.
+2. Click the button and enter the database's connection details for
+   `HYPERDRIVE`, and its region for `NODE_LOCATION_HINT`.
+3. **Turn Hyperdrive's query caching off.** It is on by default, and with it
+   on, a read after a write returns the old result, so live queries miss
+   changes. The template can't do this for you:
+   `npx wrangler hyperdrive update <id> --caching-disabled`, with the id from
+   your new repository's `wrangler.toml`.
+4. Set `BASE_URL` in `wrangler.toml` to the Worker's URL and `NODE_NAME` to a
+   new value (which restarts the server), and push.
+5. Open `https://<your worker>/health`. The first request creates the schema,
+   then answers `ok`.
+6. Create an app and connect a client as in the [Quick start](#3-run-the-server),
+   with `apiURI: "https://<your worker>"` and
+   `websocketURI: "wss://<your worker>/runtime/session"`.
+
+The [template's README](deploy/cloudflare/README.md) has the details, the same
+from the command line, and upgrading. An app that is itself a Worker can reach
+it [through a Service Binding](docs/CLOUDFLARE.md#using-it-from-another-worker).
 
 Measured on a real deployment of an earlier revision, in November 2026
 (client in Toronto, Postgres in AWS us-east-2):

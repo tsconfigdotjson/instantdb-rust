@@ -30,7 +30,7 @@ and the extensions `pgcrypto`, `btree_gist` and `pg_trgm`.
 2. **Turn Hyperdrive's query caching off.** This is required. Caching is on by
    default, nothing in this repository can turn it off, and with it on, a read
    shortly after a write returns the old result for up to a minute or so: live
-   queries miss changes, and revoked permissions keep working. In your new
+   queries miss changes, and revoked permissions can keep working. In your new
    repository, with the id that is now in `wrangler.toml`:
 
    ```bash

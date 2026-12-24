@@ -17,8 +17,9 @@ bindings = [{ name = "NODE", class_name = "Node" }]
 tag = "v1"
 new_sqlite_classes = ["Node"]
 
-# Your Postgres, with the Instant migrations applied (scripts/apply-migrations.sh).
-# `wrangler hyperdrive create instant --connection-string=postgres://...` prints the id.
+# Your Postgres, with the Instant migrations applied (scripts/apply-migrations.sh,
+# or INSTANT_AUTO_MIGRATE below). `wrangler hyperdrive create instant
+# --connection-string=postgres://... --caching-disabled` prints the id.
 [[hyperdrive]]
 binding = "HYPERDRIVE"
 id = "your-hyperdrive-id-here"
@@ -33,6 +34,8 @@ PG_POOL_MIN = "0"
 # Over Hyperdrive every statement is a network round trip; the native 5 s
 # limit cancels longer transactions midway.
 INSTANT_HANDLE_RECEIVE_TIMEOUT_MS = "30000"
+# Apply the missing Instant migrations when the node boots (off by default).
+# INSTANT_AUTO_MIGRATE = "true"
 # A redeploy keeps a running Durable Object (and its in-memory state); a new
 # NODE_NAME starts a fresh node. Default "node".
 # NODE_NAME = "node"
