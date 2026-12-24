@@ -613,6 +613,20 @@ rotation doesn't run it twice).
   A drift on rust is a mismatch (`fuzzschema:attr-cache/<op>`). Helpers
   `attrCacheDrift` / `catalogFromAttrs` / `catalogFromDb` in lib.mjs, pinned
   by `attr-cache-stale.test.mjs`.
+  A legacy session behind its own database at a checkpoint is accepted when
+  every differing part equals rust's session in a fresh session of each
+  server (`legacyStaleState` in lib.mjs, pinned by `stale-session.test.mjs`).
+  Attrs are judged field by field, because a refresh that fails delivers no
+  attrs on either server: "score index off" invalidates the held
+  score-ordered query, so both sessions keep the old index flag there.
+  Scheduled run 51483219872, seed 36: legacy had also lost the refresh of the
+  `sch.dup` unique? flip before it (a race in its re-subscription, see
+  docs/PARITY.md), and the whole-map comparison refused that. A field both
+  sessions hold back is accepted only when both catalogs agree on it and the
+  session's last refresh failed on both servers. The race can't be forced, so
+  every seed also judges that checkpoint as if legacy (accepted) or rust
+  (refused) had kept the old `sch.dup` flag. A checkpoint that fails prints
+  which part was not legacy staleness.
   Client versions: legacy gates what a refresh-ok carries on the
   `@instantdb/core` version sent in `init` (session.clj:102-115, :500-533).
   Every seed runs one session as a skip-attrs client (core > 0.20.4: `attrs`
