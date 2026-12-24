@@ -91,7 +91,8 @@ impl DurableObject for Node {
     }
 }
 
-/// First request after a cold start: connect, bootstrap, start the loops.
+/// First request after a cold start: connect, migrate if asked to, bootstrap,
+/// start the loops.
 async fn boot(env: &Env) -> Result<Server> {
     export_bindings(env);
     let hyperdrive = env.hyperdrive("HYPERDRIVE")?;
@@ -112,12 +113,26 @@ async fn boot(env: &Env) -> Result<Server> {
         .connect(&cfg.database_url)
         .await
         .map_err(|e| Error::RustError(format!("postgres: {e}")))?;
+    if auto_migrate() {
+        instant_server::migrate::run_pooled(&pool)
+            .await
+            .map_err(|e| Error::RustError(format!("INSTANT_AUTO_MIGRATE: {e}")))?;
+    }
     let state = instant_server::bootstrap(cfg, pool)
         .await
         .map_err(|e| Error::RustError(format!("bootstrap: {e}")))?;
     instant_server::spawn_background(&state);
     let router = instant_server::router(state.clone());
     Ok(Server { state, router })
+}
+
+/// `INSTANT_AUTO_MIGRATE=true` (or `1`): apply the missing Instant migrations
+/// when the node boots. Off by default: `instant-server migrate` or
+/// `scripts/apply-migrations.sh` does the same from outside. Only this host
+/// reads it; the native server never migrates by itself.
+fn auto_migrate() -> bool {
+    std::env::var("INSTANT_AUTO_MIGRATE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
 }
 
 /// Send the server's `tracing` output to the Worker console, where

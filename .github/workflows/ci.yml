@@ -1057,6 +1057,18 @@ jobs:
         run: |
           worker-build --emscripten --release
           ls -l build/index_bg.wasm
+      # What cloudflare-worker-release.yml attaches to a release, and the
+      # Deploy to Cloudflare template using it on an empty database. A dry run:
+      # nothing here has a Cloudflare account.
+      - name: Package the Worker
+        run: ./scripts/package-worker.sh "$RUNNER_TEMP/worker"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instant-worker-wasm
+          path: ${{ runner.temp }}/worker/
+          retention-days: 7
+      - name: "deploy/cloudflare: dry run, first-boot migrations"
+        run: ./scripts/cloudflare-template-smoke.sh "$RUNNER_TEMP/worker/instant-worker-wasm.tar.gz"
       - name: Apply migrations
         run: ./scripts/apply-migrations.sh
       - name: Run under wrangler dev

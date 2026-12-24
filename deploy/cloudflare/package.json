@@ -1,0 +1,47 @@
+{
+  "name": "instantdb-rust",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/fetch-worker.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "~4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "HYPERDRIVE": {
+        "description": "Your own **Postgres 16-18**, through Hyperdrive. Use an empty database and a role that may create tables and extensions. **Query caching must be disabled** on this Hyperdrive config: it is on by default, and with it on, live queries return old data after a write. If you can't turn it off here, run `npx wrangler hyperdrive update <id> --caching-disabled` right after deploying."
+      },
+      "NODE": {
+        "description": "The Durable Object that runs the sync server. Nothing to configure."
+      },
+      "BASE_URL": {
+        "description": "The public URL of this Worker, without a trailing slash, for example `https://instantdb-rust.your-subdomain.workers.dev`. File URLs and OAuth redirects are built from it. You can correct it in `wrangler.toml` after the first deploy."
+      },
+      "INSTANT_AUTO_MIGRATE": {
+        "description": "`true` creates the Instant tables in your database on first boot, and applies new migrations after an upgrade. Set `false` to run them yourself with `instant-server migrate`."
+      },
+      "NODE_NAME": {
+        "description": "Name of the Durable Object. Keep `node`. Change it later to restart the server with new code or settings."
+      },
+      "NODE_LOCATION_HINT": {
+        "description": "Optional: the region closest to your database (`wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr` or `me`). Every SQL statement is a round trip, so this decides the latency."
+      },
+      "PG_POOL_MAX": {
+        "description": "Most database connections the server opens. Keep `5`."
+      },
+      "PG_POOL_MIN": {
+        "description": "Keep `0`."
+      },
+      "INSTANT_HANDLE_RECEIVE_TIMEOUT_MS": {
+        "description": "Time limit for one client operation, in milliseconds. Keep `30000`: the server's default of 5 seconds is too short over Hyperdrive."
+      }
+    }
+  }
+}

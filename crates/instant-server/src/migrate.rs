@@ -19,8 +19,12 @@
 //! (`CONCURRENTLY`, `ALTER TYPE ... ADD VALUE`, `VACUUM`) or its own
 //! `BEGIN`/`COMMIT`; `migration_list_matches_directory` keeps the list
 //! below in step with the directory.
+//!
+//! [`run`] is the subcommand. [`run_pooled`] does the same through a
+//! transaction-mode pooler, for `crates/instant-worker`, whose only way to
+//! Postgres is Hyperdrive. The native server never migrates on its own.
 
-use sqlx::{Connection, Executor, PgConnection};
+use sqlx::{Connection, Executor, PgConnection, PgPool};
 
 macro_rules! migrations {
     ($($version:literal => $file:literal,)*) => {
@@ -174,10 +178,8 @@ pub static MIGRATIONS: &[Migration] = migrations! {
 
 const CREATE_BOOKKEEPING: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (version int PRIMARY KEY, applied_at timestamptz DEFAULT now());";
 
-/// Applies every migration not yet recorded in `schema_migrations`.
-/// Returns how many were applied.
-pub async fn run(database_url: &str) -> anyhow::Result<usize> {
-    let mut conn = PgConnection::connect(database_url).await?;
+/// Refuses a database whose history this migrator cannot continue.
+async fn refuse_golang_migrate(conn: &mut PgConnection) -> anyhow::Result<()> {
     // A database migrated by the original Clojure server records its state
     // in golang-migrate's `schema_migrations (version bigint, dirty bool)`,
     // which holds only the latest version: replaying from 1 would fail on
@@ -187,7 +189,7 @@ pub async fn run(database_url: &str) -> anyhow::Result<usize> {
          WHERE table_schema = current_schema() AND table_name = 'schema_migrations' \
          AND column_name = 'dirty')",
     )
-    .fetch_one(&mut conn)
+    .fetch_one(conn)
     .await?;
     if golang_migrate {
         anyhow::bail!(
@@ -196,6 +198,15 @@ pub async fn run(database_url: &str) -> anyhow::Result<usize> {
              cannot continue its history"
         );
     }
+    Ok(())
+}
+
+/// Applies every migration not yet recorded in `schema_migrations`.
+/// Returns how many were applied.
+#[cfg(not(target_os = "emscripten"))]
+pub async fn run(database_url: &str) -> anyhow::Result<usize> {
+    let mut conn = PgConnection::connect(database_url).await?;
+    refuse_golang_migrate(&mut conn).await?;
     // Held for the whole run so two nodes migrating at once take turns
     // (the second then finds everything applied). Released on disconnect.
     conn.execute("SELECT pg_advisory_lock(772677322)").await?;
@@ -229,9 +240,192 @@ pub async fn run(database_url: &str) -> anyhow::Result<usize> {
     Ok(count)
 }
 
+/// [`run`] for a pool behind a transaction-mode pooler (Hyperdrive, PgBouncer),
+/// where a session-level advisory lock can outlive its client. The same lock
+/// is taken at transaction level instead, once per file, so this also takes
+/// turns with a concurrent [`run`].
+///
+/// Each file and its `schema_migrations` row commit together. A run that is
+/// cut short (a Durable Object can be evicted at any point) leaves only whole
+/// files behind, and the next run continues after them. Nothing is retried
+/// here: any database error, a deadlock included, fails the run.
+///
+/// A database that is up to date costs one statement.
+pub async fn run_pooled(pool: &PgPool) -> anyhow::Result<usize> {
+    const VERSIONS: &str = "SELECT version::int4 FROM schema_migrations";
+    let recorded = sqlx::query_scalar::<_, i32>(VERSIONS).fetch_all(pool).await;
+    let applied = match recorded {
+        Ok(versions) => versions,
+        // undefined_table: nothing was ever applied
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => vec![],
+        Err(e) => return Err(e.into()),
+    };
+    if MIGRATIONS.iter().all(|m| applied.contains(&m.version)) {
+        return Ok(0);
+    }
+
+    let mut conn = pool.acquire().await?;
+    refuse_golang_migrate(&mut conn).await?;
+    let mut tx = conn.begin().await?;
+    tx.execute("SELECT pg_advisory_xact_lock(772677322)")
+        .await?;
+    tx.execute(CREATE_BOOKKEEPING).await?;
+    // Again, now that a migrator that was ahead of this one is done.
+    let applied: Vec<i32> = sqlx::query_scalar(VERSIONS).fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+
+    let mut count = 0;
+    for m in MIGRATIONS {
+        if applied.contains(&m.version) {
+            continue;
+        }
+        // The version goes in first: if another migrator applied this file
+        // since the check above, its row stops the file from running twice.
+        let sql = format!(
+            "SELECT pg_advisory_xact_lock(772677322);\n\
+             INSERT INTO schema_migrations (version) VALUES ({});\n{}",
+            m.version, m.sql
+        );
+        let mut tx = conn.begin().await?;
+        match tx.execute(sqlx::raw_sql(&sql)).await {
+            Ok(_) => {
+                tx.commit().await?;
+                tracing::info!("applied migration {}", m.file);
+                count += 1;
+            }
+            Err(sqlx::Error::Database(e)) if e.constraint() == Some("schema_migrations_pkey") => {
+                tx.rollback().await?;
+            }
+            Err(e) => anyhow::bail!("{} failed: {e}", m.file),
+        }
+    }
+    tracing::info!("applied {count} database migrations");
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MIGRATIONS;
+    use super::{run, run_pooled, MIGRATIONS};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::{Executor, PgPool};
+
+    /// A new, empty database on the test server, dropped by [`FreshDb::drop_db`]
+    /// (a failed test leaves it behind for a look).
+    struct FreshDb {
+        admin: PgPool,
+        pool: PgPool,
+        name: String,
+        url: String,
+    }
+
+    impl FreshDb {
+        async fn new() -> Self {
+            let url = std::env::var("DATABASE_URL")
+                .unwrap_or_else(|_| "postgres://instant:instant@localhost:5432/instant".into());
+            let name = format!("rust_test_migrate_{}", uuid::Uuid::new_v4().simple());
+            let admin = PgPool::connect(&url).await.expect("connect postgres");
+            admin
+                .execute(format!("CREATE DATABASE {name}").as_str())
+                .await
+                .expect("create database");
+            let options: PgConnectOptions = url.parse().expect("DATABASE_URL");
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(options.database(&name))
+                .await
+                .expect("connect to the new database");
+            let mut url: url::Url = url.parse().expect("DATABASE_URL");
+            url.set_path(&name);
+            FreshDb {
+                admin,
+                pool,
+                name,
+                url: url.into(),
+            }
+        }
+
+        async fn versions(&self) -> Vec<i32> {
+            sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
+                .fetch_all(&self.pool)
+                .await
+                .expect("versions")
+        }
+
+        async fn drop_db(self) {
+            self.pool.close().await;
+            self.admin
+                .execute(format!("DROP DATABASE {} WITH (FORCE)", self.name).as_str())
+                .await
+                .expect("drop database");
+        }
+    }
+
+    fn all_versions() -> Vec<i32> {
+        MIGRATIONS.iter().map(|m| m.version).collect()
+    }
+
+    #[tokio::test]
+    async fn pooled_run_migrates_a_fresh_database_once() {
+        let db = FreshDb::new().await;
+        assert_eq!(run_pooled(&db.pool).await.unwrap(), MIGRATIONS.len());
+        assert_eq!(db.versions().await, all_versions());
+        assert_eq!(run_pooled(&db.pool).await.unwrap(), 0);
+        // the subcommand agrees that there is nothing left to do
+        assert_eq!(run(&db.url).await.unwrap(), 0);
+        db.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn pooled_run_leaves_a_natively_migrated_database_alone() {
+        let db = FreshDb::new().await;
+        assert_eq!(run(&db.url).await.unwrap(), MIGRATIONS.len());
+        assert_eq!(run_pooled(&db.pool).await.unwrap(), 0);
+        db.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_runs_apply_each_migration_once() {
+        let db = FreshDb::new().await;
+        let (a, b, c) = tokio::join!(run_pooled(&db.pool), run_pooled(&db.pool), run(&db.url));
+        assert_eq!(a.unwrap() + b.unwrap() + c.unwrap(), MIGRATIONS.len());
+        assert_eq!(db.versions().await, all_versions());
+        db.drop_db().await;
+    }
+
+    /// A failing file leaves neither its statements nor its row, and the next
+    /// run continues from it.
+    #[tokio::test]
+    async fn pooled_run_resumes_after_a_failed_migration() {
+        let db = FreshDb::new().await;
+        // 02 creates `grabs`; one that is already there makes it fail
+        db.pool
+            .execute("CREATE TABLE grabs (id int)")
+            .await
+            .unwrap();
+        let err = run_pooled(&db.pool).await.unwrap_err().to_string();
+        assert!(err.starts_with("02_add_grabs.up.sql failed: "), "{err}");
+        assert_eq!(db.versions().await, [1]);
+
+        db.pool.execute("DROP TABLE grabs").await.unwrap();
+        assert_eq!(run_pooled(&db.pool).await.unwrap(), MIGRATIONS.len() - 1);
+        assert_eq!(db.versions().await, all_versions());
+        db.drop_db().await;
+    }
+
+    #[tokio::test]
+    async fn pooled_run_refuses_a_golang_migrate_database() {
+        let db = FreshDb::new().await;
+        db.pool
+            .execute(sqlx::raw_sql(
+                "CREATE TABLE schema_migrations (version bigint PRIMARY KEY, dirty bool NOT NULL);
+                 INSERT INTO schema_migrations VALUES (126, false);",
+            ))
+            .await
+            .unwrap();
+        let err = run_pooled(&db.pool).await.unwrap_err().to_string();
+        assert!(err.contains("golang-migrate"), "{err}");
+        db.drop_db().await;
+    }
 
     /// The embedded list is exactly the directory's `*.up.sql` files, in
     /// `sort -n -t_ -k1` order with the numeric prefix as version (what

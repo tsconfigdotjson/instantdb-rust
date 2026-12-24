@@ -1,0 +1,19 @@
+# Secrets and local overrides. For `npm run dev`, copy this file to .dev.vars
+# (git-ignored) and uncomment what you need. On Cloudflare, set secrets with
+# `npx wrangler secret put <NAME>`; never put them in wrangler.toml.
+#
+# Everything here is optional and commented out on purpose: the Deploy to
+# Cloudflare page asks for a value for each uncommented line.
+# All settings: https://github.com/tsconfigdotjson/instantdb-rust/blob/main/docs/CONFIGURATION.md
+
+# The server's own address while running locally.
+# BASE_URL="http://localhost:8787"
+
+# Signs file download URLs. Left out, a random one is generated on first boot
+# and kept in your Postgres. To choose it: openssl rand -hex 32
+# SERVER_SECRET=""
+
+# Email for magic codes. Without a provider the codes are only written to the
+# Worker's log (`npx wrangler tail`).
+# EMAIL_PROVIDER="postmark"
+# POSTMARK_SERVER_TOKEN=""
