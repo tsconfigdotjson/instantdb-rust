@@ -74,6 +74,7 @@ psql "$ADMIN_URL" -qc "CREATE DATABASE $DB"
 echo "== INSTANT_AUTO_MIGRATE off: an empty database stays empty"
 start --var INSTANT_AUTO_MIGRATE:false
 if [ "$HEALTH" = 200 ]; then fail "the Worker booted without a schema"; fi
+grep -q 'the database has no InstantDB schema' "$LOG" || fail "it failed for another reason"
 [ "$(sql "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = 0 ] || fail "it created tables"
 stop
 
