@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "instant-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "cel",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "instant-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "instant-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "sqlx-shim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sqlx-core",
  "sqlx-postgres",

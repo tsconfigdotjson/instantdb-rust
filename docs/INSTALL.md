@@ -47,7 +47,7 @@ check the [build provenance](#build-provenance), before running anything.
 Linux / macOS:
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 TARGET=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin, x86_64-apple-darwin
 BASE=https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$VERSION
 curl -fLO "$BASE/instant-server-$TARGET.tar.xz"
@@ -62,7 +62,7 @@ Windows (PowerShell), including the SHA-256 check that the PowerShell
 installer below skips:
 
 ```powershell
-$Version = "v0.1.0"
+$Version = "v0.1.1"
 $Asset = "instant-server-x86_64-pc-windows-msvc.zip"
 $Base = "https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$Version"
 Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
@@ -136,7 +136,7 @@ Each release is also published as a versioned image for `linux/amd64` and
 `linux/arm64`:
 
 ```bash
-IMAGE=ghcr.io/tsconfigdotjson/instantdb-rust-server:0.1.0
+IMAGE=ghcr.io/tsconfigdotjson/instantdb-rust-server:0.1.1
 export DATABASE_URL=postgres://instant:<password>@db-host:5432/instant
 docker run --rm -e DATABASE_URL "$IMAGE" instant-server migrate
 docker run -d --name instant-server -p 8888:8888 \
@@ -210,7 +210,7 @@ Docker image by `.github/workflows/docker-release.yml`:
    releasing (`dist plan` prints what a tag would announce), and that
    `CHANGELOG.md` has a section for it: that section becomes the release notes.
 2. Push a tag `vX.Y.Z` that matches it on a green `main` commit:
-   `git tag v0.1.0 && git push origin v0.1.0`.
+   `git tag v0.1.1 && git push origin v0.1.1`.
 3. The Release workflow builds the five targets on GitHub-hosted runners
    (native arm64 Linux, Intel and Apple Silicon macOS, Windows), attests the
    artifacts, and creates the GitHub Release with them. A tag with a

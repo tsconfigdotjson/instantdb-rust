@@ -70,7 +70,7 @@ Each asset has a `<asset>.sha256` next to it, the release also has a combined
 Linux / macOS:
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 TARGET=x86_64-unknown-linux-musl   # from the table above
 BASE=https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$VERSION
 curl -fLO "$BASE/instant-server-$TARGET.tar.xz"
@@ -86,7 +86,7 @@ instant-server --version
 Windows (PowerShell):
 
 ```powershell
-$Version = "v0.1.0"
+$Version = "v0.1.1"
 $Asset = "instant-server-x86_64-pc-windows-msvc.zip"
 $Base = "https://github.com/tsconfigdotjson/instantdb-rust/releases/download/$Version"
 Invoke-WebRequest "$Base/$Asset" -OutFile $Asset
