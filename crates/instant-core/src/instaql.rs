@@ -1124,7 +1124,9 @@ fn number_f64(v: &Value) -> f64 {
 
 /// A where value's epoch milliseconds as legacy reads it: Clojure's long
 /// cast for `Instant/ofEpochMilli` (`RT.longCast`), which truncates a double
-/// toward zero and refuses a number outside the long range.
+/// toward zero and refuses a number outside the long range. The double 2^63
+/// is not outside: `longCast` compares with `Long/MAX_VALUE` widened to a
+/// double, which is 2^63 itself, and Java's cast saturates (`as i64` too).
 fn epoch_millis(n: &serde_json::Number) -> Option<i64> {
     if let Some(i) = n.as_i64() {
         return Some(i);
@@ -1135,7 +1137,7 @@ fn epoch_millis(n: &serde_json::Number) -> Option<i64> {
     }
     let f: f64 = text.parse().ok()?;
     // `(long d)` throws for d outside [Long/MIN_VALUE, Long/MAX_VALUE]
-    (-9.223_372_036_854_776e18..9.223_372_036_854_776e18)
+    (-9.223_372_036_854_776e18..=9.223_372_036_854_776e18)
         .contains(&f)
         .then(|| f.trunc() as i64)
 }
@@ -3559,6 +3561,13 @@ mod date_millis_tests {
         assert_eq!(epoch_millis(&num("9223372036854775808")), None);
         assert_eq!(epoch_millis(&num("100000000000000000000")), None);
         assert_eq!(epoch_millis(&num("1e19")), None);
+        // the doubles 2^63 and -2^63 are the ends of legacy's range (the
+        // cast saturates), the next ones past them are refused
+        assert_eq!(epoch_millis(&num("9223372036854775807.0")), Some(i64::MAX));
+        assert_eq!(epoch_millis(&num("9223372036854775808.0")), Some(i64::MAX));
+        assert_eq!(epoch_millis(&num("-9223372036854775808.0")), Some(i64::MIN));
+        assert_eq!(epoch_millis(&num("9223372036854777856.0")), None);
+        assert_eq!(epoch_millis(&num("-9223372036854777856.0")), None);
     }
 
     #[test]

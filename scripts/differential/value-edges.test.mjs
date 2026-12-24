@@ -1,10 +1,12 @@
 // Self-tests for the value-edge battery (value-edges.mjs): the stray-query
 // re-ask of its socket reads (core fuzz seed 2) and the exception for two
 // legacy defects on one live page (core fuzz seed 132410), both from scheduled
-// run 49764685297.
+// run 49764685297; and which date `$in` lists the legacy-date-in-list-iso
+// exception reads as unreadable for legacy (core fuzz seed 135073, scheduled
+// run 51383941407).
 import assert from "node:assert/strict";
 import { RAW_FRAME } from "./lib.mjs";
-import { VALUE_NS, compareValueEdges, proj, losslessParse, socketQuery } from "./value-edges.mjs";
+import { VALUE_NS, compareValueEdges, proj, losslessParse, raw, socketQuery } from "./value-edges.mjs";
 
 // --- socketQuery ------------------------------------------------------------
 
@@ -139,3 +141,46 @@ for (const [what, over, st] of [
   assert.equal(mismatches(over, st), 1, `still fails: ${what}`);
 }
 console.log("value-edges: legacy's unsent zero on a page missing an unreadable-date row is excused; every other difference still fails");
+
+// --- legacy-date-in-list-iso ------------------------------------------------
+
+const sqlError = (condition) => ({
+  status: 500,
+  error: { type: "sql-exception", message: `SQL Exception: ${condition}`, hint: { table: null, condition, constraint: null } },
+});
+const zoneError = sqlError("invalid-time-zone-displacement-value");
+const overflow = sqlError("datetime-field-overflow");
+const dateWhere = (date, l = zoneError, r = overflow) => {
+  const st = { k: "aq", label: "date $in", q: { [VALUE_NS]: { $: { where: { date } } } } };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return compareValueEdges({ ns: VALUE_NS, attrs: A, labelOf: {}, steps: [st] }, [l], [r], () => {}).mismatches;
+  } finally {
+    console.log = log;
+  }
+};
+const MAX = raw("9223372036854775807");
+for (const list of [
+  [MAX, raw("0.0")], // seed 135073 probe 277
+  [raw("-9223372036854775808"), 0],
+  [raw("9223372036854775806"), MAX], // two instants, one double
+  [raw("9223372036854775808.0"), 0], // the double 2^63 is Long.MAX
+  [raw("9.2e18"), 0],
+]) {
+  assert.equal(dateWhere({ $in: list }), 0, `excused: ${JSON.stringify(list)}`);
+}
+for (const [what, date, l, r] of [
+  ["a single bound", MAX],
+  ["a list of one instant", { $in: [MAX, raw("9223372036854775808.0")] }],
+  ["an integer past the long range", { $in: [raw("9223372036854775808"), 0] }],
+  ["a double past the long range", { $in: [raw("9223372036854777856.0"), 0] }],
+  ["instants of years 1-9999", { $in: [1, raw("0.0")] }],
+  ["an overflow for instants Postgres holds", { $in: [253402300800000, 0] }],
+  ["a refusal by this server", { $in: [MAX, 0] }, zoneError, { status: 400, error: { type: "validation-failed", message: "x" } }],
+  ["an answer by legacy", { $in: [MAX, 0] }, { status: 200, body: {} }],
+  ["another legacy error", { $in: [MAX, 0] }, sqlError("invalid-text-representation")],
+]) {
+  assert.equal(dateWhere(date, l, r), 1, `still fails: ${what}`);
+}
+console.log("value-edges: a date $in legacy can't write as timestamptz[] is excused up to both ends of the long range; every other difference still fails");

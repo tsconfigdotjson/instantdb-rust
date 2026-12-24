@@ -316,6 +316,25 @@ async fn date_where_numbers_are_whole_millis_and_null_is_refused() {
         err.message,
         "Validation failed for query: The data type of `vd.date` is `date`, but the query got value `100000000000000000000` of type `number`."
     );
+    // up to the end of the long range a number is an instant: past
+    // Postgres' range that is Postgres' own error, the same alone and in a
+    // list (core fuzz seed 135073 probe 277), for the double 2^63 too
+    for bound in [
+        "9223372036854775807",
+        "9223372036854775808.0",
+        r#"{"$in": [9223372036854775807, 0.0]}"#,
+        r#"{"$in": [-9223372036854775808, 0]}"#,
+    ] {
+        let err = run!(raw(&format!(
+            r#"{{"vd": {{"$": {{"where": {{"date": {bound}}}}}}}}}"#
+        )))
+        .unwrap_err();
+        assert_eq!(err.error_type, "sql-exception", "{bound}");
+        assert_eq!(
+            err.message, "SQL Exception: datetime-field-overflow",
+            "{bound}"
+        );
+    }
     // a bare null where value fails legacy's where spec
     let err = run!(json!({"vd": {"$": {"where": {"date": null}}}})).unwrap_err();
     assert_eq!(err.error_type, "validation-failed");

@@ -359,8 +359,8 @@ jobs:
   # (they mostly wait for streams to settle), so those layers are packed into
   # full waves and the one-at-a-time fuzz seeds fill every leg up to the same
   # total: ~300s at PR depth, ~700s nightly, plus ~60s of job setup. The fuzz
-  # slots are dealt round-robin, one per seed (50 PR, 90 nightly): the next
-  # pinned seeds wrap to slot 1, 2, ..., each on another leg.
+  # slots are dealt round-robin, 50 at PR depth and 90 nightly: pinned
+  # seeds past the 50th wrap to slot 1, 2, ..., each on another leg.
   # Still 14 legs: more would queue for the account's concurrent runners.
   differential:
     name: differential vs legacy (${{ matrix.leg }})
@@ -582,8 +582,10 @@ jobs:
           # missed a row stored by a tx with a date string it can't parse.
           # 134286 (scheduled run 50700936720): a unique link claimed after a
           # rolled-back mixed lookup tx gave its target to another entity,
-          # free on legacy and taken here.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286"
+          # free on legacy and taken here. 135073 (scheduled run 51383941407):
+          # a date `$in` of Long.MAX and 0.0, legacy's unreadable timestamptz[]
+          # literal again; the fixed probes now cover both ends of the range.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286 135073"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
