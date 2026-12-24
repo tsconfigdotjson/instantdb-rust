@@ -34,3 +34,8 @@ github-attestations-filters = ["*.tar.xz", "*.zip", "*.sh", "*.ps1", "sha256.sum
 # Shipped in every archive next to the binary: the MIT licence (auto), the
 # NOTICE, and the Apache-2.0 licence of the embedded upstream migrations.
 include = ["NOTICE", "packaging/LICENSE-APACHE-2.0.md"]
+
+# Runner overrides; every other target keeps dist's default runner.
+[dist.github-custom-runners]
+# dist's default, macos-15, often sits queued until GitHub cancels the job.
+aarch64-apple-darwin = "macos-26"
