@@ -52,6 +52,16 @@ start() {
   fail "wrangler dev did not answer"
 }
 
+# logged <text>: whether the log has it. Wrangler prints what the Worker logs or
+# throws shortly after it passes on the response, so give the line a moment.
+logged() {
+  for _ in $(seq 1 100); do
+    if grep -qF "$1" "$LOG"; then return; fi
+    sleep 0.1
+  done
+  return 1
+}
+
 echo "== the template on its own"
 git -C "$ROOT" ls-files -z --cached --others --exclude-standard deploy/cloudflare |
   (cd "$ROOT" && xargs -0 cp --parents -t "$WORK")
@@ -74,7 +84,7 @@ psql "$ADMIN_URL" -qc "CREATE DATABASE $DB"
 echo "== INSTANT_AUTO_MIGRATE off: an empty database stays empty"
 start --var INSTANT_AUTO_MIGRATE:false
 if [ "$HEALTH" = 200 ]; then fail "the Worker booted without a schema"; fi
-grep -q 'the database has no InstantDB schema' "$LOG" || fail "it failed for another reason"
+logged 'the database has no InstantDB schema' || fail "it failed for another reason"
 [ "$(sql "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = 0 ] || fail "it created tables"
 stop
 
@@ -84,7 +94,7 @@ start
 want=$(find "$ROOT/LEGACY/server/resources/migrations" -name '*.up.sql' | wc -l)
 got=$(sql "SELECT count(*) FROM schema_migrations")
 [ "$got" = "$want" ] || fail "$got of $want migrations recorded"
-grep -q "applied $want database migrations" "$LOG" || fail "no migration message in the log"
+logged "applied $want database migrations" || fail "no migration message in the log"
 app=$("$ROOT/scripts/create-app.sh" "worker template" | sed -n 's/^app_id=//p')
 node "$ROOT/scripts/smoke-ws.mjs" "$app"
 if grep -E 'panicked|Critical Error|RuntimeError' "$LOG"; then fail "panic in the log"; fi
@@ -96,8 +106,8 @@ before=$(sql "SELECT md5(string_agg(m::text, ',' ORDER BY version)) FROM schema_
 if grep '^applying' "$WORK/script.log"; then fail "apply-migrations.sh found missing migrations"; fi
 start
 [ "$HEALTH" = 200 ] || fail "second boot answered $HEALTH: $(cat "$WORK/body")"
-if grep -i 'applied .*migration' "$LOG"; then fail "the second boot migrated again"; fi
+# a migration run again would add or replace a row (version, applied_at)
 after=$(sql "SELECT md5(string_agg(m::text, ',' ORDER BY version)) FROM schema_migrations m")
-[ "$before" = "$after" ] || fail "schema_migrations changed"
+[ "$before" = "$after" ] || fail "the second boot migrated again"
 stop
 echo "ok"
