@@ -1198,6 +1198,84 @@ export function inferredTypeRaceView(op, lv, rv, fresh, sessions) {
   return masked.length ? { left, right, masked } : null;
 }
 
+// Legacy can leave a session's folded state behind its own database until a
+// later invalidation. Accept a checkpoint only when every differing part is
+// stale on the legacy side: a fresh legacy session equals both what rust's
+// session holds and what rust's own fresh session sees. A stale rust session,
+// a different refresh-error list or any other field still fails.
+//
+// Attrs are judged field by field. A session's attrs can also be behind on
+// both servers alike: a refresh whose recomputation throws answers `error`
+// and carries no attrs (session.clj handle-refresh!; invalidator.rs
+// refresh_failed), so after "score index off", which makes the held
+// score-ordered query invalid, both sessions keep `sch.score` indexed while
+// both catalogs say it is not. Scheduled run 51483219872, fuzz-schema seed 36:
+// legacy had also lost the refresh of the flip before it (`sch.dup` unique?
+// off), and comparing whole attr maps with the fresh sessions refused that
+// staleness because of the held-back `score` flag. A field both sessions hold
+// alike but the fresh ones don't is accepted only when both catalogs agree on
+// it and the session's last refresh failed on both servers (`refreshFailed`
+// in its fresh state: a refresh error since attrs last arrived).
+//
+// Why legacy loses a flag flip's refresh: marking a query stale retracts its
+// datalog-query entity and with it the session's subscription (reactive/
+// store.clj mark-datalog-queries-stale!). The refresh reads the attrs first
+// (session.clj handle-refresh! get-attrs) and re-subscribes later (query.clj
+// record-datalog-query-start!). A flip whose WAL record is processed between
+// the two matches no query of the session, so no refresh is queued for it and
+// the client keeps the attrs read before the flip.
+//
+// `fresh`: each server's fresh-session states by checkpoint index. `masked`
+// lists the `${session}:${attr}` inferred-types fields inferredTypeRaceView
+// already excused; they are nulled in the session states and both fresh
+// states alike, so the two rules compose.
+// Returns { stale: true, legacy: [parts], heldBack: [parts] }, or
+// { stale: false, why } naming the first part that is not legacy staleness.
+export function legacyStaleState(l, r, fresh, sessions, masked = []) {
+  const no = (why) => ({ stale: false, why });
+  if (!l || !r || l.i !== r.i || l.kind !== r.kind) return no("not the same op");
+  if (!["checkpoint", "final-state"].includes(l.kind)) return no("not a checkpoint");
+  const behind = [];
+  const heldBack = [];
+  for (const s of sessions) {
+    const [ls, rs, lf, rf] = [l.state?.[s], r.state?.[s], fresh.legacy[l.i]?.[s], fresh.rust[r.i]?.[s]];
+    const maps = [ls, rs, lf, rf].map((side) => side?.attrs);
+    if (canon(maps[0]) !== canon(maps[1])) {
+      if (maps.some((m) => !m)) return no(`${s} attrs: missing from a session or a fresh probe`);
+      const field = (m, key, f) => {
+        if (f === INFERRED && m[key] && masked.includes(`${s}:${key}`)) return null;
+        return m[key]?.[f];
+      };
+      const sameField = (a, b) => canon(a) === canon(b);
+      for (const key of new Set(maps.flatMap((m) => Object.keys(m)))) {
+        for (const f of new Set(maps.flatMap((m) => Object.keys(m[key] ?? {})))) {
+          const [lv, rv, lfv, rfv] = maps.map((m) => field(m, key, f));
+          const at = `${s}.attrs.${key}.${f}`;
+          const seen = `session legacy=${canon(lv)} rust=${canon(rv)}, fresh legacy=${canon(lfv)} rust=${canon(rfv)}`;
+          if (!sameField(lfv, rfv)) return no(`${at}: the catalogs differ (${seen})`);
+          if (!sameField(lv, rv)) {
+            if (!sameField(rv, rfv)) return no(`${at}: rust's session is behind its own catalog (${seen})`);
+            behind.push(at);
+          } else if (!sameField(rv, rfv)) {
+            if (!lf.refreshFailed || !rf.refreshFailed) return no(`${at}: both sessions are behind without a failed refresh (${seen})`);
+            heldBack.push(at);
+          }
+        }
+      }
+    }
+    for (const key of new Set([...Object.keys(ls?.subs ?? {}), ...Object.keys(rs?.subs ?? {})])) {
+      const [lv, rv, lfv, rfv] = [ls, rs, lf, rf].map((side) => side?.subs?.[key]);
+      if (canon(lv) === canon(rv)) continue;
+      const at = `${s}.subs ${key}`;
+      if (rv === undefined || canon(rfv) !== canon(rv)) return no(`${at}: rust's session differs from its fresh probe`);
+      if (canon(lfv) !== canon(rv)) return no(`${at}: legacy's fresh probe differs from rust`);
+      behind.push(at);
+    }
+    if (canon(ls?.refreshErrors) !== canon(rs?.refreshErrors)) return no(`${s}: different refresh errors`);
+  }
+  return behind.length ? { stale: true, legacy: behind, heldBack } : no("no differing session state");
+}
+
 // A server's cached attr catalog against its own database, for the fields a
 // transaction acts on (identity, value type, cardinality, unique / indexed /
 // required, checked type, on-delete). inferred-types is left out: data writes

@@ -238,6 +238,8 @@ echo "== differential inferred-type refresh race self-test =="
 node inferred-race.test.mjs
 echo "== differential attr-cache drift self-test =="
 node attr-cache-stale.test.mjs
+echo "== differential stale legacy session self-test =="
+node stale-session.test.mjs
 echo "== differential string-order page flags self-test =="
 node string-order-flags.test.mjs
 echo "== differential paged disjunct where-row self-test =="

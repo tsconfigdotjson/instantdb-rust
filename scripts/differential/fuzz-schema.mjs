@@ -60,6 +60,7 @@ import {
   INFERRED_RACE_ATTRS,
   inferredTypeRaceView,
   isFixedId,
+  legacyStaleState,
   loadAllowlist,
   makeIdFactory,
   normalize,
@@ -179,6 +180,9 @@ const SAME_INSTANT_BARRIER = "held {sch: {}} shows the iso date";
 // How long an await-held op waits for every session holding its query to
 // show its triple (legacy's refresh after a write; fuzzschema seed 103143).
 const AWAIT_HELD_MS = 20000;
+// "score index off" makes the held score-ordered query invalid: the refresh
+// fails on both servers and neither session receives the flipped flag
+const FAILED_REFRESH_CHECKPOINT = "score index off";
 const updateAttr = (id, patch) => ["update-attr", { id, ...patch }];
 const getAttr = (id, patch = {}) => ["update-attr", { id, ...patch }];
 
@@ -476,7 +480,7 @@ function buildScript() {
   tx("ADMIN", [updateAttr(attrs.score, { "index?": false })], ["update-attr", "index"], "score index off");
   query("ADMIN", { [NS]: { $: { order: { score: "asc" }, limit: 2 } } }, ["order", "pagination"], "order score unindexed");
   query("USER", { [NS]: { $: { where: { score: { $gt: 0 } }, order: { score: "desc" } } } }, ["where", "order"], "where score unindexed");
-  checkpoint("score index off");
+  checkpoint(FAILED_REFRESH_CHECKPOINT);
   tx("ADMIN", [updateAttr(attrs.score, { "index?": true })], ["update-attr", "index"], "score index on");
   paginate("ADMIN", { ns: NS, key: "score", dir: "asc", size: 3, where: { score: { $gte: 0 } } }, ["pagination", "order", "where"], "page score");
   checkpoint("score index on");
@@ -758,6 +762,9 @@ async function runOn(serverName, plan) {
   // nothing in the client model (the folded state above), so it is only
   // counted here, per server, and logged; it is never compared.
   const emptyRefreshes = Object.fromEntries(SESSIONS.map((s) => [s, 0]));
+  // a refresh error arrived since the session last received attrs, so its
+  // attrs may be behind the catalog (legacyStaleState in lib.mjs)
+  const refreshFailed = Object.fromEntries(SESSIONS.map((s) => [s, false]));
 
   const fold = () => {
     for (const s of SESSIONS) {
@@ -783,9 +790,13 @@ async function runOn(serverName, plan) {
             const k = subKey(comp["instaql-query"]);
             if (subs[s].has(k)) subs[s].set(k, projectQueryResult(comp["instaql-result"], comp["instaql-query"]));
           }
-          if (m.attrs) state[s].attrs = projectAttrs(m.attrs);
+          if (m.attrs) {
+            state[s].attrs = projectAttrs(m.attrs);
+            refreshFailed[s] = false;
+          }
         } else if (m.op === "error" && m["original-event"]?.op === "refresh") {
           refreshErrors[s].push(errView(m));
+          refreshFailed[s] = true;
         }
       }
     }
@@ -1010,18 +1021,20 @@ async function runOn(serverName, plan) {
     } else if (op.kind === "checkpoint") {
       await settle(Object.values(conns), CHECKPOINT_QUIET_MS);
       const checkpointState = snapshot();
+      const failedAt = { ...refreshFailed };
       // A fresh init is the server's current catalog. It lets the comparison
       // tell a legacy session that has not received its refresh yet apart
       // from a real attr difference (the same fresh-probe rule fuzz-perms
       // uses for stale query results).
       const fresh = {};
-      for (const s of SESSIONS) fresh[s] = await probeFresh(s);
+      for (const s of SESSIONS) fresh[s] = { ...(await probeFresh(s)), refreshFailed: failedAt[s] };
       freshCheckpoints[i] = fresh;
       outcomes.push({ i, kind: op.kind, label: op.label, state: checkpointState });
     }
   }
   await settle(Object.values(conns), CHECKPOINT_QUIET_MS);
   outcomes.push({ i: plan.script.length, kind: "final-state", state: snapshot() });
+  const finalFailed = { ...refreshFailed };
   outcomes.push({
     i: plan.script.length + 1,
     kind: "refresh-ok-keys",
@@ -1033,7 +1046,7 @@ async function runOn(serverName, plan) {
     )}`,
   );
   const finalFresh = {};
-  for (const s of SESSIONS) finalFresh[s] = await probeFresh(s);
+  for (const s of SESSIONS) finalFresh[s] = { ...(await probeFresh(s)), refreshFailed: finalFailed[s] };
   freshCheckpoints[plan.script.length] = finalFresh;
   for (const c of Object.values(conns)) c.close();
   return { outcomes, freshCheckpoints, freshQueries };
@@ -1056,46 +1069,8 @@ const outcomePath = (op, fallbackIndex) => {
   if (op.kind === "checkpoint") return `fuzzschema:checkpoint/${slug(op.label) || fallbackIndex}`;
   return `fuzzschema:${op.kind}/${op.i ?? fallbackIndex}${op.session ? `/${op.session}` : ""}`;
 };
-// Legacy's attr/query caches can keep a session's folded state behind the
-// database until a later invalidation. Accept only when every differing part
-// is stale on the legacy side and a fresh legacy probe equals both what
-// rust's session holds and what rust's own fresh probe sees. A stale rust
-// session, a different refresh-error list or any other field still fails.
 const same = (a, b) => a !== undefined && b !== undefined && canon(a) === canon(b);
-// `masked` lists the `${session}:${attr}` inferred-types fields the refresh
-// timing rule below already excused; they are nulled in the session states
-// and in both fresh probes alike, so the two rules compose.
-function maskInferredTypes(attrs, keys) {
-  if (!attrs || !keys.length) return attrs;
-  const out = { ...attrs };
-  for (const k of keys) if (out[k]) out[k] = { ...out[k], [INFERRED]: null };
-  return out;
-}
-function legacyStaleState(l, r, masked = []) {
-  if (!l || !r || l.i !== r.i) return false;
-  if (!["checkpoint", "final-state"].includes(l.kind) || l.kind !== r.kind) return false;
-  const lf = legacy.freshCheckpoints[l.i];
-  const rf = rust.freshCheckpoints[r.i];
-  let stale = false;
-  for (const s of SESSIONS) {
-    const keys = masked.filter((m) => m.startsWith(`${s}:`)).map((m) => m.slice(s.length + 1));
-    const la = maskInferredTypes(l.state?.[s]?.attrs, keys);
-    const ra = maskInferredTypes(r.state?.[s]?.attrs, keys);
-    if (canon(la) !== canon(ra)) {
-      stale = true;
-      if (!same(maskInferredTypes(lf?.[s]?.attrs, keys), ra) || !same(maskInferredTypes(rf?.[s]?.attrs, keys), ra)) return false;
-    }
-    const ls = l.state?.[s]?.subs ?? {};
-    const rs = r.state?.[s]?.subs ?? {};
-    for (const key of new Set([...Object.keys(ls), ...Object.keys(rs)])) {
-      if (canon(ls[key]) === canon(rs[key])) continue;
-      stale = true;
-      if (!same(lf?.[s]?.subs?.[key], rs[key]) || !same(rf?.[s]?.subs?.[key], rs[key])) return false;
-    }
-    if (canon(l.state?.[s]?.refreshErrors) !== canon(r.state?.[s]?.refreshErrors)) return false;
-  }
-  return stale;
-}
+const freshStates = { legacy: legacy.freshCheckpoints, rust: rust.freshCheckpoints };
 let staleLegacy = 0;
 
 let inferredTypeRace = 0;
@@ -1175,15 +1150,17 @@ for (let k = 0; k < n; k++) {
   if (canon(l) === canon(r)) continue;
   const op = plan.script[l?.i ?? r?.i];
   const p = outcomePath(op, l?.i ?? r?.i);
-  const race = inferredTypeRaceView(op, l, r, { legacy: legacy.freshCheckpoints, rust: rust.freshCheckpoints }, SESSIONS);
+  const race = inferredTypeRaceView(op, l, r, freshStates, SESSIONS);
   if (race && canon(race.left) === canon(race.right)) {
     inferredTypeRace++;
     console.log(`${p}: inferred-types of ${race.masked.join(", ")} landed on only one side (refresh timing; both servers recorded it); compared every other field`);
     continue;
   }
-  if (legacyStaleState(l, r, race?.masked ?? [])) {
+  const staleState = legacyStaleState(l, r, freshStates, SESSIONS, race?.masked ?? []);
+  if (staleState.stale) {
     staleLegacy++;
-    console.log(`legacy session state was stale at ${p}; a fresh legacy probe agreed with rust`);
+    const heldBack = staleState.heldBack.length ? ` (held back on both servers by a failed refresh: ${staleState.heldBack.join(", ")})` : "";
+    console.log(`legacy session state was stale at ${p}; a fresh legacy probe agreed with rust on ${staleState.legacy.join(", ").slice(0, 400)}${heldBack}`);
     continue;
   }
   const sameInstant = sameInstantDateCache(op, l, r);
@@ -1216,6 +1193,7 @@ for (let k = 0; k < n; k++) {
   // 102818's setup checkpoint: the session dumps below are truncated long
   // before the fresh probes or any second difference)
   if (["checkpoint", "final-state"].includes(l?.kind ?? r?.kind)) {
+    console.error(`  not legacy staleness: ${staleState.why.slice(0, 800)}`);
     if (race) {
       const rest = firstDifference(race.left, race.right);
       console.error(`  inferred-types race masked ${race.masked.join(", ")}; next differing sub-path: ${rest?.p} legacy=${JSON.stringify(rest?.a)?.slice(0, 400)} rust=${JSON.stringify(rest?.b)?.slice(0, 400)}`);
@@ -1296,6 +1274,36 @@ if (!sameInstantHits.has(sameInstantProbe)) {
       `rust probe=${whenOf(rust.outcomes.find((o) => o.i === sameInstantProbe)?.result)} fresh=${whenOf(rust.freshQueries[sameInstantProbe])}; ` +
       `barrier legacy=${JSON.stringify(barrier(legacy))} rust=${JSON.stringify(barrier(rust))}`,
   );
+}
+// Legacy losing the refresh of a flag flip right before a refresh that fails
+// on both servers is a race (seed 36, scheduled run 51483219872), but the
+// failed refresh happens on every seed. Judge that checkpoint as if legacy's
+// session had kept `sch.dup` unique, against the real sessions and fresh
+// probes: it has to count as legacy staleness, with the `sch.score` index
+// flag held back on both servers. The same lag on rust has to be refused. If
+// either server stops failing that refresh, the heldBack case in
+// legacyStaleState is dead and goes, with its PARITY.md row.
+{
+  const at = plan.script.findIndex((op) => op.kind === "checkpoint" && op.label === FAILED_REFRESH_CHECKPOINT);
+  const real = rust.outcomes.find((o) => o.i === at);
+  for (const s of SESSIONS) {
+    const lagging = JSON.parse(JSON.stringify(real));
+    const dup = lagging.state[s].attrs["sch.dup"];
+    dup["unique?"] = !dup["unique?"];
+    const onLegacy = legacyStaleState(lagging, real, freshStates, SESSIONS);
+    const onRust = legacyStaleState(real, lagging, freshStates, SESSIONS);
+    const ok =
+      onLegacy.stale &&
+      canon(onLegacy.legacy) === canon([`${s}.attrs.sch.dup.unique?`]) &&
+      onLegacy.heldBack.includes(`${s}.attrs.sch.score.index?`) &&
+      !onRust.stale;
+    if (ok) continue;
+    mismatches++;
+    console.error(
+      `fuzzschema:checkpoint/${slug(FAILED_REFRESH_CHECKPOINT)}: a lost legacy flag-flip refresh on ${s} was not told apart from a real difference: ` +
+        `on legacy ${JSON.stringify(onLegacy).slice(0, 800)}, on rust ${JSON.stringify(onRust).slice(0, 800)}`,
+    );
+  }
 }
 const stale = allowlist.reportStale();
 if (mismatches || stale || !floorOk) {
