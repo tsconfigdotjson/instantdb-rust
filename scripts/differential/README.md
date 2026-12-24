@@ -483,7 +483,8 @@ rotation doesn't run it twice).
   a seed adds a few hundred probes. A short list of where values legacy's
   spec refuses (`$in` lists holding objects / arrays, a `$in` that is no
   array, several bad operators) and date `$in` lists legacy's array encoding
-  can't bind (years 0, 10000, -271821, `infinity`) runs on every seed,
+  can't bind (years 0, 10000, -271821, `infinity`, both ends of the long range)
+  runs on every seed,
   unsharded, and so do overwrites that only change a number's token kind
   (`-0.0` then `-0`, `5.0` then `5`, also nested, merged and on a unique attr),
   read back by query, admin query, page cursor and a live subscription.
@@ -520,10 +521,10 @@ rotation doesn't run it twice).
   subscription report also prints what legacy's own fresh and uncached reads
   hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs fifty seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs fifty-one seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410 and 134286); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286 and 135073); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.

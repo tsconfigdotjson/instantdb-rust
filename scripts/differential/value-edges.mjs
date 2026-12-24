@@ -478,6 +478,17 @@ export function buildValueEdges(mk, seed, { seeded = 30, slices = Number(process
     // set iterates first, a BigInteger past the long range hashing as
     // BigInteger.hashCode (Long.MAX comes first here)
     ["bool $in big integer and long max", { bool: { $in: [raw("-9223372036854775809"), raw("9223372036854775807")] } }],
+    // nightly seed 135073: numbers up to both ends of the long range are
+    // instants on legacy. In a list they break its timestamptz[] literal;
+    // alone, the end of the range is Postgres' datetime-field-overflow on
+    // both servers. The double 2^63 is still inside (RT.longCast compares
+    // it with Long.MAX as a double), the next double is a validation error
+    ["date $in long max and zero", { date: { $in: [raw("9223372036854775807"), raw("0.0")] } }],
+    ["date $in long min and zero", { date: { $in: [raw("-9223372036854775808"), 0] } }],
+    ["date $in the last two longs", { date: { $in: [raw("9223372036854775806"), raw("9223372036854775807")] } }],
+    ["date = long max", { date: raw("9223372036854775807") }],
+    ["date = double 2^63", { date: raw("9223372036854775808.0") }],
+    ["date = double past 2^63", { date: raw("9223372036854777856.0") }],
   ]) {
     q(`where ${label}`, where);
     aq(`admin where ${label}`, where);
@@ -1154,7 +1165,26 @@ const PG_MIN_MS = -210866803200000;
 const PG_MAX_MS = 9224318016000000;
 // legacy's special date words (triple.clj special-str->instant): "infinity"
 // is pgjdbc's DATE_POSITIVE_INFINITY millis, the relative words the clock
-const SPECIAL_MS = { epoch: 0, infinity: 9223372036825200000, "-infinity": -9223372036832400000 };
+const SPECIAL_MS = { epoch: 0n, infinity: 9223372036825200000n, "-infinity": -9223372036832400000n };
+const LONG_MIN = -(2n ** 63n);
+const LONG_MAX = 2n ** 63n - 1n;
+// the epoch ms (a BigInt) legacy reads from a JSON number token: Clojure's
+// RT.longCast for Instant/ofEpochMilli. An integer token is exact and must
+// be a long; any other token is a double, truncated toward zero, from -2^63
+// up to and including 2^63 (Java's `(long) x` saturates that one to
+// Long.MAX). null when the cast throws
+function legacyLongMs(text) {
+  if (/^-?\d+$/.test(text)) {
+    const n = BigInt(text);
+    return n >= LONG_MIN && n <= LONG_MAX ? n : null;
+  }
+  const d = Number(text);
+  if (!(Math.abs(d) <= 2 ** 63)) return null;
+  const n = BigInt(Math.trunc(d));
+  return n > LONG_MAX ? LONG_MAX : n;
+}
+// one key per instant, whichever form named it
+const instantKey = (ms) => String(Number.isInteger(ms) ? BigInt(ms) : ms);
 // milliseconds into the UTC day of an ISO time of day with its offset
 // (`10:00`, `10:00:00.5`, `24:00:00`, zone `Z` / `+05` / `+0530` /
 // `+05:30` / `+05:30:15`; none: UTC, as legacy's LocalDateTime); null for
@@ -1180,10 +1210,12 @@ function isoTimeOfDayMs(time) {
 // ISO date whose time of day isn't read here keeps its day for the year
 // and its text as its key
 function legacyDateInstant(v) {
-  if (v instanceof Raw) v = Number(v.text);
-  if (typeof v === "number") return Math.abs(v) < 9.2e18 ? { ms: Math.trunc(v), key: Math.trunc(v), special: false } : null;
+  if (v instanceof Raw || typeof v === "number") {
+    const n = legacyLongMs(rawStringify(v));
+    return n === null ? null : { ms: Number(n), key: instantKey(n), special: false };
+  }
   if (typeof v !== "string") return null;
-  if (v in SPECIAL_MS) return { ms: SPECIAL_MS[v], key: SPECIAL_MS[v], special: true };
+  if (v in SPECIAL_MS) return { ms: Number(SPECIAL_MS[v]), key: instantKey(SPECIAL_MS[v]), special: true };
   if (["now", "today", "tomorrow", "yesterday"].includes(v)) return { ms: Date.now(), key: v, special: true };
   let t = v.trim();
   if (/^".*"$/.test(t)) {
@@ -1199,15 +1231,16 @@ function legacyDateInstant(v) {
     const [, y, m, d, time] = iso;
     const day = daysFromCivil(Number(y), Number(m), Number(d)) * 86400000;
     const tod = time === undefined ? 0 : isoTimeOfDayMs(time);
-    return tod === null ? { ms: day, key: `text ${t}`, special: false } : { ms: day + tod, key: day + tod, special: false };
+    return tod === null ? { ms: day, key: `text ${t}`, special: false } : { ms: day + tod, key: instantKey(day + tod), special: false };
   }
   const ms = Date.parse(t);
-  return Number.isNaN(ms) ? null : { ms, key: ms, special: false };
+  return Number.isNaN(ms) ? null : { ms, key: instantKey(ms), special: false };
 }
 // a date `$in` list legacy renders as an ISO-8601 timestamptz[] literal
 // Postgres can't read: two or more distinct instants, one outside years
-// 1-9999 (`0000-...`, `+275760-...`, `+10000-...`, `-271821-...`, and
-// "infinity" as pgjdbc's millis). Returns the list's instants, or null.
+// 1-9999 (`0000-...`, `+275760-...`, `+10000-...`, `-271821-...`, the ends of
+// the long range `+292278994-...` / `-292275055-...`, and "infinity" as
+// pgjdbc's millis). Returns the list's instants, or null.
 function legacyUnreadableDateList(st) {
   const list = dateArgs(st)?.$in;
   if (!Array.isArray(list)) return null;
