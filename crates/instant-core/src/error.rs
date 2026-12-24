@@ -24,7 +24,21 @@ fn is_transient_sqlstate(code: &str) -> bool {
     code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03" | "57P05")
 }
 
+/// Hyperdrive's own errors, which only the Cloudflare Workers build meets. It
+/// uses 58000 for those without a Postgres equivalent; which code comes with
+/// a lost origin connection is not documented, so that one goes by its text.
+#[cfg(any(test, target_os = "emscripten"))]
+fn is_transient_hyperdrive_error(code: Option<&str>, message: &str) -> bool {
+    code == Some("58000") || message.starts_with("Connection to the origin database was lost")
+}
+
 fn is_transient_db_error(e: &sqlx::Error) -> bool {
+    #[cfg(target_os = "emscripten")]
+    if let sqlx::Error::Database(db) = e {
+        if is_transient_hyperdrive_error(db.code().as_deref(), db.message()) {
+            return true;
+        }
+    }
     match e {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed => true,
         sqlx::Error::Database(db) => db.code().is_some_and(|c| is_transient_sqlstate(&c)),
@@ -397,6 +411,21 @@ mod tests {
         for code in ["57014", "22025", "23505", "42601", "57P04"] {
             assert!(!is_transient_sqlstate(code), "{code}");
         }
+    }
+
+    #[test]
+    fn hyperdrive_outages_are_transient_only_in_the_workers_build() {
+        let lost = "Connection to the origin database was lost.";
+        assert!(is_transient_hyperdrive_error(None, lost));
+        assert!(is_transient_hyperdrive_error(
+            Some("58000"),
+            "Internal error."
+        ));
+        assert!(!is_transient_hyperdrive_error(
+            Some("42601"),
+            "syntax error"
+        ));
+        assert!(!is_transient_sqlstate("58000"));
     }
 
     #[test]

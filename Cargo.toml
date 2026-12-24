@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/instant-core", "crates/instant-server", "crates/instant-loadtest", "crates/sqlx-shim"]
+# Cloudflare Workers host: its own workspace (Emscripten target, beta toolchain).
+exclude = ["crates/instant-worker"]
 
 [workspace.package]
 edition = "2021"
@@ -29,7 +31,9 @@ debug = false
 inherits = "release"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
+# The part that also builds for wasm32-unknown-emscripten (crates/instant-worker);
+# every native build adds "full" in the crates' own manifests.
+tokio = { version = "1", features = ["macros", "rt", "io-util", "io-std", "net", "time", "sync", "fs"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 sqlx = { package = "sqlx-shim", path = "crates/sqlx-shim" }
