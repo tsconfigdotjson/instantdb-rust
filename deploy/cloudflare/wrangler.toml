@@ -1,0 +1,52 @@
+# The instantdb-rust sync server on Cloudflare Workers (experimental).
+# README.md next to this file explains the setup.
+name = "instantdb-rust"
+# Downloaded by `npm run build` (scripts/fetch-worker.mjs), not compiled here.
+main = "build/index.js"
+compatibility_date = "2026-09-02"
+# new_module_registry gives the Emscripten glue `import.meta.url`.
+compatibility_flags = ["new_module_registry"]
+# build/index_bg.wasm needs no [[rules]]: wrangler's defaults cover .wasm.
+
+# The one Durable Object that is the server.
+[durable_objects]
+bindings = [{ name = "NODE", class_name = "Node" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Node"]
+
+# Your Postgres 16-18. The Deploy to Cloudflare button fills in the id; by
+# hand, `npx wrangler hyperdrive create instant --connection-string="postgres://..." --caching-disabled`
+# prints it.
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "your-hyperdrive-id-here"
+# Query caching MUST be off: with it on, reads after a write return old data.
+# This line only states that. Wrangler ignores it (and warns about it), because
+# caching is a setting of the Hyperdrive config, not of the binding. Turn it off:
+#   npx wrangler hyperdrive update <id> --caching-disabled
+caching = { disabled = true }
+# Used by `npm run dev` only.
+localConnectionString = "postgresql://instant:instant@127.0.0.1:5432/instant?sslmode=disable"
+
+# Every string here reaches the server as an environment variable. Secrets do
+# not belong here: use `npx wrangler secret put`.
+[vars]
+# The public URL of this Worker, without a trailing slash. File URLs and OAuth
+# redirects are built from it.
+BASE_URL = "https://instantdb-rust.your-subdomain.workers.dev"
+# Create or upgrade the Instant schema when the server boots.
+INSTANT_AUTO_MIGRATE = "true"
+# The name of the Durable Object. A redeploy does not restart a running one;
+# a new name starts a fresh one with the new code and settings.
+NODE_NAME = "node"
+# Where to create the Durable Object: the region of your database (wnam, enam,
+# sam, weur, eeur, apac, oc, afr, me). Empty: near the first visitor. Only
+# read when the object is created, so change it together with NODE_NAME.
+NODE_LOCATION_HINT = ""
+PG_POOL_MAX = "5"
+PG_POOL_MIN = "0"
+# Every statement is a network round trip through Hyperdrive; the native 5 s
+# limit would cancel longer transactions midway.
+INSTANT_HANDLE_RECEIVE_TIMEOUT_MS = "30000"

@@ -1,0 +1,113 @@
+name: Cloudflare Worker release asset
+
+# A vX.Y.Z tag also attaches the prebuilt Cloudflare Worker to that version's
+# GitHub Release: instant-worker-wasm.tar.gz and its .sha256, which the Deploy
+# to Cloudflare template (deploy/cloudflare) downloads.
+#
+# The release itself belongs to release.yml (dist). This workflow waits for it
+# and adds two files; it never creates, edits or publishes a release, and
+# nothing in release.yml or docker-release.yml waits for it. If the preview
+# toolchain breaks the build, the release is complete without the Worker, and
+# this can be run again by hand for the tag.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build the Worker for, e.g. v0.1.1"
+        type: string
+        required: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check the tag name
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.-]*$ ]]; then
+            echo "::error::'$TAG' is not a vX.Y.Z tag"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      # release.yml refuses such a tag, so its release would never appear.
+      - name: Tag matches the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the workspace version $version"
+            exit 1
+          fi
+      # The same build as the `worker` job in ci.yml, which explains the steps.
+      - name: Install the crate's Rust toolchain
+        working-directory: crates/instant-worker
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install worker-build
+        run: |
+          rev=$(sed -n 's/^worker = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' crates/instant-worker/Cargo.toml)
+          cargo install -q --locked --git https://github.com/cloudflare/workers-rs --rev "${rev:?no workers-rs revision in Cargo.toml}" worker-build
+      - name: Build the Worker
+        working-directory: crates/instant-worker
+        run: worker-build --emscripten --release
+      - name: Package
+        run: ./scripts/package-worker.sh "$RUNNER_TEMP/worker"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instant-worker-wasm
+          path: ${{ runner.temp }}/worker/
+          if-no-files-found: error
+
+  # Separate from the build, so that no build tool runs with the token that
+  # can write to releases.
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: instant-worker-wasm
+          path: worker
+      # release.yml publishes only after all five platforms are built, and
+      # macOS runners can be slow to get. `gh release create` holds the release
+      # as a draft while it uploads, so wait for a published one.
+      - name: Wait for the release (up to 45 minutes)
+        run: |
+          deadline=$((SECONDS + 45 * 60))
+          delay=15
+          until [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2> err.txt)" = false ]; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::no published release $TAG after 45 minutes. Once it exists, run this workflow by hand with the tag."
+              cat err.txt
+              exit 1
+            fi
+            echo "release $TAG is not published yet ($(cat err.txt)); next check in ${delay}s"
+            sleep "$delay"
+            delay=$((delay * 2 > 120 ? 120 : delay * 2))
+          done
+      - name: Attach the Worker
+        run: |
+          (cd worker && sha256sum -c instant-worker-wasm.tar.gz.sha256)
+          gh release upload "$TAG" --clobber \
+            worker/instant-worker-wasm.tar.gz worker/instant-worker-wasm.tar.gz.sha256

@@ -10,8 +10,6 @@ mod indexing_jobs;
 mod invalidator;
 mod json_body;
 mod metrics;
-// the `migrate` subcommand of the native binary; no use for it in a Worker
-#[cfg(not(target_os = "emscripten"))]
 pub mod migrate;
 mod presence;
 mod rate_limit;
