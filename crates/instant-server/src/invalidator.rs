@@ -10,10 +10,12 @@
 //! whose result hash changed.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use instant_core::error::InstantError;
 use instant_core::perms::Rules;
 use instant_core::topics::{QueryTopics, TxChange, TxTopics};
 use serde::Serialize;
@@ -565,6 +567,47 @@ struct StaleQuery {
     inference: bool,
 }
 
+/// Pauses before each retry of a refresh step that failed because the
+/// database went away: six attempts over 10s, on top of the time the pool
+/// itself waits for a connection. A failed step otherwise loses the refresh,
+/// and a failed recomputation ends live updates for its query
+/// ([`refresh_failed`]).
+const TRANSIENT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(400),
+    Duration::from_millis(1500),
+    Duration::from_millis(3000),
+    Duration::from_millis(5000),
+];
+
+/// Run one step of a refresh, again after each of `delays` for as long as it
+/// fails with a transient database error and `wanted` (some session is still
+/// there to receive the result). Any other error is returned at once.
+async fn retry_transient<T, F, Fut>(
+    delays: &[Duration],
+    wanted: impl Fn() -> bool,
+    mut step: F,
+) -> Result<T, InstantError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, InstantError>>,
+{
+    for delay in delays {
+        match step().await {
+            Err(e) if e.transient && wanted() => {
+                tracing::debug!("refresh step failed, retrying in {delay:?}: {e}");
+                tokio::time::sleep(*delay).await;
+                // every session may have closed during the pause
+                if !wanted() {
+                    return Err(e);
+                }
+            }
+            done => return done,
+        }
+    }
+    step().await
+}
+
 /// Refresh every local session of an app for a batch of transactions.
 #[tracing::instrument(level = "debug", skip_all, fields(app_id = %app_id, txs = batch.tx_ids.len()))]
 pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
@@ -582,7 +625,14 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
     if sessions.is_empty() {
         return;
     }
-    let attrs = match service::load_attrs(state, app_id).await {
+    let connected = |s: &Session| state.sessions.contains_key(&s.id);
+    let attrs = match retry_transient(
+        &TRANSIENT_RETRY_DELAYS,
+        || sessions.iter().any(|s| connected(s)),
+        || service::load_attrs(state, app_id),
+    )
+    .await
+    {
         Ok(a) => a,
         Err(e) => {
             tracing::error!("refresh: failed to load attrs: {e}");
@@ -707,16 +757,19 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
 
     // 2. rules once per batch (non-admin sessions only)
     let rules = if stale_queries.iter().any(|q| !q.perms.admin) {
-        match state.pool.acquire().await {
-            Ok(mut conn) => match Rules::load(&mut conn, app_id).await {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    tracing::warn!("refresh: failed to load rules: {e}");
-                    return;
-                }
+        let loaded = retry_transient(
+            &TRANSIENT_RETRY_DELAYS,
+            || plans.iter().any(|p| connected(&p.session)),
+            || async {
+                let mut conn = state.pool.acquire().await?;
+                Rules::load(&mut conn, app_id).await
             },
+        )
+        .await;
+        match loaded {
+            Ok(r) => Some(r),
             Err(e) => {
-                tracing::warn!("refresh: pool exhausted: {e}");
+                tracing::warn!("refresh: failed to load rules: {e}");
                 return;
             }
         }
@@ -767,11 +820,25 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
             let state = state.clone();
             let attrs = attrs.clone();
             let rules = rules.as_ref();
+            let plans = &plans;
             async move {
                 METRICS.refresh_queries_computed_total.inc();
                 let started = Instant::now();
-                let out = service::run_refresh_query_full(
-                    &state, app_id, &attrs, &job.perms, &job.q, rules,
+                // Legacy unsubscribes the query on any error, and the client
+                // does not resubscribe, so a Postgres restart would end its
+                // live updates (docs/PARITY.md deliberate divergence).
+                let out = retry_transient(
+                    &TRANSIENT_RETRY_DELAYS,
+                    || {
+                        job.subscribers
+                            .iter()
+                            .any(|(idx, _)| connected(&plans[*idx].session))
+                    },
+                    || {
+                        service::run_refresh_query_full(
+                            &state, app_id, &attrs, &job.perms, &job.q, rules,
+                        )
+                    },
                 )
                 .await;
                 let result = match out {
@@ -944,7 +1011,8 @@ pub async fn refresh_batch(state: &Arc<AppState>, app_id: Uuid, batch: &Batch) {
 /// unsubscribed (its catch -> rs/remove-query!), no refresh-ok goes out and
 /// the attrs hash stays put; the exception reaches the client as an `error`
 /// frame whose original-event is the refresh event
-/// (session.clj handle-instant-exception / handle-error!).
+/// (session.clj handle-instant-exception / handle-error!). A transient
+/// database error only gets here once [`retry_transient`] gave up on it.
 async fn refresh_failed(
     plan: &SessionPlan,
     outcomes: &[(String, Arc<JobResult>)],
@@ -1036,5 +1104,349 @@ mod tests {
         );
         // an untracked session never counts as moved
         assert!(!attrs_moved(None, 1));
+    }
+
+    // -- transient database errors (retry_transient) -----------------------
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::state::{Config, Outgoing, QueryEntry};
+    use crate::test_support::{bootstrapped_state, items_app, transact, Items};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{mpsc, watch};
+
+    fn db_gone() -> InstantError {
+        sqlx::Error::Io(std::io::ErrorKind::UnexpectedEof.into()).into()
+    }
+
+    const QUICK: [Duration; 3] = [Duration::from_millis(1); 3];
+
+    /// Run a step that fails with `error` its first `failures` times; the
+    /// outcome and how often it ran.
+    async fn run_failing(
+        failures: usize,
+        error: InstantError,
+        wanted: impl Fn() -> bool,
+    ) -> (Result<(), InstantError>, usize) {
+        let runs = AtomicUsize::new(0);
+        let out = retry_transient(&QUICK, wanted, || async {
+            if runs.fetch_add(1, Ordering::Relaxed) < failures {
+                Err(error.clone())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        (out, runs.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_transient_error_is_retried_until_the_step_succeeds() {
+        let (out, runs) = run_failing(2, db_gone(), || true).await;
+        assert!(out.is_ok());
+        assert_eq!(runs, 3);
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_return_the_last_error() {
+        let (out, runs) = run_failing(usize::MAX, db_gone(), || true).await;
+        assert!(out.unwrap_err().transient);
+        assert_eq!(runs, QUICK.len() + 1);
+
+        // the real schedule backs off, and never adds more than 10s
+        assert!(TRANSIENT_RETRY_DELAYS.windows(2).all(|w| w[0] < w[1]));
+        assert!(TRANSIENT_RETRY_DELAYS.iter().sum::<Duration>() <= Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        for e in [
+            InstantError::validation_failed("query", "bad", json!([])),
+            InstantError::query_timeout(),
+            InstantError::internal("a bug"),
+        ] {
+            let (out, runs) = run_failing(usize::MAX, e.clone(), || true).await;
+            assert_eq!(out.unwrap_err().error_type, e.error_type);
+            assert_eq!(runs, 1, "{}", e.error_type);
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_stop_once_nobody_waits_for_the_result() {
+        let (out, runs) = run_failing(usize::MAX, db_gone(), || false).await;
+        assert!(out.is_err());
+        assert_eq!(runs, 1);
+    }
+
+    /// Postgres as seen through a TCP proxy a test can take down: every open
+    /// connection drops and new ones are closed at once, for this pool only.
+    struct FlakyDb {
+        up: watch::Sender<bool>,
+        /// connections refused while down
+        refused: Arc<AtomicUsize>,
+    }
+
+    impl FlakyDb {
+        async fn start() -> (FlakyDb, Arc<AppState>) {
+            let options: PgConnectOptions = Config::from_env()
+                .database_url
+                .parse()
+                .expect("DATABASE_URL");
+            let target = (options.get_host().to_string(), options.get_port());
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let (up, up_rx) = watch::channel(true);
+            let refused = Arc::new(AtomicUsize::new(0));
+            let counter = refused.clone();
+            tokio::spawn(async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let mut up = up_rx.clone();
+                    if !*up.borrow() {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let target = target.clone();
+                    tokio::spawn(async move {
+                        let mut server = TcpStream::connect(target).await.expect("postgres");
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            _ = up.wait_for(|up| !up) => {}
+                        }
+                    });
+                }
+            });
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(options.host("127.0.0.1").port(port))
+                .await
+                .expect("connect through the proxy");
+            (
+                FlakyDb { up, refused },
+                AppState::new(Config::from_env(), pool),
+            )
+        }
+
+        fn set_up(&self, up: bool) {
+            self.up.send_replace(up);
+        }
+
+        /// Wait until a refresh is retrying. One that isn't retried is
+        /// refused at most three times (the change log, the failing step and
+        /// the ISN of its `error` frame).
+        async fn retrying(&self) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while self.refused.load(Ordering::Relaxed) < 4 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the refresh was not retried during the outage");
+        }
+    }
+
+    type Frames = mpsc::UnboundedReceiver<Outgoing>;
+
+    /// A connected session subscribed to `queries`.
+    async fn subscribe(
+        state: &AppState,
+        app_id: Uuid,
+        admin: bool,
+        queries: &[Value],
+    ) -> (Arc<Session>, Frames) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = state.new_session(Uuid::new_v4(), tx);
+        state.register_app_session(app_id, session.id);
+        let mut st = session.state.lock().await;
+        st.app_id = Some(app_id);
+        st.admin = admin;
+        st.supports_skip_attrs = true;
+        for q in queries {
+            st.queries.insert(
+                q.to_string(),
+                QueryEntry {
+                    q: q.clone(),
+                    result_hash: 0,
+                    topics: None,
+                    tree: false,
+                },
+            );
+        }
+        drop(st);
+        (session, rx)
+    }
+
+    async fn next_frame(frames: &mut Frames) -> Value {
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
+            .await
+            .expect("no frame within 30s")
+            .expect("session closed");
+        serde_json::from_str(&frame.into_string()).expect("json frame")
+    }
+
+    async fn set_rank(db: &AppState, app_id: Uuid, items: &Items, id: Uuid, rank: i64) -> i64 {
+        let steps = json!([
+            ["add-triple", id, items.id, id],
+            ["add-triple", id, items.rank, rank]
+        ]);
+        transact(db, app_id, steps).await
+    }
+
+    fn enqueue(state: &Arc<AppState>, app_id: Uuid, tx_id: i64) {
+        enqueue_tx(state, app_id, tx_id, false, false, false, vec![]);
+    }
+
+    async fn worker_done(state: &AppState, app_id: Uuid) {
+        let queue = state.refresh_queues.get(&app_id).expect("queue").clone();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while queue.pending.lock().unwrap().running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh worker is still running");
+    }
+
+    /// An outage in the middle of a refresh, over before the retries are.
+    /// `warm`: the attrs are cached, so the recomputation itself is the first
+    /// step to fail; otherwise loading the attrs is.
+    async fn survives_outage(admin: bool, warm: bool) {
+        let db = bootstrapped_state().await;
+        let (app_id, items) = items_app(&db).await;
+        let (proxy, state) = FlakyDb::start().await;
+        let q = json!({"items": {}});
+        let (session, mut frames) =
+            subscribe(&state, app_id, admin, std::slice::from_ref(&q)).await;
+        if warm {
+            service::load_attrs(&state, app_id).await.expect("attrs");
+        }
+        let id = Uuid::new_v4();
+
+        proxy.set_up(false);
+        let tx_id = set_rank(&db, app_id, &items, id, 41).await;
+        enqueue(&state, app_id, tx_id);
+        proxy.retrying().await;
+        proxy.set_up(true);
+
+        // the change made during the outage arrives, with no error before it
+        let frame = next_frame(&mut frames).await;
+        assert_eq!(frame["op"], "refresh-ok", "{frame}");
+        assert_eq!(frame["processed-tx-id"], tx_id);
+        assert_eq!(frame["computations"][0]["instaql-query"], q);
+        assert!(frame.to_string().contains(&id.to_string()), "{frame}");
+        let keys: Vec<String> = session.state.lock().await.queries.keys().cloned().collect();
+        assert_eq!(keys, [q.to_string()]);
+
+        // and the subscription keeps receiving later ones
+        let tx_id = set_rank(&db, app_id, &items, id, 42).await;
+        enqueue(&state, app_id, tx_id);
+        let frame = next_frame(&mut frames).await;
+        assert_eq!(frame["op"], "refresh-ok", "{frame}");
+        assert_eq!(frame["processed-tx-id"], tx_id);
+        worker_done(&state, app_id).await;
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_subscription_survives_an_outage_during_recomputation() {
+        survives_outage(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_subscription_survives_an_outage_while_loading_attrs() {
+        survives_outage(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_subscription_survives_an_outage_while_loading_rules() {
+        survives_outage(false, true).await;
+    }
+
+    /// Postgres reports a restart to an open connection as a database error
+    /// of its own (57P01), not as an I/O error.
+    #[tokio::test]
+    async fn a_terminated_backend_is_transient() {
+        let db = bootstrapped_state().await;
+        let e = sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())")
+            .execute(&db.pool)
+            .await
+            .unwrap_err();
+        let e = InstantError::from(e);
+        assert_eq!(e.message, "SQL Exception: admin-shutdown");
+        assert!(e.transient);
+    }
+
+    /// An outage that outlasts the retries ends like any failed refresh: one
+    /// `error` frame, the query unsubscribed, the worker finished.
+    #[tokio::test]
+    async fn an_outage_longer_than_the_retries_unsubscribes() {
+        let db = bootstrapped_state().await;
+        let (app_id, items) = items_app(&db).await;
+        let (proxy, state) = FlakyDb::start().await;
+        let (session, mut frames) = subscribe(&state, app_id, true, &[json!({"items": {}})]).await;
+        service::load_attrs(&state, app_id).await.expect("attrs");
+
+        proxy.set_up(false);
+        let tx_id = set_rank(&db, app_id, &items, Uuid::new_v4(), 1).await;
+        enqueue(&state, app_id, tx_id);
+        proxy.retrying().await;
+        let frame = next_frame(&mut frames).await;
+        assert_eq!(frame["op"], "error", "{frame}");
+        assert_eq!(frame["original-event"]["op"], "refresh");
+        assert!(frame.get("transient").is_none());
+        worker_done(&state, app_id).await;
+        assert!(session.state.lock().await.queries.is_empty());
+        assert!(frames.try_recv().is_err());
+    }
+
+    /// A query that can't succeed (ordering by an attr without an index)
+    /// fails at once and takes only itself down.
+    #[tokio::test]
+    async fn an_invalid_query_still_unsubscribes_without_a_retry() {
+        let state = bootstrapped_state().await;
+        let (app_id, items) = items_app(&state).await;
+        let good = json!({"items": {}});
+        let bad = json!({"items": {"$": {"order": {"rank": "asc"}}}});
+        let (session, mut frames) =
+            subscribe(&state, app_id, true, &[good.clone(), bad.clone()]).await;
+
+        let tx_id = set_rank(&state, app_id, &items, Uuid::new_v4(), 1).await;
+        let started = Instant::now();
+        enqueue(&state, app_id, tx_id);
+        let frame = next_frame(&mut frames).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(frame["op"], "error", "{frame}");
+        assert_eq!(frame["type"], "validation-failed", "{frame}");
+        worker_done(&state, app_id).await;
+        let keys: Vec<String> = session.state.lock().await.queries.keys().cloned().collect();
+        assert_eq!(keys, [good.to_string()]);
+    }
+
+    /// A session that closes during an outage is let go after the current
+    /// pause, not held for the rest of the schedule.
+    #[tokio::test]
+    async fn a_session_closed_during_an_outage_ends_the_retries() {
+        let db = bootstrapped_state().await;
+        let (app_id, items) = items_app(&db).await;
+        let (proxy, state) = FlakyDb::start().await;
+        let (session, frames) = subscribe(&state, app_id, true, &[json!({"items": {}})]).await;
+        service::load_attrs(&state, app_id).await.expect("attrs");
+
+        proxy.set_up(false);
+        let tx_id = set_rank(&db, app_id, &items, Uuid::new_v4(), 1).await;
+        enqueue(&state, app_id, tx_id);
+        proxy.retrying().await;
+        let started = Instant::now();
+        state.drop_session(session.id);
+        drop(frames);
+        let session = {
+            let weak = Arc::downgrade(&session);
+            drop(session);
+            weak
+        };
+        worker_done(&state, app_id).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(session.upgrade().is_none(), "the closed session leaked");
+        assert!(state.sessions_for_app(app_id).is_empty());
     }
 }

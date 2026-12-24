@@ -10,6 +10,30 @@ pub struct InstantError {
     pub message: String,
     pub hint: Option<Value>,
     pub status: u16,
+    /// The database could not be reached or dropped the connection (a
+    /// restart, a failover, a pooler recycling its backends): the same read
+    /// can succeed once it is back. Never sent to clients.
+    pub transient: bool,
+}
+
+/// SQLSTATEs of a database that went away or is not accepting connections
+/// yet: class 08 (connection exceptions; poolers report a lost backend as
+/// 08P01), too_many_connections, admin_shutdown, crash_shutdown,
+/// cannot_connect_now and idle_session_timeout.
+fn is_transient_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03" | "57P05")
+}
+
+fn is_transient_db_error(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Database(db) => db.code().is_some_and(|c| is_transient_sqlstate(&c)),
+        // how sqlx reports a connection accepted and then closed before the
+        // TLS negotiation's answer (a port proxy or pooler whose Postgres is
+        // down); its other protocol errors would only repeat
+        sqlx::Error::Protocol(m) => m.starts_with("unexpected response from SSLRequest"),
+        _ => false,
+    }
 }
 
 impl InstantError {
@@ -24,6 +48,7 @@ impl InstantError {
             message: message.into(),
             hint,
             status,
+            transient: false,
         }
     }
 
@@ -223,6 +248,16 @@ impl InstantError {
 
 impl From<sqlx::Error> for InstantError {
     fn from(e: sqlx::Error) -> Self {
+        let transient = is_transient_db_error(&e);
+        InstantError {
+            transient,
+            ..Self::from_db_error(e)
+        }
+    }
+}
+
+impl InstantError {
+    fn from_db_error(e: sqlx::Error) -> Self {
         if let sqlx::Error::Database(db) = &e {
             if db.code().as_deref() == Some("23505") {
                 // Unique violations are translated by callers that know the attr;
@@ -341,6 +376,27 @@ mod tests {
             InstantError::record_not_unique_table(None).message,
             "Record not unique: unknown"
         );
+    }
+
+    #[test]
+    fn only_a_lost_or_unavailable_database_is_transient() {
+        let lost = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(InstantError::from(sqlx::Error::Io(lost)).transient);
+        assert!(InstantError::from(sqlx::Error::PoolTimedOut).transient);
+        assert!(!InstantError::from(sqlx::Error::PoolClosed).transient);
+        let bug = sqlx::Error::Protocol("too many arguments for query".into());
+        assert!(!InstantError::from(bug).transient);
+        assert!(!InstantError::from(sqlx::Error::RowNotFound).transient);
+        assert!(!InstantError::internal("not a database error").transient);
+
+        for code in ["08006", "08P01", "53300", "57P01", "57P02", "57P03"] {
+            assert!(is_transient_sqlstate(code), "{code}");
+        }
+        // a statement timeout, a bad LIKE pattern, a unique violation, a
+        // syntax error, a dropped database
+        for code in ["57014", "22025", "23505", "42601", "57P04"] {
+            assert!(!is_transient_sqlstate(code), "{code}");
+        }
     }
 
     #[test]
