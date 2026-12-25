@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
-
-For 0.1.1.
+## 0.1.1 - 2026-12-24
 
 ### Cloudflare Workers (experimental)
 
+- **The server on Cloudflare.** The new Worker (`crates/instant-worker`) runs
+  the sync server inside a Durable Object, with your Postgres behind
+  Hyperdrive
+  ([#184](https://github.com/tsconfigdotjson/instantdb-rust/pull/184)).
 - **Deploy to Cloudflare button.** The new
   [`deploy/cloudflare`](https://github.com/tsconfigdotjson/instantdb-rust/tree/main/deploy/cloudflare)
   template deploys the server to your own account, with your Postgres behind
@@ -19,6 +21,15 @@ For 0.1.1.
   when it boots. The native server is unchanged: run `instant-server migrate`.
 - The docs now cover using the server from another Worker, on a subdomain or
   through a Service Binding.
+
+The template, the prebuilt Worker and the first-boot migrations are from
+[#185](https://github.com/tsconfigdotjson/instantdb-rust/pull/185).
+
+### Server
+
+- `INSTANT_BUS=local` (opt-in): a single node passes its messages in-process
+  instead of through Postgres `LISTEN/NOTIFY`. The default is unchanged
+  ([#184](https://github.com/tsconfigdotjson/instantdb-rust/pull/184)).
 
 ## 0.1.0
 
