@@ -570,6 +570,32 @@ async fn sandbox_check_results() {
             json!(["view", "owners", true, {}])
         ]
     );
+    // a check without a rule keeps its place before one with a rule, and one
+    // that needs a ref comes after both
+    let checks = w
+        .run(
+            &json!({
+                "todos": {"allow": {"update": "data.ref('owner.name') == []"}},
+                "owners": {"allow": {"update": "true"}}
+            }),
+            json!([w.link(), ["add-triple", w.owner, w.ids.owners_name, "ann"]]),
+            false,
+        )
+        .await
+        .unwrap();
+    let order: Vec<Value> = checks
+        .iter()
+        .map(|c| json!([c["action"], c["etype"]]))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            json!(["view", "owners"]),
+            json!(["update", "owners"]),
+            json!(["update", "todos"])
+        ]
+    );
+    let checks = w.run(&json!({}), json!([w.link()]), false).await.unwrap();
     // the bindings hold the stored labels only
     assert_eq!(
         checks[0]["bindings"],

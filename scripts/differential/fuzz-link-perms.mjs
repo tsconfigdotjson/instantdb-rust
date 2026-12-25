@@ -91,7 +91,8 @@ const unlink = (name, label, ...targets) => ["unlink", kindOf(name), name, { [la
 const del = (name) => ["delete", kindOf(name), name];
 const params = (name, p) => ["ruleParams", kindOf(name), name, p];
 // one transaction; opts: as ("user"), via ("ws" | "http"), checkOnly,
-// override (rules-override for the sandbox), exception (id)
+// override (rules-override for the sandbox), exception (id), omitIds (socket
+// steps without the `id` triples clients send)
 const tx = (steps, opts = {}) => ({ steps, ...opts });
 
 const WORLDS = [];
@@ -427,11 +428,14 @@ world("gap/rev-bind", P({ link: { tasks: "isP1" } }, ["isP1", "data.name == 'p1'
 world("gap/rev-data-ref", P({ link: { tasks: "data.ref('tasks.title') == ['t1']" } }), [
   tx([link("t2", "project", "p1")], { exception: "reverse-rule-namespace", checkOnly: true }),
 ]);
-world("gap/created-target-view", P({ view: "true" }), [
-  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target" }),
+world("gap/created-target-without-id", P({ view: "true" }), [
+  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target", omitIds: true }),
 ]);
-world("gap/created-target-view-http", P({ view: "data.name == 'pn'" }), [
-  // ...only over the socket
+// ...only without the `id` step every client sends
+world("combo/created-target-view", P({ view: "data.name == 'pn'" }), [
+  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")]),
+]);
+world("combo/created-target-view-http", P({ view: "data.name == 'pn'" }), [
   tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { via: "http" }),
 ]);
 
@@ -497,8 +501,8 @@ function genAllow(side) {
 function genOp() {
   const t = () => pick(["t1", "t1", "t2", "t3", "tn"]);
   const p = () => pick(["p1", "p1", "p2", "pn"]);
-  // a lookup only names an entity that is never deleted: a link target that a
-  // lookup creates is a pinned divergence
+  // a lookup only names an entity that is never deleted: one that creates its
+  // entity gets a server-chosen id, which later ops couldn't name
   const maybeLookup = (name) => (["t1", "t2", "p1", "p2"].includes(name) && chance(0.2) ? `~${name}` : name);
   const label = () => pick(["project", "project", "watch"]);
   const rev = { project: "tasks", watch: "watchers" };
@@ -632,7 +636,7 @@ function txSteps(w, op) {
       }
     } else {
       const mode = action === "create" ? "create" : null;
-      out.push(idStep(mode));
+      if (!op.omitIds) out.push(idStep(mode));
       for (const [label, v] of Object.entries(obj))
         out.push([action === "merge" ? "deep-merge-triple" : "add-triple", eid, attrs[`${side}.${label}`].id, v, ...(mode ? [{ mode }] : [])]);
     }
@@ -868,8 +872,8 @@ const EXCEPTIONS = {
   "reverse-rule-namespace": (w, l, r) =>
     r.check.status === 200 && r.check.allOk === true && (l.check.status !== 200 || l.check.allOk === false),
   // the check on a link target the same tx creates through a lookup gets the
-  // lookup as its eid when the lookup's attr id is a string, as in the socket's
-  // tx-steps, and legacy refuses it; the admin API's steps have uuids
+  // lookup as its eid when no step writes the target's `id`, and legacy refuses
+  // it. The sandbox's admin steps always write it, so that check passes
   "created-lookup-target": (w, l, r) =>
     canon(l.check) === canon(r.check) && l.check.allOk === true &&
     l.reply.type === "validation-failed" && says(l.reply, "Could not find the entity for this lookup") &&
@@ -897,14 +901,15 @@ function rewriteLegacy(w, l, r) {
       hit("reverse-action-key");
     }
   });
-  // the message of a reverse rule that throws names the forward namespace
-  // (its `hint.rule` doesn't)
+  // so do the message and `hint.rule` of a reverse rule that throws. Only when
+  // this server names the reverse rule of the same action for the same error
   for (const k of ["check", "reply"]) {
-    const rule = l[k]?.hint?.rule;
-    if (l[k]?.type !== "permission-evaluation-failed" || rule?.[0] !== w.ns.P || !isRefAction(rule[1])) continue;
-    const [there, here] = [`\`${w.ns.T}.${rule[1]}\``, `\`${w.ns.P}.${rule[1]}\``];
-    if (!l[k].message.includes(there) || !r[k]?.message?.includes(here)) continue;
+    const [rule, mine] = [l[k]?.hint?.rule, r[k]?.hint?.rule];
+    if (l[k]?.type !== "permission-evaluation-failed" || !isRefAction(rule?.[1]) || rule[1] !== mine?.[1]) continue;
+    if (rule[0] !== w.ns.T || mine[0] !== w.ns.P) continue;
+    const [there, here] = [`\`${rule.join(".")}\``, `\`${mine.join(".")}\``];
     l[k].message = l[k].message.replace(there, here);
+    l[k].hint.rule = mine;
     l[k].hint.error.message = l[k].hint.error.message.replace(there, here);
     hit("reverse-error-rule");
   }

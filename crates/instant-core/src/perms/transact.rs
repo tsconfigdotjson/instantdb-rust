@@ -1023,7 +1023,6 @@ fn with_pending_refs(root: &str, v: &Value) -> Value {
 /// A check on its way to a result, with the refs fetched for it so far.
 struct Evaluation<'a> {
     check: &'a Check,
-    program: &'a Program,
     data: Value,
     linked: Option<Value>,
 }
@@ -1032,7 +1031,8 @@ struct Evaluation<'a> {
 /// evaluated before any verdict is looked at, so a rule that throws wins over
 /// one that denies. The first round runs without any `ref()` value; the refs
 /// that the unfinished checks reached are then fetched, and those checks run
-/// again, until none is left. A ref path that names no attribute fails the
+/// again, until none is left. A check without a rule finishes in its place
+/// in the first round. A ref path that names no attribute fails the
 /// request when it is fetched, whatever the rest of its rule says. Checks are
 /// listed in the order they finished, which also picks the denied check the
 /// error names.
@@ -1047,37 +1047,42 @@ async fn run_checks(
     let rules = checker.rules;
     let no_params = json!({});
     let mut done: Vec<(&Check, Value)> = vec![];
-    let mut todo: Vec<Evaluation> = vec![];
-    for check in &checks {
-        match &check.verdict {
-            Verdict::Denied => done.push((check, Value::Bool(false))),
-            Verdict::Allowed => done.push((check, Value::Bool(true))),
-            Verdict::Rule(program) => todo.push(Evaluation {
-                check,
-                program,
-                data: with_pending_refs("data", &check.bindings.data),
-                linked: check
-                    .bindings
-                    .linked
-                    .as_ref()
-                    .and_then(|l| l.data.as_ref())
-                    .map(|l| with_pending_refs("linkedData", l)),
-            }),
-        }
-    }
+    let mut todo: Vec<Evaluation> = checks
+        .iter()
+        .map(|check| Evaluation {
+            check,
+            data: with_pending_refs("data", &check.bindings.data),
+            linked: check
+                .bindings
+                .linked
+                .as_ref()
+                .and_then(|l| l.data.as_ref())
+                .map(|l| with_pending_refs("linkedData", l)),
+        })
+        .collect();
+    let has_rules = checks
+        .iter()
+        .any(|check| matches!(check.verdict, Verdict::Rule(_)));
     let mut auth_value = Value::Null;
-    if !todo.is_empty() && auth.user_id.is_some() {
+    if has_rules && auth.user_id.is_some() {
         auth_value = build_auth_value(conn, app_id, attrs, auth, &[]).await?;
         auth_value = with_pending_refs("auth", &auth_value);
     }
     while !todo.is_empty() {
         let mut unfinished: Vec<(Evaluation, Vec<Value>)> = vec![];
         for eval in todo {
+            let program = match &eval.check.verdict {
+                Verdict::Rule(program) => program,
+                verdict => {
+                    done.push((eval.check, matches!(verdict, Verdict::Allowed).into()));
+                    continue;
+                }
+            };
             let b = &eval.check.bindings;
             let env = EvalEnv::new(app_id, rules, &auth.request)
                 .with_modified_fields(b.modified_fields.clone().unwrap_or_default());
             let result = eval_program_result(
-                eval.program,
+                program,
                 &eval.data,
                 b.new_data.as_ref(),
                 &auth_value,
