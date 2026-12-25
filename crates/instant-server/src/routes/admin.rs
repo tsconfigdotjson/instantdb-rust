@@ -661,6 +661,27 @@ pub fn object_meta(result: &QueryResult) -> Value {
     json!({"page-info": page_info, "aggregate": aggregate})
 }
 
+/// The sandbox's `rules-override`, validated like saved rules
+/// (admin/routes.clj:226-229, :341-343). Link / unlink rules aren't covered
+/// by that validation; a broken one fails the transaction that loads it.
+fn rules_override(body: &Value) -> Result<Option<instant_core::perms::Rules>> {
+    let Some(code) = body
+        .get("rules-override")
+        .filter(|c| !matches!(c, Value::Null | Value::Bool(false)))
+    else {
+        return Ok(None);
+    };
+    let errors = instant_core::perms::validation_errors(code);
+    if !errors.is_empty() {
+        return Err(InstantError::validation_failed_input(
+            "rule",
+            code.clone(),
+            json!(errors),
+        ));
+    }
+    Ok(Some(instant_core::perms::Rules { code: code.clone() }))
+}
+
 /// AuthCtx for the perms-check debug routes: the request's own ip/origin,
 /// overridable per call (`ip-override` / `origin-override`; legacy
 /// admin/routes.clj:230-246, :332-363; non-blank strings only).
@@ -2481,6 +2502,7 @@ async fn query_perms_check_impl(
             json!([{"message": "Cannot test perms as admin"}]),
         ));
     }
+    let rules_override = rules_override(body)?;
     let q = body_query(body)?;
     let inference = bool_param(body, "inference?");
     service::assert_read_allowed(state, ctx.app_id).await?;
@@ -2494,9 +2516,9 @@ async fn query_perms_check_impl(
     let unfiltered = service::run_query(state, ctx.app_id, &attrs, &admin_perms, q).await?;
 
     let mut conn = state.pool.acquire().await.map_err(InstantError::from)?;
-    let rules = match body.get("rules-override") {
-        Some(code) if code.is_object() => instant_core::perms::Rules { code: code.clone() },
-        _ => instant_core::perms::Rules::load(&mut conn, ctx.app_id).await?,
+    let rules = match rules_override {
+        Some(rules) => rules,
+        None => instant_core::perms::Rules::load(&mut conn, ctx.app_id).await?,
     };
     // debugQuery / debugTransact may override request.ip / request.origin
     // (admin/routes.clj:230-231, :332-333 ip-override / origin-override)
@@ -2661,13 +2683,14 @@ async fn transact_perms_check_impl(
     let throw_missing = bool_param(body, "throw-on-missing-attrs?");
     let commit = bool_param(body, "dangerously-commit-tx");
     let mut attrs = (*service::load_attrs(state, ctx.app_id).await?).clone();
+    let rules_override = rules_override(body)?;
     let tx_steps = translate_steps(&attrs, steps, throw_missing)?;
     let parsed = instant_core::tx::parse_tx_steps(&tx_steps)?;
 
     let mut dbtx = state.pool.begin().await.map_err(InstantError::from)?;
-    let rules = match body.get("rules-override") {
-        Some(code) if code.is_object() => instant_core::perms::Rules { code: code.clone() },
-        _ => instant_core::perms::Rules::load(&mut dbtx, ctx.app_id).await?,
+    let rules = match rules_override {
+        Some(rules) => rules,
+        None => instant_core::perms::Rules::load(&mut dbtx, ctx.app_id).await?,
     };
     let auth_ctx = perms_check_auth_ctx(state, &ctx.perms, body);
     let (report, checks) = instant_core::perms::permissioned_transact_checked(

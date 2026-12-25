@@ -391,8 +391,8 @@ jobs:
             pr: dash storage rulewheres errors dashfuzz syncfuzz:3,4/5
             nightly: dash storage rulewheres errors dashfuzz syncfuzz:2,3/3
           - leg: storagefuzz
-            pr: storagefuzz celerrors syncfuzz:5/5 fuzz:1,13,25/50
-            nightly: storagefuzz celerrors conflicts fuzz:1,13,25/90
+            pr: storagefuzz celerrors linkperms syncfuzz:5/5 fuzz:1,13,25/50
+            nightly: storagefuzz celerrors linkperms conflicts fuzz:1,13,25/90
           - leg: seeds-1
             pr: perms:1/2 fuzz:2,14,26/50
             nightly: perms:1/5 schemapush:1/5 fuzz:2,14,26,37,48,59,70,81/90
@@ -529,12 +529,13 @@ jobs:
           # what the old fixed nightly lists had (fuzz 22+40, perms 4+12,
           # presence 4+8, fuzzschema 8+4, storage 3+7, sync 3+7, streams 3+5,
           # webhooks 2+5, auth 5+7, schemapush 7+7, dash 3+9, celerrors 1+7,
+          # linkperms 1+7,
           # race 3+7). A dispatch's `seeds` input runs specific extra seeds
           # (and then skips its own fresh ones unless seed_rotation is set).
           # run.sh prints the whole plan first and writes each leg's runs,
           # results and re-run commands to the job summary; the merge job
           # summarises the run.
-          FUZZ_FRESH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && (!inputs.seeds || inputs.seed_rotation) && 'fuzz:40 perms:12 presence:8 fuzzschema:4 storagefuzz:7 syncfuzz:7 streamfuzz:5 webhookfuzz:5 authfuzz:7 schemapush:7 dashfuzz:9 celerrors:7 race:7' || '' }}
+          FUZZ_FRESH_SEEDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && (!inputs.seeds || inputs.seed_rotation) && 'fuzz:40 perms:12 presence:8 fuzzschema:4 storagefuzz:7 syncfuzz:7 streamfuzz:5 webhookfuzz:5 authfuzz:7 schemapush:7 dashfuzz:9 celerrors:7 linkperms:7 race:7' || '' }}
           FUZZ_SEED_ROTATION: ${{ inputs.seed_rotation || github.run_number }}
           FUZZ_EXTRA_SEEDS: ${{ inputs.seeds }}
           # PRs and main run the same 400 rounds as the nightly's fixed
@@ -721,6 +722,9 @@ jobs:
           FUZZ_CELERRORS_SEEDS: "801"
           FUZZ_CELERRORS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '80' || '40' }}
           FUZZ_CELERRORS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '1' }}
+          FUZZ_LINKPERMS_SEEDS: "901"
+          FUZZ_LINKPERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '90' || '30' }}
+          FUZZ_LINKPERMS_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '4' || '1' }}
           FUZZ_RACE_SEEDS: "1 2 3"
           RACE_URL: http://localhost:8885
         run: KEEP=1 ./scripts/differential/run.sh

@@ -142,7 +142,7 @@ impl TxStep {
         }
     }
 
-    fn group_key(&self) -> &'static str {
+    pub(crate) fn group_key(&self) -> &'static str {
         match self {
             TxStep::AddAttr { .. } => "add-attr",
             TxStep::UpdateAttr(_) => "update-attr",

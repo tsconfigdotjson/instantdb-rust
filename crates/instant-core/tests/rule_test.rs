@@ -1978,16 +1978,11 @@ async fn explicit_link_rules_run_before_the_steps() {
     assert_ne!(err.error_type, "permission-denied");
 }
 
-/// When pre-checks of different kinds fail in one tx, the replay runs them
-/// grouped by kind (update checks in step order, then delete, then the
-/// link/unlink fallback views, then the explicit link / unlink rules), while
-/// legacy runs them in step order (`pre-checks` is a lazy `for` over the
-/// steps, permissioned_transaction.clj:279-476). Status, type and message
-/// are identical; only the etype in `hint.input` can differ, and only when
-/// several checks of different kinds fail. docs/PARITY.md (pre-check replay
-/// order) records the divergence and this test pins it.
+/// When several pre-checks fail in one tx, the first one in step order names
+/// the etype in `hint.input` (`pre-checks` is a lazy `for` over the steps,
+/// permissioned_transaction.clj:279-476), whatever kinds of check they are.
 #[tokio::test]
-async fn pre_check_replay_order_is_grouped_by_kind() {
+async fn pre_checks_run_in_step_order() {
     let pool = pool().await;
     let app = mk_app(&pool).await;
     let (schema, ids) = todo_schema_steps();
@@ -2014,8 +2009,7 @@ async fn pre_check_replay_order_is_grouped_by_kind() {
     )
     .await
     .unwrap();
-    // `mode: create` on the existing owner makes the steps fail, so the
-    // pre-checks are replayed
+    // `mode: create` on the existing owner would fail while the steps run
     let err = transact_with_perms(
         &pool,
         app,
@@ -2028,10 +2022,8 @@ async fn pre_check_replay_order_is_grouped_by_kind() {
     .await
     .unwrap_err();
     assert_eq!(err.error_type, "permission-denied");
-    // legacy names the unlink step's etype (step order); the replay runs the
-    // update pre-check first
     let hint = err.hint.expect("permission-denied carries a hint");
-    assert_eq!(hint["input"], json!(["owners", "object"]));
+    assert_eq!(hint["input"], json!(["todos", "object"]));
 }
 
 /// Create checks bind legacy's locally approximated post-tx entity
