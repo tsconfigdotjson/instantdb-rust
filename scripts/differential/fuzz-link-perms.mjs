@@ -14,6 +14,7 @@
 //                project (one)  <-> P.tasks
 //                watch   (many) <-> P.watchers
 //                parent  (one)  <-> T.children
+//                boss    (one)  <-> P.minions, deleted with its P
 //   lp<i> ("P"): name, slug (unique)
 // and a script of transactions. Every transaction runs as a guest or a
 // signed-in user, first through `/admin/transact_perms_check` (dry run) and
@@ -80,6 +81,7 @@ const chance = (p) => rand() < p;
 
 const SEEDED = ["t1", "t2", "t3", "p1", "p2"];
 const bare = (name) => name.replace("~", "");
+const slugOf = (name) => `slug-${bare(name)}`;
 const kindOf = (name) => (bare(name)[0] === "t" ? "T" : "P");
 const up = (name, vals = {}) => ["update", kindOf(name), name, vals];
 const create = (name, vals = {}) => ["create", kindOf(name), name, vals];
@@ -245,6 +247,21 @@ world("combo/delete", { ...T({ delete: "data.title != 't2'", unlink: { $default:
   tx([del("p1")]),
   tx([link("t3", "project", "p1")]),
 ]);
+world("cascade/rule-params", T({ delete: "ruleParams.k == 1" }), [
+  tx([link("t1", "boss", "p1")]),
+  tx([del("p1")]),
+  tx([unlink("t1", "boss", "p1"), del("p1")]),
+  tx([params("p1", { k: 1 }), del("p1")], { via: "http" }),
+]);
+world("cascade/linked-in-the-tx", T({ delete: "false" }), [
+  tx([link("t2", "boss", "p2"), del("p2")]),
+]);
+world("cascade/moved-in-the-tx", T({ delete: "data.title == 't1'" }), [
+  tx([link("t1", "boss", "p1"), link("t2", "boss", "p1")]),
+  tx([link("t2", "boss", "p2"), del("p1")]),
+  tx([unlink("t2", "boss", "p1")]),
+  tx([link("t1", "boss", "p2"), del("p1")]),
+]);
 world("combo/delete-missing", T({ delete: "data.title == null", create: "false" }), [
   tx([del("tn")]),
   tx([del("t1")]),
@@ -338,6 +355,9 @@ world("missing/lookup-target", { ...T({ link: { watch: "true" } }), ...P({ creat
   tx([link("t2", "project", "~pn")]),
   tx([link("t2", "watch", "~pn")], { via: "http" }),
   tx([unlink("t1", "project", "~pn")]),
+  // given the lookup's value by the same tx, under its id
+  tx([up("p2", { slug: slugOf("pn") }), link("t2", "project", "~pn")]),
+  tx([up("pn", { slug: slugOf("pn") }), link("t2", "project", "~pn")], { via: "http" }),
 ]);
 world("missing/target", { ...T({ link: { watch: "true" } }), ...P({ view: "false", link: { tasks: "false" } }) }, [
   tx([link("t2", "project", "px")]),
@@ -413,9 +433,6 @@ world("gap/created-target-view", P({ view: "true" }), [
 world("gap/created-target-view-http", P({ view: "data.name == 'pn'" }), [
   // ...only over the socket
   tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { via: "http" }),
-]);
-world("gap/found-target", P({ view: "false" }), [
-  tx([up("p2", { slug: "slug-pn" }), link("t2", "project", "~pn")], { exception: "found-lookup-target", checkOnly: true }),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -506,6 +523,8 @@ function genOp() {
     () => [unlink(t(), "parent", t()), link(t(), "watch", "p1", "p2")],
     () => [connectStep(unlink), del(pick(["t3", "tn"]))],
     () => [link(t(), "project", "px")],
+    () => [link(pick(["t3", "tn"]), "boss", "pn"), ...(chance(0.5) ? [del("pn")] : [])],
+    () => [del("pn")],
     () => [connectStep(link), create(t(), { title: val() })],
   ])();
   if (chance(0.25)) steps.unshift(params(chance(0.5) ? t() : p(), { k: pick([1, 2]) }));
@@ -539,6 +558,7 @@ for (const w of RUN) {
       "unique?": !!opts.unique,
       "index?": !!opts.unique,
       ...(opts.to ? { "reverse-identity": [ids(), w.ns[opts.to], opts.rev] } : {}),
+      ...(opts.cascade ? { "on-delete": "cascade" } : {}),
     };
     ATTRS.push(a);
     w.attrs[`${side}.${label}`] = { id, side, label, to: opts.to };
@@ -554,10 +574,10 @@ for (const w of RUN) {
   attr("T", "project", { to: "P", rev: "tasks" });
   attr("T", "watch", { to: "P", rev: "watchers", many: true });
   attr("T", "parent", { to: "T", rev: "children" });
+  attr("T", "boss", { to: "P", rev: "minions", cascade: true });
   for (const op of w.ops) op.newAttrs = (op.newAttrs ?? []).map(([side, label, ref]) => ({ side, label, ref: !!ref, ids: [ids(), ids(), ids()] }));
 }
 const ATTR_LABEL = new Map(ATTRS.map((a) => [a.id, a["forward-identity"]]));
-const slugOf = (name) => `slug-${bare(name)}`;
 
 function rulesOf(w, rules) {
   const out = {};
@@ -683,7 +703,7 @@ async function wsSend(conn, msg) {
 // ---------------------------------------------------------------------------
 // state
 
-const stateQuery = (w) => ({ [w.ns.T]: { project: {}, watch: {}, parent: {} }, [w.ns.P]: {} });
+const stateQuery = (w) => ({ [w.ns.T]: { project: {}, watch: {}, parent: {}, boss: {} }, [w.ns.P]: {} });
 const subQuery = (w) => ({ [w.ns.T]: { project: {} } });
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 // by id, after `norm`: an id a server chose sorts as `<uuid>`
@@ -694,7 +714,7 @@ function stateView(w, body) {
   const linkIds = (row, l) => asList(row[l]).map((x) => x.id).sort();
   body = norm(body);
   return {
-    T: byId(body?.[w.ns.T] ?? []).map((row) => ({ ...row, project: linkIds(row, "project"), watch: linkIds(row, "watch"), parent: linkIds(row, "parent") })),
+    T: byId(body?.[w.ns.T] ?? []).map((row) => ({ ...row, project: linkIds(row, "project"), watch: linkIds(row, "watch"), parent: linkIds(row, "parent"), boss: linkIds(row, "boss") })),
     P: byId(body?.[w.ns.P] ?? []),
   };
 }
@@ -854,12 +874,6 @@ const EXCEPTIONS = {
     canon(l.check) === canon(r.check) && l.check.allOk === true &&
     l.reply.type === "validation-failed" && says(l.reply, "Could not find the entity for this lookup") &&
     r.reply.op === "transact-ok" && r.live === "converged",
-  // a link by a lookup that another step makes match an entity it names by id:
-  // legacy runs no check on the target
-  "found-lookup-target": (w, l, r) =>
-    l.check.status === 200 && l.check.allOk === true && !l.check.checks.some((c) => c.action === "view") &&
-    r.check.status === 200 && r.check.allOk === false &&
-    r.check.checks.some((c) => c.action === "view" && c.etype === w.ns.P && c["check-pass?"] === false),
 };
 const hits = new Map([...Object.keys(EXCEPTIONS), "reverse-program-etype", "reverse-error-rule", "reverse-action-key"].map((id) => [id, 0]));
 const hit = (id) => hits.set(id, hits.get(id) + 1);

@@ -244,10 +244,11 @@ async fn fallback_views_a_target_created_in_the_tx() {
     w.allowed(view("data.name == 'bob'"), steps).await;
 }
 
-/// A link by a lookup that only matches because an earlier step gave the
-/// target that value is checked like a link to the target by id.
+/// A link by a lookup only finds an entity stored before the tx or written
+/// through that lookup: it can't reach one the tx renames or creates by id
+/// around the target's rules.
 #[tokio::test]
-async fn lookup_targets_are_checked_under_their_real_id() {
+async fn lookup_targets_match_before_the_tx() {
     let w = World::new().await;
     let by_name = json!([
         "add-triple",
@@ -255,35 +256,22 @@ async fn lookup_targets_are_checked_under_their_real_id() {
         w.ids.todos_owner,
         [w.ids.owners_name, "bob"]
     ]);
-    let owners = |action: &str, rule: &str| json!({"owners": {"allow": {action: rule}}});
-    // a lookup never brings a link target into being
-    let e = w.fails(json!({}), json!([by_name.clone()])).await;
-    assert_eq!(e.error_type, "validation-failed");
-
-    let renamed = json!([
-        ["add-triple", w.owner, w.ids.owners_name, "bob"],
-        by_name.clone()
-    ]);
     let new = Uuid::new_v4();
-    let created = json!([
-        ["add-triple", new, w.ids.owners_id, new],
-        ["add-triple", new, w.ids.owners_name, "bob"],
-        by_name
-    ]);
-    for (steps, action) in [(renamed, "update"), (created, "create")] {
-        w.denied(owners("view", "false"), steps.clone(), "owners")
-            .await;
-        w.allowed(owners("view", "data.name == 'bob'"), steps.clone())
-            .await;
-        w.denied(rev_link_rule("false"), steps.clone(), "owners")
-            .await;
-        w.allowed(
-            rev_link_rule(&format!(
-                "actions.data == '{action}' && data.name == 'bob' && linkedData.title == 't'"
-            )),
-            steps,
-        )
-        .await;
+    for steps in [
+        json!([by_name.clone()]),
+        json!([
+            ["add-triple", w.owner, w.ids.owners_name, "bob"],
+            by_name.clone()
+        ]),
+        json!([
+            ["add-triple", new, w.ids.owners_id, new],
+            ["add-triple", new, w.ids.owners_name, "bob"],
+            by_name
+        ]),
+    ] {
+        let e = w.fails(json!({}), steps).await;
+        assert_eq!(e.error_type, "validation-failed");
+        assert!(e.message.contains("lookup does not exist"), "{e:?}");
     }
 }
 
@@ -319,9 +307,10 @@ async fn rule_params_of_the_linked_entity_are_merged() {
 }
 
 /// The delete rule of an entity a cascade reaches sees the rule params given
-/// for the entity named in the delete.
+/// for the entity named in the delete, and the cascade follows the links as
+/// they were before the tx.
 #[tokio::test]
-async fn cascaded_deletes_inherit_rule_params() {
+async fn cascaded_deletes() {
     let w = World::new().await;
     let (notes_id, notes_todo, note) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     w.admin(json!([
@@ -335,6 +324,7 @@ async fn cascaded_deletes_inherit_rule_params() {
     ]))
     .await;
     let rules = json!({"notes": {"allow": {"delete": "ruleParams.k == 1"}}});
+    let no_delete = json!({"notes": {"allow": {"delete": "false"}}});
     let delete = json!(["delete-entity", w.todo, "todos"]);
     w.denied(rules.clone(), json!([delete.clone()]), "notes")
         .await;
@@ -343,6 +333,33 @@ async fn cascaded_deletes_inherit_rule_params() {
         json!([["rule-params", w.todo, "todos", {"k": 1}], delete]),
     )
     .await;
+
+    // what a delete cascades to is fixed before the write: a note linked to
+    // the todo in the same tx stays, its delete rule never ran
+    let other = Uuid::new_v4();
+    w.admin(json!([
+        ["add-triple", other, w.ids.todos_id, other],
+        ["add-triple", other, w.ids.todos_title, "other"]
+    ]))
+    .await;
+    let steps = json!([
+        ["add-triple", note, notes_todo, other],
+        ["delete-entity", other, "todos"]
+    ]);
+    w.allowed(no_delete.clone(), steps.clone()).await;
+    w.admin(steps).await;
+    assert_eq!(entity_triples(&w.pool, w.app, note).await.len(), 1);
+    // ...and one moved away from it in the same tx goes with it
+    w.admin(json!([["add-triple", note, notes_todo, w.todo]]))
+        .await;
+    let third = Uuid::new_v4();
+    let steps = json!([
+        ["add-triple", note, notes_todo, third],
+        ["delete-entity", w.todo, "todos"]
+    ]);
+    w.denied(no_delete, steps.clone(), "notes").await;
+    w.admin(steps).await;
+    assert_eq!(entity_triples(&w.pool, w.app, note).await.len(), 0);
 }
 
 /// Writes through an attr the same tx adds used to run no pre-check at all.

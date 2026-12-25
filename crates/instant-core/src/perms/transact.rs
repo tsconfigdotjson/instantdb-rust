@@ -793,72 +793,6 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// Checks the target of a link by a lookup that only matches because
-    /// another step of the tx gives the target that value, naming it by id (a
-    /// target written through the same lookup is an ordinary one). Legacy has
-    /// no entry for the lookup in its entity maps and runs no check on the
-    /// target at all, so such a link would get around its `view` and link
-    /// rules; here it is checked like a link to the entity by id
-    /// (docs/PARITY.md).
-    fn post_check_found_target(
-        &mut self,
-        list: &mut CheckList,
-        link: &LinkEnd,
-        linked: &EntityKey,
-        rev_link_rule: Option<Arc<Program>>,
-        resolved: &HashMap<(Uuid, CanonicalValue), Uuid>,
-    ) -> Result<()> {
-        let EidRef::Lookup(attr_id, value) = &link.key.0 else {
-            return Ok(());
-        };
-        let Some(eid) = resolved.get(&(*attr_id, value.clone())).copied() else {
-            return Ok(());
-        };
-        let key = (EidRef::Id(eid), link.key.1.clone());
-        let creates = !self.entities.contains_key(&key);
-        let action = if rev_link_rule.is_some() {
-            "link"
-        } else {
-            "view"
-        };
-        let verdict = match rev_link_rule {
-            Some(p) => Verdict::Rule(p),
-            None => self.verdict(&key.1, action)?,
-        };
-        // not one of legacy's checks: the sandbox lists it when it can deny
-        if matches!(verdict, Verdict::Allowed) {
-            return Ok(());
-        }
-        // `ruleParams(...)` on the target may name it either way
-        let named = if self.rule_params.contains_key(&link.key) {
-            &link.key
-        } else {
-            &key
-        };
-        let params = self.params(named, Some(linked));
-        let linked_key = (action == "link").then_some(linked);
-        self.push(
-            list,
-            action,
-            &key,
-            Some(eid),
-            verdict,
-            linked_key,
-            params,
-            |c| {
-                let data = object(c.updated.get(&key));
-                Bindings {
-                    new_data: Some(data.clone()),
-                    data,
-                    linked: linked_key.map(|k| Linked::new(&k.1, c.updated.get(k))),
-                    actions: linked_key.map(|k| link_actions(creates, !c.entities.contains_key(k))),
-                    ..Bindings::default()
-                }
-            },
-        );
-        Ok(())
-    }
-
     /// Legacy `post-create-checks` (permissioned_transaction.clj:478-602).
     /// `resolved` has the entities the write found or made for the lookups
     /// that matched nothing before it.
@@ -889,10 +823,7 @@ impl Checker<'_> {
                     });
                 }
                 CheckStep::Triple(t) if t.op != TripleOp::Retract => {
-                    let found = self.post_check_triple(&mut list, t, &modified, resolved)?;
-                    if let (Some(link), Some(rule)) = (&t.link, found) {
-                        self.post_check_found_target(&mut list, link, &t.key, rule, resolved)?;
-                    }
+                    self.post_check_triple(&mut list, t, &modified, resolved)?;
                 }
                 _ => {}
             }
@@ -900,15 +831,13 @@ impl Checker<'_> {
         Ok(list.checks)
     }
 
-    /// Returns the reverse link rule (if any) when the step links to a target
-    /// that was not stored and that no step writes under the same name.
     fn post_check_triple(
         &mut self,
         list: &mut CheckList,
         t: &TripleStep,
         modified: &HashMap<EidRef, Vec<String>>,
         resolved: &HashMap<(Uuid, CanonicalValue), Uuid>,
-    ) -> Result<Option<Option<Arc<Program>>>> {
+    ) -> Result<()> {
         let eid_of = |key: &EntityKey| match &key.0 {
             EidRef::Id(id) => Some(*id),
             EidRef::Lookup(a, v) => resolved.get(&(*a, v.clone())).copied(),
@@ -957,13 +886,14 @@ impl Checker<'_> {
                     create,
                 );
             }
-            return Ok(None);
+            return Ok(());
         };
         let rev = &link.key;
         let rev_existed = self.entities.contains_key(rev);
-        // a target no step writes stays missing: there is nothing to check
+        // a target no step writes stays missing: there is nothing to check. (A
+        // lookup target that no step writes through that lookup fails the
+        // write: it only matches entities stored before the tx.)
         let creates_rev = !rev_existed && self.updated.contains_key(rev);
-        let found = (!rev_existed && !creates_rev).then(|| programs.rev.clone());
         let params = self.params(key, Some(rev));
         let rev_params = self.params(rev, Some(key));
         if programs.fwd.is_some() || programs.rev.is_some() {
@@ -1011,7 +941,7 @@ impl Checker<'_> {
                     },
                 );
             }
-            return Ok(found);
+            return Ok(());
         }
         if creates {
             let verdict = self.verdict(&key.1, "create")?;
@@ -1046,7 +976,7 @@ impl Checker<'_> {
                 },
             );
         }
-        Ok(found)
+        Ok(())
     }
 }
 
@@ -1383,31 +1313,6 @@ pub async fn permissioned_transact_checked(
     check_steps.sort_by_key(|(op, _)| ops_order.iter().position(|o| o == op));
     let report = tx::transact(conn, app_id, attrs, steps, &TxOptions::default()).await?;
 
-    // a link target that a concurrent tx committed under its lookup after the
-    // entities were loaded is an existing entity too
-    let mut late: Vec<EntityKey> = vec![];
-    for (_, step) in &check_steps {
-        let CheckStep::Triple(TripleStep {
-            link: Some(link), ..
-        }) = step
-        else {
-            continue;
-        };
-        let EidRef::Lookup(attr_id, value) = &link.key.0 else {
-            continue;
-        };
-        if let Some(eid) = report.resolved_lookups.get(&(*attr_id, value.clone())) {
-            let key = (EidRef::Id(*eid), link.key.1.clone());
-            if !checker.updated.contains_key(&link.key) && !checker.updated.contains_key(&key) {
-                late.push(key);
-            }
-        }
-    }
-    if !late.is_empty() {
-        let found = load_entities(conn, app_id, &step_attrs, &late).await?;
-        checker.updated.extend(found.clone());
-        checker.entities.extend(found);
-    }
     let checks = checker.post_checks(&check_steps, &report.resolved_lookups)?;
     results.extend(run_checks(conn, app_id, &step_attrs, auth, &checker, checks).await?);
     Ok((report, results))
