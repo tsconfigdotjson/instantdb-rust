@@ -877,7 +877,9 @@ const EXCEPTIONS = {
   "created-lookup-target": (w, l, r) =>
     canon(l.check) === canon(r.check) && l.check.allOk === true &&
     l.reply.type === "validation-failed" && says(l.reply, "Could not find the entity for this lookup") &&
-    r.reply.op === "transact-ok" && r.live === "converged",
+    r.reply.op === "transact-ok" &&
+    // (the entity has no `id`, so `live` can't match its two views by it)
+    [r.guest, r.live].every((seen) => says(seen, "slug-pn")),
 };
 const hits = new Map([...Object.keys(EXCEPTIONS), "reverse-program-etype", "reverse-error-rule", "reverse-action-key"].map((id) => [id, 0]));
 const hit = (id) => hits.set(id, hits.get(id) + 1);
