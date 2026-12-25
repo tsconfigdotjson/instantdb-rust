@@ -811,7 +811,8 @@ async fn fetch_entity_maps(
 }
 
 /// [`fetch_entity_maps`] with only the labels that have a triple (plus
-/// `id`), the maps legacy's `triples->map` builds: rules read a missing label
+/// `id`), the maps legacy's `triples->map` builds from the `ea` index (so
+/// cardinality-many links aren't in them): rules read a missing label
 /// as null either way, but the perms-check sandbox shows the map.
 async fn fetch_stored_entity_maps(
     conn: &mut PgConnection,
@@ -823,7 +824,7 @@ async fn fetch_stored_entity_maps(
     let attr_ids: Vec<Uuid> = attrs.attrs_of_etype(etype).map(|a| a.id).collect();
     let rows = sqlx::query(
         "SELECT entity_id, attr_id, value FROM triples
-         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3)",
+         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3) AND ea",
     )
     .bind(app_id)
     .bind(eids)
@@ -838,9 +839,7 @@ async fn fetch_stored_entity_maps(
             .or_insert_with(|| Map::from_iter([("id".to_string(), json!(eid))]));
         let attr_id: Uuid = row.get("attr_id");
         if let Some(a) = attrs.get(&attr_id) {
-            if a.cardinality == Cardinality::One {
-                m.insert(a.label.clone(), row.get("value"));
-            }
+            m.insert(a.label.clone(), row.get("value"));
         }
     }
     Ok(out)

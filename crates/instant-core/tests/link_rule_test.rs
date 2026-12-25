@@ -629,3 +629,93 @@ async fn sandbox_check_results() {
     assert_eq!(checks[1]["check-pass?"], json!(false));
     assert_eq!(checks[1]["program"]["display-code"], json!(false));
 }
+
+/// An entity that only has links of cardinality many, and no `id`, doesn't
+/// exist yet for the rules: the next write to it is a create.
+#[tokio::test]
+async fn an_entity_with_many_links_only_is_created_by_the_next_write() {
+    let w = World::new().await;
+    let (watch, new) = (Uuid::new_v4(), Uuid::new_v4());
+    w.admin(json!([
+        ["add-attr", {"id": watch, "forward-identity": [Uuid::new_v4(), "todos", "watch"],
+          "reverse-identity": [Uuid::new_v4(), "owners", "watchers"], "value-type": "ref",
+          "cardinality": "many", "unique?": false, "index?": false}],
+        ["add-triple", new, watch, w.owner]
+    ]))
+    .await;
+    let write = json!([
+        ["add-triple", new, w.ids.todos_id, new],
+        ["add-triple", new, w.ids.todos_title, "x"]
+    ]);
+    w.allowed(
+        json!({"todos": {"allow": {"update": "false"}}}),
+        write.clone(),
+    )
+    .await;
+    w.denied(
+        json!({"todos": {"allow": {"create": "false"}}}),
+        write.clone(),
+        "todos",
+    )
+    .await;
+    w.admin(write.clone()).await;
+    w.denied(
+        json!({"todos": {"allow": {"update": "false"}}}),
+        write,
+        "todos",
+    )
+    .await;
+}
+
+/// `linkedData.ref` in a reverse rule starts from the entity a lookup found.
+/// Legacy throws there: `linkedData.id` is the lookup.
+#[tokio::test]
+async fn linked_ref_of_an_entity_named_by_a_lookup() {
+    let w = World::new().await;
+    let slug = Uuid::new_v4();
+    w.admin(json!([
+        ["add-attr", {"id": slug, "forward-identity": [Uuid::new_v4(), "todos", "slug"],
+          "value-type": "blob", "cardinality": "one", "unique?": true, "index?": true}],
+        ["add-triple", w.todo, slug, "s"],
+        w.link()
+    ]))
+    .await;
+    let by_slug = json!([slug, "s"]);
+    let steps = json!([
+        ["add-triple", by_slug, w.ids.todos_id, by_slug],
+        ["add-triple", by_slug, w.ids.todos_owner, w.owner]
+    ]);
+    w.allowed(
+        rev_link_rule("linkedData.ref('owner.name') == ['ann']"),
+        steps.clone(),
+    )
+    .await;
+    w.denied(
+        rev_link_rule("linkedData.ref('owner.name') == []"),
+        steps,
+        "owners",
+    )
+    .await;
+}
+
+/// The two sides of a self link are two checks, also when `$default` is the
+/// rule of both.
+#[tokio::test]
+async fn both_sides_of_a_self_link_are_listed() {
+    let w = World::new().await;
+    let parent = Uuid::new_v4();
+    w.admin(json!([
+        ["add-attr", {"id": parent, "forward-identity": [Uuid::new_v4(), "todos", "parent"],
+          "reverse-identity": [Uuid::new_v4(), "todos", "children"], "value-type": "ref",
+          "cardinality": "one", "unique?": false, "index?": false}],
+        ["add-triple", w.todo, parent, w.todo]
+    ]))
+    .await;
+    let rules = json!({"todos": {"allow": {"unlink": {"$default": "true"}}}});
+    let unlink = json!(["retract-triple", w.todo, parent, w.todo]);
+    let checks = w
+        .run(&rules, json!([unlink.clone(), unlink]), false)
+        .await
+        .unwrap();
+    assert_eq!(checks.len(), 2, "{checks:?}");
+}

@@ -330,6 +330,30 @@ world("params/unlink", T({ unlink: { project: "ruleParams.k == 1" } }), [
 ]);
 
 // --- lookups
+// both sides under $default: two checks, though equal
+world("combo/self-link-default", T({ link: { $default: "actions.data == 'update'" }, unlink: { $default: "data.title == 't1'" } }), [
+  tx([link("t1", "parent", "t1")]),
+  tx([link("t1", "parent", "t1")], { via: "http" }),
+  tx([unlink("t2", "parent", "t2")]),
+  tx([unlink("t1", "parent", "t1")]),
+]);
+// a link step alone (no `id` over the socket) of cardinality many: the entity
+// doesn't exist yet for the next write
+world("combo/many-link-only", T({ update: "false", delete: "data.title == null", create: "data.title != 'no'" }), [
+  tx([link("tn", "watch", "p1")]),
+  tx([up("tn", { title: "no" })]),
+  tx([link("t3", "parent", "tn")]),
+  tx([del("tn")]),
+  tx([link("p1", "watchers", "tn")]),
+  tx([up("tn", { title: "tn" })]),
+  tx([up("tn", { title: "x" })]),
+]);
+world("combo/many-link-only-linked", P({ link: { tasks: "actions.linkedData == 'create'", watchers: "actions.linkedData == 'create'" } }), [
+  tx([link("tn", "watch", "p1")]),
+  tx([link("tn", "watch", "p2")]),
+  tx([link("tn", "project", "p2")]),
+  tx([link("tn", "watch", "p1")]),
+]);
 world("lookup/existing", T({ link: { project: "linkedData.name == 'p1'" }, unlink: { project: "linkedData.name == 'p2'" } }), [
   tx([link("~t2", "project", "~p2")]),
   tx([link("~t2", "project", "~p1")]),
@@ -427,6 +451,10 @@ world("gap/rev-bind", P({ link: { tasks: "isP1" } }, ["isP1", "data.name == 'p1'
 ]);
 world("gap/rev-data-ref", P({ link: { tasks: "data.ref('tasks.title') == ['t1']" } }), [
   tx([link("t2", "project", "p1")], { exception: "reverse-rule-namespace", checkOnly: true }),
+]);
+world("gap/linked-ref-of-a-lookup", P({ link: { tasks: "linkedData.ref('project.name') == ['p1']" } }), [
+  tx([link("t1", "project", "p2")], { checkOnly: true }),
+  tx([link("~t1", "project", "p2")], { exception: "linked-ref-of-a-lookup" }),
 ]);
 world("gap/created-target-without-id", P({ view: "true" }), [
   tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target", omitIds: true }),
@@ -866,7 +894,14 @@ const [legacy, rust] = await Promise.all([runOn("legacy"), runOn("rust")]);
 // retires it instead of hiding behind it.
 
 const says = (v, text) => JSON.stringify(v ?? null).includes(text);
+const REF_CRASH = "Function '_ref' failed with arg(s)";
 const EXCEPTIONS = {
+  // a reverse link rule's linkedData is the entity as the steps leave it, and
+  // the `id` step of an entity named by a lookup writes the lookup there:
+  // legacy's `linkedData.ref` can't read it and throws. This server reads the
+  // refs of the entity the lookup found
+  "linked-ref-of-a-lookup": (w, l, r) =>
+    linkedRefCrash(l) && r.check.allOk === true && r.reply.op === "transact-ok" && r.live === "converged",
   // rule.clj builds a reverse link / unlink program with the forward
   // namespace: its binds are looked up there and `data.ref` walks from there
   "reverse-rule-namespace": (w, l, r) =>
@@ -881,6 +916,15 @@ const EXCEPTIONS = {
     // (the entity has no `id`, so `live` can't match its two views by it)
     [r.guest, r.live].every((seen) => says(seen, "slug-pn")),
 };
+const linkedRefCrash = (l) =>
+  l.check.type === "permission-evaluation-failed" && l.check.hint?.error?.type === "INTERNAL_ERROR" && says(l.check, REF_CRASH);
+/// ...which generated ops reach too: a link step whose forward entity is
+/// named by a lookup, and a rule of ours that didn't throw that way
+const namesForwardByLookup = (w, op) =>
+  op.steps.some(([action, side, name, obj]) => {
+    if (action !== "link") return false;
+    return Object.entries(obj).some(([label, targets]) => (w.attrs[`${side}.${label}`]?.reverse ? targets : [name]).some((n) => n.startsWith("~")));
+  });
 const hits = new Map([...Object.keys(EXCEPTIONS), "reverse-program-etype", "reverse-error-rule", "reverse-action-key"].map((id) => [id, 0]));
 const hit = (id) => hits.set(id, hits.get(id) + 1);
 
@@ -937,6 +981,10 @@ for (const w of RUN) {
         continue;
       }
       console.error(`EXCEPTION ${op.exception} does not hold`);
+    } else if (linkedRefCrash(l) && namesForwardByLookup(w, op) && !says(r, "INTERNAL_ERROR") && [200, 400].includes(r.check.status)) {
+      hit("linked-ref-of-a-lookup");
+      // legacy wrote nothing: from here on the states may differ
+      break;
     } else if (canon(l) === canon(r) && r.live !== undefined === !op.checkOnly && (op.checkOnly || r.live === "converged")) continue;
     mismatches++;
     console.error(`MISMATCH ${where}\n  rules: ${JSON.stringify(w.rules)}`);

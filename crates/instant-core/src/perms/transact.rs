@@ -100,18 +100,20 @@ struct Bindings {
 
 struct Linked {
     etype: String,
+    eid: Option<Uuid>,
     /// None when the entity doesn't exist where the check runs: `linkedData`
     /// is then unbound
     data: Option<Value>,
 }
 
 /// Identifies equal checks (legacy `(distinct checks)`): within one phase the
-/// bindings follow from the entity, the rule, the linked entity and the rule
-/// params.
+/// bindings follow from the entity, the link label its rule was looked up
+/// for, the linked entity and the rule params. The label and not the rule: a
+/// self link's two sides can both fall to `$default` and are two checks.
 type CheckId = (
     &'static str,
     EntityKey,
-    Option<(Vec<String>, EntityKey)>,
+    Option<(String, EntityKey)>,
     Option<String>,
 );
 
@@ -402,7 +404,9 @@ async fn plan_steps(
 
 /// Legacy `load-entities-map` (permissioned_transaction.clj:142-172): every
 /// entity a step writes, links to or deletes, as stored before the tx.
-/// Entities without a triple, and lookups that matched nothing, are absent.
+/// Lookups that matched nothing are absent, and so are entities without an
+/// `ea` triple: one that only has links of cardinality many (made by a link
+/// step alone, without an `id`) doesn't exist yet for legacy's rules.
 async fn load_entities(
     conn: &mut PgConnection,
     app_id: Uuid,
@@ -586,21 +590,17 @@ impl Checker<'_> {
         key: &EntityKey,
         eid: Option<Uuid>,
         verdict: Verdict,
-        linked: Option<&EntityKey>,
+        linked: Option<(&str, &EntityKey)>,
         rule_params: Option<Value>,
         bindings: impl FnOnce(&Self) -> Bindings,
     ) {
         if self.fail_fast && matches!(verdict, Verdict::Allowed) {
             return;
         }
-        let rule = match (&verdict, linked) {
-            (Verdict::Rule(p), Some(linked)) => Some((p.path.clone(), linked.clone())),
-            _ => None,
-        };
         let id = (
             action,
             key.clone(),
-            rule,
+            linked.map(|(label, linked)| (label.to_string(), linked.clone())),
             rule_params.as_ref().map(Value::to_string),
         );
         if !list.seen.insert(id) {
@@ -719,12 +719,12 @@ impl Checker<'_> {
                     key,
                     id_of(key),
                     verdict,
-                    Some(rev),
+                    Some((&t.label, rev)),
                     params,
                     |c| Bindings {
                         data: object(c.entities.get(key)),
                         new_data: Some(object(c.updated.get(key))),
-                        linked: Some(Linked::new(&rev.1, c.entities.get(rev))),
+                        linked: Some(Linked::new(rev, c.entities.get(rev))),
                         actions: actions(rev_exists),
                         ..Bindings::default()
                     },
@@ -738,7 +738,7 @@ impl Checker<'_> {
                     rev,
                     id_of(rev),
                     verdict,
-                    Some(key),
+                    Some((&link.label, key)),
                     rev_params,
                     |c| {
                         // a link rule on the reverse side sees the entity as the
@@ -751,7 +751,7 @@ impl Checker<'_> {
                         Bindings {
                             data: object(c.entities.get(rev)),
                             new_data: Some(object(c.updated.get(rev))),
-                            linked: Some(Linked::new(&key.1, linked)),
+                            linked: Some(Linked::new(key, linked)),
                             actions: actions(exists),
                             ..Bindings::default()
                         }
@@ -905,14 +905,14 @@ impl Checker<'_> {
                     key,
                     eid_of(key),
                     verdict,
-                    Some(rev),
+                    Some((&t.label, rev)),
                     params,
                     |c| {
                         let data = object(written(c, key).as_ref());
                         Bindings {
                             new_data: Some(data.clone()),
                             data,
-                            linked: Some(Linked::new(&rev.1, written(c, rev).as_ref())),
+                            linked: Some(Linked::new(rev, written(c, rev).as_ref())),
                             actions: Some(link_actions(true, !rev_existed)),
                             ..Bindings::default()
                         }
@@ -927,14 +927,14 @@ impl Checker<'_> {
                     rev,
                     eid_of(rev),
                     verdict,
-                    Some(key),
+                    Some((&link.label, key)),
                     rev_params,
                     |c| {
                         let data = object(written(c, rev).as_ref());
                         Bindings {
                             new_data: Some(data.clone()),
                             data,
-                            linked: Some(Linked::new(&key.1, written(c, key).as_ref())),
+                            linked: Some(Linked::new(key, written(c, key).as_ref())),
                             actions: Some(link_actions(true, creates)),
                             ..Bindings::default()
                         }
@@ -981,9 +981,21 @@ impl Checker<'_> {
 }
 
 impl Linked {
-    fn new(etype: &str, data: Option<&Map<String, Value>>) -> Self {
+    /// The entity `linkedData.ref()` starts from. An entity a step names by a
+    /// lookup has that lookup as its `id` once the steps are applied, which
+    /// legacy's `ref` crashes on; this server reads the entity it found.
+    fn ref_root(&self) -> Option<Uuid> {
+        let data = self.data.as_ref()?;
+        match data.get("id") {
+            Some(Value::Array(_)) => self.eid,
+            _ => ref_root(data),
+        }
+    }
+
+    fn new(key: &EntityKey, data: Option<&Map<String, Value>>) -> Self {
         Linked {
-            etype: etype.to_string(),
+            etype: key.1.clone(),
+            eid: id_of(key),
             data: data.cloned().map(Value::Object),
         }
     }
@@ -1010,11 +1022,11 @@ fn ref_root(v: &Value) -> Option<Uuid> {
     Uuid::parse_str(v.get("id")?.as_str()?).ok()
 }
 
-/// `v` with every `ref()` still to be fetched. Entities that don't exist bind
-/// an empty map.
-fn with_pending_refs(root: &str, v: &Value) -> Value {
+/// `v` with every `ref()` still to be fetched from `eid`; without one they are
+/// `[]`. Entities that don't exist bind an empty map.
+fn with_pending_refs(root: &str, v: &Value, eid: Option<Uuid>) -> Value {
     let mut v = if v.is_null() { json!({}) } else { v.clone() };
-    if ref_root(&v).is_some() {
+    if eid.is_some() {
         v["_refs"] = json!({REFS_PENDING_KEY: root});
     }
     v
@@ -1051,13 +1063,11 @@ async fn run_checks(
         .iter()
         .map(|check| Evaluation {
             check,
-            data: with_pending_refs("data", &check.bindings.data),
-            linked: check
-                .bindings
-                .linked
-                .as_ref()
-                .and_then(|l| l.data.as_ref())
-                .map(|l| with_pending_refs("linkedData", l)),
+            data: with_pending_refs("data", &check.bindings.data, ref_root(&check.bindings.data)),
+            linked: check.bindings.linked.as_ref().and_then(|l| {
+                let data = l.data.as_ref()?;
+                Some(with_pending_refs("linkedData", data, l.ref_root()))
+            }),
         })
         .collect();
     let has_rules = checks
@@ -1066,7 +1076,7 @@ async fn run_checks(
     let mut auth_value = Value::Null;
     if has_rules && auth.user_id.is_some() {
         auth_value = build_auth_value(conn, app_id, attrs, auth, &[]).await?;
-        auth_value = with_pending_refs("auth", &auth_value);
+        auth_value = with_pending_refs("auth", &auth_value, ref_root(&auth_value));
     }
     while !todo.is_empty() {
         let mut unfinished: Vec<(Evaluation, Vec<Value>)> = vec![];
@@ -1110,24 +1120,32 @@ async fn run_checks(
                 let (Some(root), Some(path)) = (r[0].as_str(), r[1].as_str()) else {
                     continue;
                 };
-                let (map, etype, walk) = match root {
-                    "auth" => (Some(&mut auth_value), "$users", path.strip_prefix("$user.")),
-                    "linkedData" => (
-                        eval.linked.as_mut(),
-                        eval.check
-                            .bindings
-                            .linked
-                            .as_ref()
-                            .map_or("", |l| l.etype.as_str()),
-                        Some(path),
-                    ),
-                    _ => (Some(&mut eval.data), eval.check.etype.as_str(), Some(path)),
+                let (map, etype, eid, walk) = match root {
+                    "auth" => {
+                        let eid = ref_root(&auth_value);
+                        let walk = path.strip_prefix("$user.");
+                        (Some(&mut auth_value), "$users", eid, walk)
+                    }
+                    "linkedData" => {
+                        let linked = eval.check.bindings.linked.as_ref();
+                        (
+                            eval.linked.as_mut(),
+                            linked.map_or("", |l| l.etype.as_str()),
+                            linked.and_then(Linked::ref_root),
+                            Some(path),
+                        )
+                    }
+                    _ => {
+                        let eid = ref_root(&eval.data);
+                        let etype = eval.check.etype.as_str();
+                        (Some(&mut eval.data), etype, eid, Some(path))
+                    }
                 };
                 let Some(map) = map else { continue };
                 if map["_refs"].get(path).is_some() {
                     continue;
                 }
-                let value = match (ref_root(map), walk) {
+                let value = match (eid, walk) {
                     (Some(eid), Some(walk)) => {
                         if let Some(e) = ref_path_error(attrs, etype, walk) {
                             return Err(e);
