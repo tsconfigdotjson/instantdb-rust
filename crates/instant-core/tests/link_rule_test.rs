@@ -244,8 +244,8 @@ async fn fallback_views_a_target_created_in_the_tx() {
     w.allowed(view("data.name == 'bob'"), steps).await;
 }
 
-/// A link by a lookup no other step writes through can't bring its target
-/// into being, or reach a renamed one, around the target's rules.
+/// A link by a lookup that only matches because an earlier step gave the
+/// target that value is checked like a link to the target by id.
 #[tokio::test]
 async fn lookup_targets_are_checked_under_their_real_id() {
     let w = World::new().await;
@@ -256,36 +256,35 @@ async fn lookup_targets_are_checked_under_their_real_id() {
         [w.ids.owners_name, "bob"]
     ]);
     let owners = |action: &str, rule: &str| json!({"owners": {"allow": {action: rule}}});
-    let alone = json!([by_name.clone()]);
-    w.denied(owners("create", "false"), alone.clone(), "owners")
-        .await;
-    w.allowed(owners("create", "data.name == 'bob'"), alone.clone())
-        .await;
-    w.denied(rev_link_rule("false"), alone, "owners").await;
+    // a lookup never brings a link target into being
+    let e = w.fails(json!({}), json!([by_name.clone()])).await;
+    assert_eq!(e.error_type, "validation-failed");
 
-    // the owner is renamed to the lookup's value by an earlier step
     let renamed = json!([
         ["add-triple", w.owner, w.ids.owners_name, "bob"],
         by_name.clone()
     ]);
-    w.allowed(owners("create", "false"), renamed.clone()).await;
-    w.denied(owners("view", "false"), renamed.clone(), "owners")
-        .await;
-    w.denied(rev_link_rule("false"), renamed, "owners").await;
-
-    // ...or created by id: its create rule sees all of it, once
     let new = Uuid::new_v4();
     let created = json!([
         ["add-triple", new, w.ids.owners_id, new],
         ["add-triple", new, w.ids.owners_name, "bob"],
         by_name
     ]);
-    w.allowed(
-        owners("create", &format!("data.id == '{new}'")),
-        created.clone(),
-    )
-    .await;
-    w.denied(rev_link_rule("false"), created, "owners").await;
+    for (steps, action) in [(renamed, "update"), (created, "create")] {
+        w.denied(owners("view", "false"), steps.clone(), "owners")
+            .await;
+        w.allowed(owners("view", "data.name == 'bob'"), steps.clone())
+            .await;
+        w.denied(rev_link_rule("false"), steps.clone(), "owners")
+            .await;
+        w.allowed(
+            rev_link_rule(&format!(
+                "actions.data == '{action}' && data.name == 'bob' && linkedData.title == 't'"
+            )),
+            steps,
+        )
+        .await;
+    }
 }
 
 /// Rule params of both ends of a link reach the checks of both.
@@ -434,6 +433,53 @@ async fn evaluation_errors_and_refs_decide_the_reported_check() {
         rules("data.ref('todos.id') != []", "false", "true"),
         steps,
         "todos",
+    )
+    .await;
+}
+
+/// A `ref()` path that names no attribute fails the request when the rule
+/// needs it fetched, even next to a ref that would decide the rule; one that
+/// is decided without any ref never fetches it. `newData` has no `ref`.
+#[tokio::test]
+async fn unknown_ref_paths_and_new_data_refs() {
+    let w = World::new().await;
+    let steps = json!([w.link()]);
+    for rule in [
+        "data.ref('nope.name') == []",
+        "data.ref('owner.name') == [] || data.ref('nope.name') == []",
+        "data.ref('owner.name') == ['x'] && linkedData.ref('nope.name') == []",
+    ] {
+        let e = w.fails(link_rule(rule), steps.clone()).await;
+        assert_eq!(e.error_type, "record-not-found", "{rule}");
+    }
+    w.allowed(
+        link_rule("data.ref('nope.name') == [] || data.title == 't'"),
+        steps.clone(),
+    )
+    .await;
+    // the second ref is only reached once the first is known
+    w.allowed(
+        link_rule("data.ref('owner.name') == [] ? linkedData.ref('todos.id') == [] : false"),
+        steps.clone(),
+    )
+    .await;
+    let e = w
+        .fails(link_rule("newData.ref('owner.name') == []"), steps)
+        .await;
+    assert_eq!(e.error_type, "permission-evaluation-failed");
+}
+
+/// The delete rule of an entity that doesn't exist reads nulls.
+#[tokio::test]
+async fn deleting_a_missing_entity_reads_nulls() {
+    let w = World::new().await;
+    let steps = json!([["delete-entity", Uuid::new_v4(), "todos"]]);
+    let rules = |rule: &str| json!({"todos": {"allow": {"delete": rule}}});
+    w.denied(rules("data.title == 't'"), steps.clone(), "todos")
+        .await;
+    w.allowed(
+        rules("data.title == null && data.ref('owner.id') == []"),
+        steps,
     )
     .await;
 }

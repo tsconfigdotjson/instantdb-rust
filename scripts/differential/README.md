@@ -93,7 +93,8 @@ from `FUZZ_FRESH_SEEDS`:
 
 ```
 FUZZ_FRESH_SEEDS="fuzz:40 perms:12 presence:8 fuzzschema:4 storagefuzz:7 syncfuzz:7
-  streamfuzz:5 webhookfuzz:5 authfuzz:7 schemapush:7 dashfuzz:9 celerrors:7 race:7"
+  streamfuzz:5 webhookfuzz:5 authfuzz:7 schemapush:7 dashfuzz:9 celerrors:7
+  linkperms:7 race:7"
 fresh seeds of a layer = 100000 + FUZZ_SEED_ROTATION*N ... 100000 + FUZZ_SEED_ROTATION*N + N-1
 ```
 
@@ -1195,6 +1196,31 @@ rotation doesn't run it twice).
   (`FUZZ_CELERRORS_SEEDS` / `FUZZ_CELERRORS_ROUNDS`), 801-808 with 80
   nightly; `ONLY=<regex>` narrows to matching probe names, `DUMP=1` prints
   every outcome.
+- `fuzz-link-perms.mjs` — seeded **`link` / `unlink` permission rules**
+  (layer `linkperms`): each world is a pair of namespaces joined by a
+  cardinality-one, a cardinality-many and a self link, with its own rules
+  and a script of transactions. Every transaction goes through
+  `/admin/transact_perms_check` (dry run) and then, for real, over the socket
+  or impersonated `/admin/transact`, as a guest or a signed-in user. Compared
+  per transaction: the sandbox's whole check list (order, programs, bindings,
+  results), the whole reply envelope, the stored state, what a guest may see
+  of it, and a live subscription, which must reach that state after a write
+  and stay on it after a refusal. The fixed worlds cover rules by label and
+  `$default` on either side and the update + view fallback, every binding
+  (`data`, `newData`, `linkedData`, `actions`, `auth`, `ruleParams`,
+  `request`, both `ref()`s) for link and unlink rules on both sides,
+  create / update / merge / delete combined with links, link + unlink in one
+  tx, cardinality-one replacement, self links, check order, lookups for
+  either end, targets that don't exist, inline attrs, rules that throw or
+  don't compile, and `rules-override`. Each seed adds generated rules and
+  transactions of the same shapes. Deliberate divergences are pinned
+  `EXCEPTIONS` and rewrites in the script (an unhit one fails the run), and a
+  run where no transaction is allowed, denied, or fails either way fails too.
+  `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seed 901
+  with 30 generated worlds per PR (`FUZZ_LINKPERMS_SEEDS` /
+  `FUZZ_LINKPERMS_ROUNDS`), 901 plus seven fresh seeds with 90 nightly;
+  `ONLY=<regex>` narrows to matching world names, `DUMP=1` prints every
+  outcome.
 - `fuzz-race.mjs` — **rust-only** subscription race invariants (issue #51):
   seeded bursts of unawaited transacts and add-queries of order/limit pages
   (a transact then a subscription to the page it changes, as an infinite

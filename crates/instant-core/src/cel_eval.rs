@@ -56,6 +56,9 @@ pub struct EvalFailure {
     pub passthrough: Option<serde_json::Value>,
 }
 
+/// Passthrough type of [`EvalFailure::pending_ref`]; its `hint` lists the
+/// refs to fetch before the rule can be evaluated again.
+pub const PENDING_REF: &str = "__instant_ref_pending__";
 const UNBOUND_VARIABLE: &str = "__instant_unbound_variable__";
 const UNBOUND_MESSAGE: &str = "Tried to evaluate a cel program that used unknown variables";
 
@@ -98,14 +101,31 @@ impl EvalFailure {
             .is_some_and(|p| p["type"] == UNBOUND_VARIABLE)
     }
 
-    /// Of two unknowns, the one that decides the reply: legacy looks at
-    /// unbound variables before it fetches any missing `ref()`.
-    fn merge_unknown(self, other: Self) -> Self {
-        if !self.unbound_variable() && other.unbound_variable() {
-            other
-        } else {
-            self
+    /// A `ref()` whose value isn't fetched yet: `[root, path]` of the call.
+    pub fn pending_ref(root: &str, path: &str) -> serde_json::Value {
+        serde_json::json!({ "type": PENDING_REF, "hint": [[root, path]] })
+    }
+
+    /// Two unknowns as one, like cel-java's CelUnknownSet: every pending
+    /// `ref()` of both. An unbound variable decides the reply alone: legacy
+    /// looks for those before it fetches any ref.
+    fn merge_unknown(mut self, other: Self) -> Self {
+        if self.unbound_variable() {
+            return self;
         }
+        if other.unbound_variable() {
+            return other;
+        }
+        if let (Some(mine), Some(theirs)) = (&mut self.passthrough, &other.passthrough) {
+            if mine["type"] == PENDING_REF && theirs["type"] == PENDING_REF {
+                if let (Some(refs), Some(more)) =
+                    (mine["hint"].as_array_mut(), theirs["hint"].as_array())
+                {
+                    refs.extend(more.iter().cloned());
+                }
+            }
+        }
+        self
     }
 
     /// cel-java's `CelEvaluationException` message for a program compiled
@@ -971,6 +991,9 @@ impl<'c> Evaluator<'c> {
                     .map_err(|m| EvalFailure::at(id, BAD_FORMAT, m)),
                 _ => Err(self.no_overload(call)),
             },
+            // only `data`, `linkedData` and `auth` are legacy `IRef`s: any
+            // other map, `newData` included, has no `ref` overload
+            ("ref", true, _) if !self.has_ref(&call.target) => Err(self.no_overload(call)),
             (f, _, _) => {
                 if STRICT_DISPATCH.contains(&f) && !self.dispatchable(call) {
                     return Err(self.no_overload(call));
@@ -979,6 +1002,15 @@ impl<'c> Evaluator<'c> {
                 self.check_time_range(call, out)
             }
         }
+    }
+
+    fn has_ref(&self, target: &Target<'_>) -> bool {
+        let Target::Value(Value::Map(m)) = target else {
+            return true;
+        };
+        ["data", "linkedData", "auth"].iter().any(
+            |root| matches!(self.roots.get(root), Some(Value::Map(r)) if Arc::ptr_eq(&r.map, &m.map)),
+        )
     }
 
     /// Whether some overload of the call's function takes these runtime

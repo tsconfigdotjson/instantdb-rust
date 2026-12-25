@@ -1570,13 +1570,11 @@ pub fn eval_program_pure(
     Ok((is_permitted(&result), calls))
 }
 
-/// Marker in a bound map's `_refs`: its `ref()` values are not fetched yet, so
-/// a rule whose result depends on one fails with [`REF_PENDING`] (legacy's
-/// CelUnknownSet of missing refs, cel.clj:634-672).
+/// Marker in a bound map's `_refs`, holding the map's root name: paths that
+/// aren't there are not fetched yet, and a rule whose result depends on one
+/// fails with [`crate::cel_eval::PENDING_REF`] (legacy's CelUnknownSet of
+/// missing refs, cel.clj:634-672).
 const REFS_PENDING_KEY: &str = "__instant_refs_pending__";
-/// Error type of an evaluation that needs a `ref()` still to be fetched.
-/// Internal: the caller fetches the refs and evaluates again.
-const REF_PENDING: &str = "__instant_ref_pending__";
 
 /// [`eval_program_pure`] with the rule's result as JSON instead of a verdict.
 #[allow(clippy::too_many_arguments)]
@@ -1661,16 +1659,6 @@ fn eval_program_value(
             if let cel::Value::Map(m) = &this {
                 let refs_key = cel::objects::Key::String(std::sync::Arc::new("_refs".to_string()));
                 if let Some(cel::Value::Map(refs)) = m.map.get(&refs_key) {
-                    if refs.map.contains_key(&cel_key(REFS_PENDING_KEY)) {
-                        return Err(cel::ExecutionError::function_error(
-                            "ref",
-                            format!(
-                                "{}{}",
-                                crate::cel_eval::PASSTHROUGH_PREFIX,
-                                json!({"type": REF_PENDING})
-                            ),
-                        ));
-                    }
                     let path_key = cel::objects::Key::String(std::sync::Arc::new(path.to_string()));
                     if let Some(v) = refs.map.get(&path_key) {
                         let marker_key = cel::objects::Key::String(std::sync::Arc::new(
@@ -1687,6 +1675,14 @@ fn eval_program_value(
                             }
                         }
                         return Ok(v.clone());
+                    }
+                    if let Some(cel::Value::String(root)) = refs.map.get(&cel_key(REFS_PENDING_KEY))
+                    {
+                        let pending = crate::cel_eval::EvalFailure::pending_ref(root, &path);
+                        return Err(cel::ExecutionError::function_error(
+                            "ref",
+                            format!("{}{pending}", crate::cel_eval::PASSTHROUGH_PREFIX),
+                        ));
                     }
                 }
             }

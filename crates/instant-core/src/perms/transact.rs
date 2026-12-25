@@ -22,11 +22,12 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{
-    attach_refs, build_auth_value, compile_error, eval_program_result, extract_ref_paths,
-    fetch_stored_entity_maps, get_in, is_permitted, AuthCtx, EvalEnv, Program, Rules,
-    REFS_PENDING_KEY, REF_PENDING,
+    build_auth_value, compile_error, eval_program_result, fetch_stored_entity_maps, get_in,
+    is_permitted, ref_path_error, resolve_ref_path, AuthCtx, EvalEnv, Program, Rules,
+    REFS_PENDING_KEY,
 };
-use crate::attr::{AttrMap, ValueType};
+use crate::attr::{Attr, AttrMap, ValueType};
+use crate::cel_eval::PENDING_REF;
 use crate::error::{InstantError, Result};
 use crate::triple::{CanonicalValue, EidRef};
 use crate::tx::{self, TxOptions, TxReport, TxStep};
@@ -216,6 +217,20 @@ async fn pre_resolve_lookups(
     Ok(out)
 }
 
+/// `data` of an `attrs.allow.create` check: the attr as the step gave it,
+/// without the fields only the stored catalog has.
+fn added_attr(attr: &Attr) -> Value {
+    let mut wire = attr.to_wire();
+    if let Some(m) = wire.as_object_mut() {
+        m.remove("catalog");
+        m.remove("inferred-types");
+        if m.get("required?") == Some(&Value::Bool(false)) {
+            m.remove("required?");
+        }
+    }
+    wire
+}
+
 /// Legacy `optimistic-attrs` (transaction.clj:652-667): the steps are read
 /// with the attrs the tx itself adds, so a write through an attr created in
 /// the same tx is checked like any other write to its entity.
@@ -263,7 +278,7 @@ async fn plan_steps(
     for step in late {
         let group = step.group_key();
         match step {
-            TxStep::AddAttr { attr, .. } => out.push((group, CheckStep::AddAttr(attr.to_wire()))),
+            TxStep::AddAttr { attr, .. } => out.push((group, CheckStep::AddAttr(added_attr(attr)))),
             TxStep::UpdateAttr(_) => out.push((group, CheckStep::AttrChange("update"))),
             TxStep::DeleteAttr(_) => out.push((group, CheckStep::AttrChange("delete"))),
             TxStep::RestoreAttr(_) => out.push((group, CheckStep::AttrChange("restore"))),
@@ -392,19 +407,12 @@ async fn load_entities(
     conn: &mut PgConnection,
     app_id: Uuid,
     attrs: &AttrMap,
-    steps: &[(&'static str, CheckStep)],
+    keys: &[EntityKey],
 ) -> Result<HashMap<EntityKey, Map<String, Value>>> {
     let mut wanted: HashMap<&str, HashSet<Uuid>> = HashMap::new();
-    for (_, step) in steps {
-        let keys = match step {
-            CheckStep::Triple(t) => [Some(&t.key), t.link.as_ref().map(|l| &l.key)],
-            CheckStep::Delete(key) => [Some(key), None],
-            _ => [None, None],
-        };
-        for (eid, etype) in keys.into_iter().flatten() {
-            if let EidRef::Id(id) = eid {
-                wanted.entry(etype.as_str()).or_default().insert(*id);
-            }
+    for (eid, etype) in keys {
+        if let EidRef::Id(id) = eid {
+            wanted.entry(etype.as_str()).or_default().insert(*id);
         }
     }
     let mut out = HashMap::new();
@@ -785,17 +793,16 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// Checks the target of a link by lookup that matched nothing before the
-    /// tx and that no step writes through that lookup. The write either makes
-    /// an entity holding just the lookup's value, or finds one another step
-    /// created or renamed. Legacy has no entry for the lookup in its entity
-    /// maps and runs no check at all, so such a link would get around the
-    /// target's `create`, `view` and link rules; here it is checked like a
-    /// link to the entity itself (docs/PARITY.md).
-    fn post_check_implicit_target(
+    /// Checks the target of a link by a lookup that only matches because
+    /// another step of the tx gives the target that value, naming it by id (a
+    /// target written through the same lookup is an ordinary one). Legacy has
+    /// no entry for the lookup in its entity maps and runs no check on the
+    /// target at all, so such a link would get around its `view` and link
+    /// rules; here it is checked like a link to the entity by id
+    /// (docs/PARITY.md).
+    fn post_check_found_target(
         &mut self,
         list: &mut CheckList,
-        attrs: &AttrMap,
         link: &LinkEnd,
         linked: &EntityKey,
         rev_link_rule: Option<Arc<Program>>,
@@ -808,29 +815,20 @@ impl Checker<'_> {
             return Ok(());
         };
         let key = (EidRef::Id(eid), link.key.1.clone());
-        let existed = self.entities.contains_key(&key);
-        let action = match (&rev_link_rule, existed) {
-            (Some(_), _) => "link",
-            (None, true) => "view",
-            (None, false) => "create",
+        let creates = !self.entities.contains_key(&key);
+        let action = if rev_link_rule.is_some() {
+            "link"
+        } else {
+            "view"
         };
         let verdict = match rev_link_rule {
             Some(p) => Verdict::Rule(p),
             None => self.verdict(&key.1, action)?,
         };
+        // not one of legacy's checks: the sandbox lists it when it can deny
         if matches!(verdict, Verdict::Allowed) {
             return Ok(());
         }
-        let data = match self.updated.get(&key) {
-            Some(written) => Value::Object(written.clone()),
-            None => {
-                let mut m = Map::from_iter([("id".to_string(), json!(eid))]);
-                if let Some(a) = attrs.get(attr_id) {
-                    m.insert(a.label.clone(), value.value());
-                }
-                Value::Object(m)
-            }
-        };
         // `ruleParams(...)` on the target may name it either way
         let named = if self.rule_params.contains_key(&link.key) {
             &link.key
@@ -847,12 +845,15 @@ impl Checker<'_> {
             verdict,
             linked_key,
             params,
-            |c| Bindings {
-                new_data: Some(data.clone()),
-                data,
-                linked: linked_key.map(|k| Linked::new(&k.1, c.updated.get(k))),
-                actions: linked_key.map(|k| link_actions(!existed, !c.entities.contains_key(k))),
-                ..Bindings::default()
+            |c| {
+                let data = object(c.updated.get(&key));
+                Bindings {
+                    new_data: Some(data.clone()),
+                    data,
+                    linked: linked_key.map(|k| Linked::new(&k.1, c.updated.get(k))),
+                    actions: linked_key.map(|k| link_actions(creates, !c.entities.contains_key(k))),
+                    ..Bindings::default()
+                }
             },
         );
         Ok(())
@@ -863,7 +864,6 @@ impl Checker<'_> {
     /// that matched nothing before it.
     fn post_checks(
         &mut self,
-        attrs: &AttrMap,
         steps: &[(&'static str, CheckStep)],
         resolved: &HashMap<(Uuid, CanonicalValue), Uuid>,
     ) -> Result<Vec<Check>> {
@@ -889,11 +889,9 @@ impl Checker<'_> {
                     });
                 }
                 CheckStep::Triple(t) if t.op != TripleOp::Retract => {
-                    let implicit = self.post_check_triple(&mut list, t, &modified, resolved)?;
-                    if let (Some(link), Some(rule)) = (&t.link, implicit) {
-                        self.post_check_implicit_target(
-                            &mut list, attrs, link, &t.key, rule, resolved,
-                        )?;
+                    let found = self.post_check_triple(&mut list, t, &modified, resolved)?;
+                    if let (Some(link), Some(rule)) = (&t.link, found) {
+                        self.post_check_found_target(&mut list, link, &t.key, rule, resolved)?;
                     }
                 }
                 _ => {}
@@ -965,7 +963,7 @@ impl Checker<'_> {
         let rev_existed = self.entities.contains_key(rev);
         // a target no step writes stays missing: there is nothing to check
         let creates_rev = !rev_existed && self.updated.contains_key(rev);
-        let implicit = (!rev_existed && !creates_rev).then(|| programs.rev.clone());
+        let found = (!rev_existed && !creates_rev).then(|| programs.rev.clone());
         let params = self.params(key, Some(rev));
         let rev_params = self.params(rev, Some(key));
         if programs.fwd.is_some() || programs.rev.is_some() {
@@ -1013,7 +1011,7 @@ impl Checker<'_> {
                     },
                 );
             }
-            return Ok(implicit);
+            return Ok(found);
         }
         if creates {
             let verdict = self.verdict(&key.1, "create")?;
@@ -1048,7 +1046,7 @@ impl Checker<'_> {
                 },
             );
         }
-        Ok(implicit)
+        Ok(found)
     }
 }
 
@@ -1082,20 +1080,32 @@ fn ref_root(v: &Value) -> Option<Uuid> {
     Uuid::parse_str(v.get("id")?.as_str()?).ok()
 }
 
-fn with_pending_refs(v: &Value) -> Value {
-    let mut v = v.clone();
+/// `v` with every `ref()` still to be fetched. Entities that don't exist bind
+/// an empty map.
+fn with_pending_refs(root: &str, v: &Value) -> Value {
+    let mut v = if v.is_null() { json!({}) } else { v.clone() };
     if ref_root(&v).is_some() {
-        v["_refs"] = json!({REFS_PENDING_KEY: true});
+        v["_refs"] = json!({REFS_PENDING_KEY: root});
     }
     v
 }
 
-/// Legacy `run-checks!` + `eval-programs!` (cel.clj:679-731): every check is
+/// A check on its way to a result, with the refs fetched for it so far.
+struct Evaluation<'a> {
+    check: &'a Check,
+    program: &'a Program,
+    data: Value,
+    linked: Option<Value>,
+}
+
+/// Legacy `run-checks!` + `eval-programs!` (cel.clj:679-731). Every check is
 /// evaluated before any verdict is looked at, so a rule that throws wins over
-/// one that denies. The first round runs without any `ref()` value; the
-/// checks whose result needs one run again once they are fetched, and come
-/// after the others, also in the sandbox's list and when picking the check
-/// that names the denied etype.
+/// one that denies. The first round runs without any `ref()` value; the refs
+/// that the unfinished checks reached are then fetched, and those checks run
+/// again, until none is left. A ref path that names no attribute fails the
+/// request when it is fetched, whatever the rest of its rule says. Checks are
+/// listed in the order they finished, which also picks the denied check the
+/// error names.
 async fn run_checks(
     conn: &mut PgConnection,
     app_id: Uuid,
@@ -1107,78 +1117,93 @@ async fn run_checks(
     let rules = checker.rules;
     let no_params = json!({});
     let mut done: Vec<(&Check, Value)> = vec![];
-    let mut pending: Vec<(&Check, &Program)> = vec![];
-    let has_rules = checks.iter().any(|c| matches!(c.verdict, Verdict::Rule(_)));
-    let auth_value = if has_rules {
-        with_pending_refs(&build_auth_value(conn, app_id, attrs, auth, &[]).await?)
-    } else {
-        Value::Null
-    };
+    let mut todo: Vec<Evaluation> = vec![];
     for check in &checks {
-        let program = match &check.verdict {
-            Verdict::Denied => {
-                done.push((check, Value::Bool(false)));
-                continue;
-            }
-            Verdict::Allowed => {
-                done.push((check, Value::Bool(true)));
-                continue;
-            }
-            Verdict::Rule(p) => p.as_ref(),
-        };
-        let b = &check.bindings;
-        let linked = b.linked.as_ref().and_then(|l| l.data.as_ref());
-        let env = EvalEnv::new(app_id, rules, &auth.request)
-            .with_modified_fields(b.modified_fields.clone().unwrap_or_default());
-        let result = eval_program_result(
-            program,
-            &with_pending_refs(&b.data),
-            b.new_data.as_ref(),
-            &auth_value,
-            b.rule_params.as_ref().unwrap_or(&no_params),
-            linked.map(with_pending_refs).as_ref(),
-            b.actions.as_ref(),
-            &env,
-        )
-        .await;
-        match result {
-            Ok(v) => done.push((check, v)),
-            Err(e) if e.error_type == REF_PENDING => pending.push((check, program)),
-            Err(e) => return Err(e),
+        match &check.verdict {
+            Verdict::Denied => done.push((check, Value::Bool(false))),
+            Verdict::Allowed => done.push((check, Value::Bool(true))),
+            Verdict::Rule(program) => todo.push(Evaluation {
+                check,
+                program,
+                data: with_pending_refs("data", &check.bindings.data),
+                linked: check
+                    .bindings
+                    .linked
+                    .as_ref()
+                    .and_then(|l| l.data.as_ref())
+                    .map(|l| with_pending_refs("linkedData", l)),
+            }),
         }
     }
-    if !pending.is_empty() {
-        let programs: Vec<&Program> = pending.iter().map(|(_, p)| *p).collect();
-        let auth_value = build_auth_value(conn, app_id, attrs, auth, &programs).await?;
-        for (check, program) in pending {
-            let b = &check.bindings;
-            let sources = program.all_sources();
-            let mut data = b.data.clone();
-            if let (Some(eid), Value::Object(m)) = (ref_root(&b.data), &mut data) {
-                let paths = extract_ref_paths(&sources, "data");
-                attach_refs(conn, app_id, attrs, &check.etype, eid, &paths, m, None).await?;
-            }
-            let mut linked = b.linked.as_ref().and_then(|l| l.data.clone());
-            if let (Some(l), Some(Value::Object(m))) = (&b.linked, &mut linked) {
-                if let Some(eid) = l.data.as_ref().and_then(ref_root) {
-                    let paths = extract_ref_paths(&sources, "linkedData");
-                    attach_refs(conn, app_id, attrs, &l.etype, eid, &paths, m, None).await?;
-                }
-            }
+    let mut auth_value = Value::Null;
+    if !todo.is_empty() && auth.user_id.is_some() {
+        auth_value = build_auth_value(conn, app_id, attrs, auth, &[]).await?;
+        auth_value = with_pending_refs("auth", &auth_value);
+    }
+    while !todo.is_empty() {
+        let mut unfinished: Vec<(Evaluation, Vec<Value>)> = vec![];
+        for eval in todo {
+            let b = &eval.check.bindings;
             let env = EvalEnv::new(app_id, rules, &auth.request)
                 .with_modified_fields(b.modified_fields.clone().unwrap_or_default());
             let result = eval_program_result(
-                program,
-                &data,
+                eval.program,
+                &eval.data,
                 b.new_data.as_ref(),
                 &auth_value,
                 b.rule_params.as_ref().unwrap_or(&no_params),
-                linked.as_ref(),
+                eval.linked.as_ref(),
                 b.actions.as_ref(),
                 &env,
             )
-            .await?;
-            done.push((check, result));
+            .await;
+            match result {
+                Ok(v) => done.push((eval.check, v)),
+                Err(e) if e.error_type == PENDING_REF => {
+                    let refs = match e.hint {
+                        Some(Value::Array(refs)) => refs,
+                        _ => vec![],
+                    };
+                    unfinished.push((eval, refs));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        todo = vec![];
+        for (mut eval, refs) in unfinished {
+            for r in &refs {
+                let (Some(root), Some(path)) = (r[0].as_str(), r[1].as_str()) else {
+                    continue;
+                };
+                let (map, etype, walk) = match root {
+                    "auth" => (Some(&mut auth_value), "$users", path.strip_prefix("$user.")),
+                    "linkedData" => (
+                        eval.linked.as_mut(),
+                        eval.check
+                            .bindings
+                            .linked
+                            .as_ref()
+                            .map_or("", |l| l.etype.as_str()),
+                        Some(path),
+                    ),
+                    _ => (Some(&mut eval.data), eval.check.etype.as_str(), Some(path)),
+                };
+                let Some(map) = map else { continue };
+                if map["_refs"].get(path).is_some() {
+                    continue;
+                }
+                let value = match (ref_root(map), walk) {
+                    (Some(eid), Some(walk)) => {
+                        if let Some(e) = ref_path_error(attrs, etype, walk) {
+                            return Err(e);
+                        }
+                        resolve_ref_path(conn, app_id, attrs, etype, eid, walk, None).await?
+                    }
+                    _ => json!([]),
+                };
+                map["_refs"][path] = value;
+            }
+            todo.push(eval);
         }
     }
     if checker.fail_fast {
@@ -1321,7 +1346,18 @@ pub async fn permissioned_transact_checked(
         steps: mut check_steps,
         rule_params,
     } = plan_steps(conn, app_id, &step_attrs, &steps, &lookup_deletes).await?;
-    let entities = load_entities(conn, app_id, &step_attrs, &check_steps).await?;
+    let mut named: Vec<EntityKey> = vec![];
+    for (_, step) in &check_steps {
+        match step {
+            CheckStep::Triple(t) => {
+                named.push(t.key.clone());
+                named.extend(t.link.as_ref().map(|l| l.key.clone()));
+            }
+            CheckStep::Delete(key) => named.push(key.clone()),
+            _ => {}
+        }
+    }
+    let entities = load_entities(conn, app_id, &step_attrs, &named).await?;
     let updated = apply_steps(&step_attrs, &entities, &check_steps);
     let mut checker = Checker {
         rules,
@@ -1347,7 +1383,32 @@ pub async fn permissioned_transact_checked(
     check_steps.sort_by_key(|(op, _)| ops_order.iter().position(|o| o == op));
     let report = tx::transact(conn, app_id, attrs, steps, &TxOptions::default()).await?;
 
-    let checks = checker.post_checks(&step_attrs, &check_steps, &report.resolved_lookups)?;
+    // a link target that a concurrent tx committed under its lookup after the
+    // entities were loaded is an existing entity too
+    let mut late: Vec<EntityKey> = vec![];
+    for (_, step) in &check_steps {
+        let CheckStep::Triple(TripleStep {
+            link: Some(link), ..
+        }) = step
+        else {
+            continue;
+        };
+        let EidRef::Lookup(attr_id, value) = &link.key.0 else {
+            continue;
+        };
+        if let Some(eid) = report.resolved_lookups.get(&(*attr_id, value.clone())) {
+            let key = (EidRef::Id(*eid), link.key.1.clone());
+            if !checker.updated.contains_key(&link.key) && !checker.updated.contains_key(&key) {
+                late.push(key);
+            }
+        }
+    }
+    if !late.is_empty() {
+        let found = load_entities(conn, app_id, &step_attrs, &late).await?;
+        checker.updated.extend(found.clone());
+        checker.entities.extend(found);
+    }
+    let checks = checker.post_checks(&check_steps, &report.resolved_lookups)?;
     results.extend(run_checks(conn, app_id, &step_attrs, auth, &checker, checks).await?);
     Ok((report, results))
 }

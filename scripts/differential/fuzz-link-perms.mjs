@@ -245,6 +245,15 @@ world("combo/delete", { ...T({ delete: "data.title != 't2'", unlink: { $default:
   tx([del("p1")]),
   tx([link("t3", "project", "p1")]),
 ]);
+world("combo/delete-missing", T({ delete: "data.title == null", create: "false" }), [
+  tx([del("tn")]),
+  tx([del("t1")]),
+  tx([del("tn"), link("tn", "project", "p1")], { via: "http" }),
+]);
+world("combo/delete-missing-denied", T({ delete: "data.title == 't1' && data.ref('project.name') == ['p1']" }), [
+  tx([del("tn")]),
+  tx([del("t1")]),
+]);
 world("combo/delete-and-relink", T({ delete: "true", create: "false", link: { project: "actions.data == 'update'" } }), [
   tx([del("t1"), link("t1", "project", "p2")]),
 ]);
@@ -325,6 +334,11 @@ world("lookup/created-target-unbound", T({ link: { project: "linkedData.name == 
 ]);
 
 // --- targets that don't exist
+world("missing/lookup-target", { ...T({ link: { watch: "true" } }), ...P({ create: "false" }) }, [
+  tx([link("t2", "project", "~pn")]),
+  tx([link("t2", "watch", "~pn")], { via: "http" }),
+  tx([unlink("t1", "project", "~pn")]),
+]);
 world("missing/target", { ...T({ link: { watch: "true" } }), ...P({ view: "false", link: { tasks: "false" } }) }, [
   tx([link("t2", "project", "px")]),
   tx([link("t2", "watch", "px")], { via: "http" }),
@@ -352,6 +366,11 @@ for (const [name, rule] of Object.entries({
   "no-overload": "linkedData.name + 1 == 2",
   "new-data-ref": "newData.ref('project.name') == []",
   "ref-missing-attr": "data.ref('nope.name') == []",
+  "ref-missing-attr-absorbed": "data.ref('nope.name') == [] || true",
+  "ref-missing-attr-beside-ref": "data.ref('project.name') == [] || data.ref('nope.name') == []",
+  "ref-of-a-ref-branch": "data.ref('project.name') == [] ? linkedData.ref('tasks.title') == ['t1'] : linkedData.ref('nope.name') == []",
+  "ref-on-rule-params": "ruleParams.ref('x.y') == []",
+  "ref-dynamic-path": "data.ref('project' + '.name') == []",
   "linked-ref-missing-attr": "linkedData.ref('nope.name') == []",
   "non-bool": "linkedData.name",
   null: "null",
@@ -389,10 +408,14 @@ world("gap/rev-data-ref", P({ link: { tasks: "data.ref('tasks.title') == ['t1']"
   tx([link("t2", "project", "p1")], { exception: "reverse-rule-namespace", checkOnly: true }),
 ]);
 world("gap/created-target-view", P({ view: "true" }), [
-  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target", checkOnly: true }),
+  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { exception: "created-lookup-target" }),
 ]);
-world("gap/implicit-target", P({ create: "false" }), [
-  tx([link("t2", "project", "~pn")], { exception: "implicit-lookup-target", checkOnly: true }),
+world("gap/created-target-view-http", P({ view: "data.name == 'pn'" }), [
+  // ...only over the socket
+  tx([up("~pn", { name: "pn" }), link("t2", "project", "~pn")], { via: "http" }),
+]);
+world("gap/found-target", P({ view: "false" }), [
+  tx([up("p2", { slug: "slug-pn" }), link("t2", "project", "~pn")], { exception: "found-lookup-target", checkOnly: true }),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -457,8 +480,8 @@ function genAllow(side) {
 function genOp() {
   const t = () => pick(["t1", "t1", "t2", "t3", "tn"]);
   const p = () => pick(["p1", "p1", "p2", "pn"]);
-  // a lookup only names an entity that is never deleted: what a lookup
-  // creates as a link target is a pinned divergence
+  // a lookup only names an entity that is never deleted: a link target that a
+  // lookup creates is a pinned divergence
   const maybeLookup = (name) => (["t1", "t2", "p1", "p2"].includes(name) && chance(0.2) ? `~${name}` : name);
   const label = () => pick(["project", "project", "watch"]);
   const rev = { project: "tasks", watch: "watchers" };
@@ -663,19 +686,21 @@ async function wsSend(conn, msg) {
 const stateQuery = (w) => ({ [w.ns.T]: { project: {}, watch: {}, parent: {} }, [w.ns.P]: {} });
 const subQuery = (w) => ({ [w.ns.T]: { project: {} } });
 const asList = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
-const byId = (rows) => [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
+// by id, after `norm`: an id a server chose sorts as `<uuid>`
+const byId = (rows) => [...rows].sort((a, b) => (canon([a.id, a]) < canon([b.id, b]) ? -1 : 1));
 
 // everything stored, read as the admin
 function stateView(w, body) {
   const linkIds = (row, l) => asList(row[l]).map((x) => x.id).sort();
-  return norm({
+  body = norm(body);
+  return {
     T: byId(body?.[w.ns.T] ?? []).map((row) => ({ ...row, project: linkIds(row, "project"), watch: linkIds(row, "watch"), parent: linkIds(row, "parent") })),
     P: byId(body?.[w.ns.P] ?? []),
-  });
+  };
 }
 // what the guest sees of the subscription's query
 const guestView = (w, body) =>
-  norm(byId(body?.[w.ns.T] ?? []).map((row) => ({ ...row, project: byId(asList(row.project)) })));
+  byId(norm(body?.[w.ns.T] ?? [])).map((row) => ({ ...row, project: byId(asList(row.project)) }));
 
 const SUB_FIELDS = new Set(["title", "n", "name", "slug"]);
 // the field triples a client holds for the subscription...
@@ -692,7 +717,7 @@ function subFields(w, frames) {
       for (const rows of node?.data?.["datalog-result"]?.["join-rows"] ?? [])
         for (const [e, a, v] of rows) {
           const [, , label] = ATTR_LABEL.get(a) ?? [];
-          if (SUB_FIELDS.has(label) && v !== null) out.add(`${e}.${label}=${canon(v)}`);
+          if (SUB_FIELDS.has(label) && v !== null) out.add(`${norm(e)}.${label}=${canon(v)}`);
         }
       walk(node?.["child-nodes"]);
     }
@@ -823,16 +848,18 @@ const EXCEPTIONS = {
   "reverse-rule-namespace": (w, l, r) =>
     r.check.status === 200 && r.check.allOk === true && (l.check.status !== 200 || l.check.allOk === false),
   // the check on a link target the same tx creates through a lookup gets the
-  // lookup as its eid, and legacy refuses it
+  // lookup as its eid when the lookup's attr id is a string, as in the socket's
+  // tx-steps, and legacy refuses it; the admin API's steps have uuids
   "created-lookup-target": (w, l, r) =>
-    l.check.type === "validation-failed" && says(l.check, "Could not find the entity for this lookup") &&
-    r.check.status === 200 && r.check.allOk === true,
-  // a link by a lookup that matches nothing creates its target; legacy
-  // doesn't run the target's create rule
-  "implicit-lookup-target": (w, l, r) =>
-    l.check.status === 200 && l.check.allOk === true &&
+    canon(l.check) === canon(r.check) && l.check.allOk === true &&
+    l.reply.type === "validation-failed" && says(l.reply, "Could not find the entity for this lookup") &&
+    r.reply.op === "transact-ok" && r.live === "converged",
+  // a link by a lookup that another step makes match an entity it names by id:
+  // legacy runs no check on the target
+  "found-lookup-target": (w, l, r) =>
+    l.check.status === 200 && l.check.allOk === true && !l.check.checks.some((c) => c.action === "view") &&
     r.check.status === 200 && r.check.allOk === false &&
-    r.check.checks.some((c) => c.action === "create" && c.etype === w.ns.P && c["check-pass?"] === false),
+    r.check.checks.some((c) => c.action === "view" && c.etype === w.ns.P && c["check-pass?"] === false),
 };
 const hits = new Map([...Object.keys(EXCEPTIONS), "reverse-program-etype", "reverse-error-rule", "reverse-action-key"].map((id) => [id, 0]));
 const hit = (id) => hits.set(id, hits.get(id) + 1);
@@ -856,13 +883,16 @@ function rewriteLegacy(w, l, r) {
       hit("reverse-action-key");
     }
   });
+  // the message of a reverse rule that throws names the forward namespace
+  // (its `hint.rule` doesn't)
   for (const k of ["check", "reply"]) {
     const rule = l[k]?.hint?.rule;
-    if (l[k]?.type === "permission-evaluation-failed" && canon(rule) !== canon(r[k]?.hint?.rule) &&
-        rule?.[0] === w.ns.T && isRefAction(rule[1]) && canon([w.ns.P, rule[1]]) === canon(r[k]?.hint?.rule)) {
-      l[k].hint.rule = r[k].hint.rule;
-      hit("reverse-error-rule");
-    }
+    if (l[k]?.type !== "permission-evaluation-failed" || rule?.[0] !== w.ns.P || !isRefAction(rule[1])) continue;
+    const [there, here] = [`\`${w.ns.T}.${rule[1]}\``, `\`${w.ns.P}.${rule[1]}\``];
+    if (!l[k].message.includes(there) || !r[k]?.message?.includes(here)) continue;
+    l[k].message = l[k].message.replace(there, here);
+    l[k].hint.error.message = l[k].hint.error.message.replace(there, here);
+    hit("reverse-error-rule");
   }
   return l;
 }
