@@ -930,12 +930,14 @@ const hit = (id) => hits.set(id, hits.get(id) + 1);
 
 const other = (w, ns) => (ns === w.ns.T ? w.ns.P : w.ns.T);
 const isRefAction = (a) => a === "link" || a === "unlink";
+// checks legacy listed twice because its program cache dropped their rule
+let repeats = 0;
 /// legacy's reply with the documented oddities of reverse rules rewritten
 function rewriteLegacy(w, l, r) {
   l = structuredClone(l);
   const checks = l.check?.checks ?? [];
-  checks.forEach((c, i) => {
-    const mine = r.check?.checks?.[i];
+  checks.forEach((c) => {
+    const mine = r.check?.checks?.find((m) => m.action === c.action && m.etype === c.etype && m.eid === c.eid);
     // the reverse program names the forward namespace
     if (c.etype === w.ns.P && isRefAction(c.action) && c.program?.etype === other(w, c.etype) && mine?.program?.etype === c.etype) {
       c.program.etype = c.etype;
@@ -947,6 +949,25 @@ function rewriteLegacy(w, l, r) {
       hit("reverse-action-key");
     }
   });
+  // `(distinct checks)` compares compiled programs by identity, and legacy's
+  // program cache holds 2048 of them (rule.clj:238): a rule evicted between two
+  // equal steps is compiled again and its check is listed (and run) twice.
+  // Drop exact repeats beyond what this server lists, whose verdict is the
+  // same. The two sides of a self link are equal checks that legacy always
+  // lists, so those stay. Depends on cache timing: counted, never required
+  if (Array.isArray(l.check?.checks) && Array.isArray(r.check?.checks)) {
+    const left = new Map();
+    for (const c of r.check.checks) left.set(canon(c), (left.get(canon(c)) ?? 0) + 1);
+    l.check.checks = l.check.checks.filter((c) => {
+      const n = left.get(canon(c));
+      const selfLink = c.bindings?.["linked-etype"] === c.etype && c.bindings["linked-data"]?.id === c.eid;
+      if (n === undefined || selfLink) return true;
+      left.set(canon(c), n - 1);
+      if (n > 0) return true;
+      repeats++;
+      return false;
+    });
+  }
   // so do the message and `hint.rule` of a reverse rule that throws. Only when
   // this server names the reverse rule of the same action for the same error
   for (const k of ["check", "reply"]) {
@@ -1011,7 +1032,7 @@ if (!ONLY) {
     console.error(`NO COVERAGE: no transaction ended as ${kind}`);
   }
 }
-console.log(`linkperms seed=${seed}: ${RUN.length} worlds, ${ops} transactions ${JSON.stringify(outcomes)}, exceptions ${JSON.stringify(Object.fromEntries(hits))}, ${mismatches} mismatches`);
+console.log(`linkperms seed=${seed}: ${RUN.length} worlds, ${ops} transactions ${JSON.stringify(outcomes)}, exceptions ${JSON.stringify(Object.fromEntries(hits))}, ${repeats} legacy repeats, ${mismatches} mismatches`);
 if (mismatches) {
   console.error(`LINKPERMS FAILED: ${mismatches} mismatches (seed ${seed})`);
   process.exit(1);

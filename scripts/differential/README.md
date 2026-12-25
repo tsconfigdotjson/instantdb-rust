@@ -1216,6 +1216,8 @@ rotation doesn't run it twice).
   transactions of the same shapes. Deliberate divergences are pinned
   `EXCEPTIONS` and rewrites in the script (an unhit one fails the run), and a
   run where no transaction is allowed, denied, or fails either way fails too.
+  A check legacy lists twice because its program cache evicted the rule
+  mid-transaction is folded and counted ("legacy repeats").
   `node fuzz-link-perms.mjs <app> <app> <token> [seed] [worlds]`; seed 901
   with 30 generated worlds per PR (`FUZZ_LINKPERMS_SEEDS` /
   `FUZZ_LINKPERMS_ROUNDS`), 901 plus seven fresh seeds with 90 nightly;
