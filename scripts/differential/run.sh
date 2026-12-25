@@ -124,6 +124,7 @@ SEED_LAYERS=(
   "schemapush FUZZ_SCHEMAPUSH_SEEDS 601,602,603,607 FUZZ_SCHEMAPUSH_ROUNDS 30"
   "dashfuzz FUZZ_DASH_SEEDS 701,702,703 FUZZ_DASH_ROUNDS 80"
   "celerrors FUZZ_CELERRORS_SEEDS 801 FUZZ_CELERRORS_ROUNDS 40"
+  "linkperms FUZZ_LINKPERMS_SEEDS 901 FUZZ_LINKPERMS_ROUNDS 30"
   "race FUZZ_RACE_SEEDS 1,2,3 FUZZ_RACE_ROUNDS 30"
 )
 declare -A PLAN_SEEDS=() SEEDS_VAR=() ROUNDS_VAR=() ROUNDS=()
@@ -415,6 +416,7 @@ seeded_seed() {
     schemapush) node fuzz-schema-push.mjs "$app" "$app" "$token" "$seed" "$(run_rounds schemapush "$seed")" ;;
     dashfuzz) node fuzz-dash.mjs "$app" "$app" "$token" "$seed" "$(run_rounds dashfuzz "$seed")" ;;
     celerrors) node cel-errors.mjs "$app" "$app" "$token" "$seed" "$(run_rounds celerrors "$seed")" ;;
+    linkperms) node fuzz-link-perms.mjs "$app" "$app" "$token" "$seed" "$(run_rounds linkperms "$seed")" ;;
     *) echo "unknown seeded layer: $layer"; return 1 ;;
   esac
 }
@@ -538,6 +540,15 @@ run_seeded_layer dashfuzz "${FUZZ_DASH_JOBS:-1}" $DASH_FUZZ_SEEDS
 # The fixed probes run in every seed; the seed adds generated rules.
 CELERRORS_SEEDS="${PLAN_SEEDS[celerrors]}"
 run_seeded_layer celerrors "${FUZZ_CELERRORS_JOBS:-1}" $CELERRORS_SEEDS
+# link / unlink permission rules (fuzz-link-perms.mjs): explicit rules by
+# label and $default on either side of a link and the update + view fallback,
+# every binding, and transactions that mix creates, updates, deletes, links,
+# unlinks, rule params, lookups and inline attrs. Each transaction goes
+# through the perms-check sandbox and then the socket or impersonated admin
+# HTTP; the check list, the reply envelope, the stored state and a live
+# subscription are compared. Fixed worlds run in every seed.
+LINKPERMS_SEEDS="${PLAN_SEEDS[linkperms]}"
+run_seeded_layer linkperms "${FUZZ_LINKPERMS_JOBS:-1}" $LINKPERMS_SEEDS
 # subscription race fuzz (issue #51): rust-only invariants for queries
 # registered while transactions are in flight, against a rust server booted
 # with INSTANT_CHAOS_DELAY_MS (RACE_URL; defaults to RUST_URL)

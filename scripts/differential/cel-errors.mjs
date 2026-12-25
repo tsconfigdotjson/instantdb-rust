@@ -132,6 +132,10 @@ fixed("ref/empty-index", "data.ref('owner.name')[0] == 'x'", { owner: "" });
 fixed("ref/value-overload", "data.ref('owner.name')[0] + 1 == 1", { owner: "bob" });
 fixed("ref/value-ok", "data.ref('owner.name')[0] == 'bob'", { owner: "bob" });
 fixed("ref/write-missing-link", "data.ref('nope.name') == []", { action: "update" });
+// only data, linkedData and auth have refs
+fixed("ref/new-data-create", "newData.ref('owner.name') == []", { action: "create" });
+fixed("ref/new-data-update", "newData.ref('owner.name') == []", { action: "update" });
+fixed("ref/new-data-absorbed", "newData.ref('owner.name') == [] || true", { action: "update" });
 fixed("ref/error-or-missing", "data.n / 0 == 1 || data.ref('nope.name') == []");
 fixed("ref/missing-or-error", "data.ref('nope.name') == [] || data.n / 0 == 1");
 fixed("ref/missing-and-false", "data.ref('nope.name') == [] && false");

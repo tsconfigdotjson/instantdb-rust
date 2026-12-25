@@ -142,7 +142,7 @@ impl TxStep {
         }
     }
 
-    fn group_key(&self) -> &'static str {
+    pub(crate) fn group_key(&self) -> &'static str {
         match self {
             TxStep::AddAttr { .. } => "add-attr",
             TxStep::UpdateAttr(_) => "update-attr",
@@ -721,6 +721,31 @@ pub async fn transact(
     // it name an entity an earlier step in this same tx created or renamed
     // into that value, which legacy never does.
     let steps = resolve_delete_lookups(&mut *conn, app_id, steps).await?;
+    // so are the etypes of an untyped delete and the entities a delete
+    // cascades to (resolve-etypes-for-delete-entity,
+    // expand-delete-entity-cascade, transaction.clj:380-533): a link this tx
+    // writes doesn't pull another entity into the delete, whose delete rule
+    // would not have run, and one it moves away doesn't save it
+    let mut deletes: Vec<(Uuid, String)> = vec![];
+    for step in &steps {
+        let TxStep::DeleteEntity {
+            eid: EidRef::Id(eid),
+            etype,
+        } = step
+        else {
+            continue;
+        };
+        match etype {
+            Some(etype) => deletes.push((*eid, etype.clone())),
+            None => {
+                let etypes = resolve_etypes_for_delete(&mut *conn, app_id, attrs, *eid).await?;
+                deletes.extend(etypes.into_iter().map(|etype| (*eid, etype)));
+            }
+        }
+    }
+    if !deletes.is_empty() {
+        deletes = expand_delete_cascade(&mut *conn, app_id, attrs, &deletes).await?;
+    }
 
     // Group steps by op, in the order legacy computed before preprocessing.
     // Within a group, keep the order the preprocessed steps arrive in.
@@ -1099,32 +1124,7 @@ pub async fn transact(
                 }
             }
             "delete-entity" => {
-                let mut seed: Vec<(Uuid, String)> = vec![];
-                for step in group {
-                    let TxStep::DeleteEntity { eid, etype } = step else {
-                        unreachable!()
-                    };
-                    let eid = match eid {
-                        EidRef::Id(id) => Some(id),
-                        EidRef::Lookup(a, v) => {
-                            resolver
-                                .resolve(&mut *conn, app_id, attrs, a, &v, false)
-                                .await?
-                        }
-                    };
-                    let Some(eid) = eid else { continue };
-                    match etype {
-                        Some(etype) => seed.push((eid, etype)),
-                        None => {
-                            for etype in
-                                resolve_etypes_for_delete(&mut *conn, app_id, attrs, eid).await?
-                            {
-                                seed.push((eid, etype));
-                            }
-                        }
-                    }
-                }
-                let expanded = expand_delete_cascade(&mut *conn, app_id, attrs, &seed).await?;
+                let expanded = std::mem::take(&mut deletes);
                 let referrers = referrers_of(&mut *conn, app_id, attrs, &expanded).await?;
                 delete_entities(&mut *conn, app_id, attrs, &expanded).await?;
                 required_touched.extend(referrers.iter().cloned());

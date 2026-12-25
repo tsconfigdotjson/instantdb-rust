@@ -56,6 +56,12 @@ pub struct EvalFailure {
     pub passthrough: Option<serde_json::Value>,
 }
 
+/// Passthrough type of [`EvalFailure::pending_ref`]; its `hint` lists the
+/// refs to fetch before the rule can be evaluated again.
+pub const PENDING_REF: &str = "__instant_ref_pending__";
+const UNBOUND_VARIABLE: &str = "__instant_unbound_variable__";
+const UNBOUND_MESSAGE: &str = "Tried to evaluate a cel program that used unknown variables";
+
 /// Prefix of a `ref` function error carrying a [`EvalFailure::passthrough`].
 pub const PASSTHROUGH_PREFIX: &str = "passthrough:";
 
@@ -76,6 +82,50 @@ impl EvalFailure {
             expr_id: None,
             passthrough: None,
         }
+    }
+
+    /// A variable the program declares but this evaluation doesn't bind.
+    /// cel-java tracks it as an unknown, which a decisive `&&` / `||` side or
+    /// an untaken ternary branch absorbs; a result that still depends on it
+    /// is legacy's own exception, thrown without a position (cel.clj:655-657).
+    fn unbound(id: u64) -> Self {
+        EvalFailure {
+            passthrough: Some(serde_json::json!({ "type": UNBOUND_VARIABLE })),
+            ..EvalFailure::at(id, INTERNAL_ERROR, UNBOUND_MESSAGE)
+        }
+    }
+
+    pub fn unbound_variable(&self) -> bool {
+        self.passthrough
+            .as_ref()
+            .is_some_and(|p| p["type"] == UNBOUND_VARIABLE)
+    }
+
+    /// A `ref()` whose value isn't fetched yet: `[root, path]` of the call.
+    pub fn pending_ref(root: &str, path: &str) -> serde_json::Value {
+        serde_json::json!({ "type": PENDING_REF, "hint": [[root, path]] })
+    }
+
+    /// Two unknowns as one, like cel-java's CelUnknownSet: every pending
+    /// `ref()` of both. An unbound variable decides the reply alone: legacy
+    /// looks for those before it fetches any ref.
+    fn merge_unknown(mut self, other: Self) -> Self {
+        if self.unbound_variable() {
+            return self;
+        }
+        if other.unbound_variable() {
+            return other;
+        }
+        if let (Some(mine), Some(theirs)) = (&mut self.passthrough, &other.passthrough) {
+            if mine["type"] == PENDING_REF && theirs["type"] == PENDING_REF {
+                if let (Some(refs), Some(more)) =
+                    (mine["hint"].as_array_mut(), theirs["hint"].as_array())
+                {
+                    refs.extend(more.iter().cloned());
+                }
+            }
+        }
+        self
     }
 
     /// cel-java's `CelEvaluationException` message for a program compiled
@@ -542,6 +592,8 @@ pub struct Evaluator<'c> {
     roots: HashMap<&'static str, Value>,
     lenient_maps: HashSet<usize>,
     lenient_lists: HashSet<usize>,
+    /// declared variables this evaluation has no value for
+    unbound: HashSet<&'static str>,
 }
 
 type Res = Result<Value, EvalFailure>;
@@ -556,6 +608,7 @@ impl<'c> Evaluator<'c> {
             roots: HashMap::new(),
             lenient_maps: HashSet::new(),
             lenient_lists: HashSet::new(),
+            unbound: HashSet::new(),
         };
         for (name, v) in lenient {
             ev.mark_lenient(&v);
@@ -564,8 +617,17 @@ impl<'c> Evaluator<'c> {
         ev
     }
 
+    /// Declares `name` without a value: reading it is an unknown
+    /// ([`EvalFailure::unbound_variable`]).
+    pub fn leave_unbound(&mut self, name: &'static str) {
+        self.unbound.insert(name);
+    }
+
     /// A free identifier: a bound root, or whatever the crate resolves.
     fn free_ident(&self, e: &IdedExpr, name: &str) -> Option<Res> {
+        if self.unbound.contains(name) {
+            return Some(Err(EvalFailure::unbound(e.id)));
+        }
         if let Some(v) = self.roots.get(name) {
             return Some(Ok(v.clone()));
         }
@@ -602,6 +664,7 @@ impl<'c> Evaluator<'c> {
         match &e.expr {
             Expr::Ident(name) => match lookup(scope, name) {
                 Some(s) => self.force(&s.slot),
+                None if self.unbound.contains(name.as_str()) => Err(EvalFailure::unbound(e.id)),
                 None => match self.roots.get(name.as_str()) {
                     Some(v) => Ok(v.clone()),
                     None => self.crate_resolve(e),
@@ -729,12 +792,13 @@ impl<'c> Evaluator<'c> {
             return Ok(Value::Bool(short));
         }
         // an unknown (a ref() still to fetch) outranks an error
-        for side in [&left, &right] {
-            if let Err(f) = side {
-                if f.passthrough.is_some() {
-                    return Err(f.clone());
-                }
-            }
+        let unknowns = [&left, &right]
+            .into_iter()
+            .filter_map(|side| side.as_ref().err())
+            .filter(|f| f.passthrough.is_some())
+            .cloned();
+        if let Some(f) = unknowns.reduce(EvalFailure::merge_unknown) {
+            return Err(f);
         }
         left?;
         right?;
@@ -818,7 +882,10 @@ impl<'c> Evaluator<'c> {
             match r {
                 Ok(v) => Ok(Some(v)),
                 Err(f) if f.passthrough.is_some() => {
-                    unknown.get_or_insert(f);
+                    unknown = Some(match unknown.take() {
+                        Some(first) => first.merge_unknown(f),
+                        None => f,
+                    });
                     Ok(None)
                 }
                 Err(f) => Err(f),
@@ -924,6 +991,9 @@ impl<'c> Evaluator<'c> {
                     .map_err(|m| EvalFailure::at(id, BAD_FORMAT, m)),
                 _ => Err(self.no_overload(call)),
             },
+            // only `data`, `linkedData` and `auth` are legacy `IRef`s: any
+            // other map, `newData` included, has no `ref` overload
+            ("ref", true, _) if !self.has_ref(&call.target) => Err(self.no_overload(call)),
             (f, _, _) => {
                 if STRICT_DISPATCH.contains(&f) && !self.dispatchable(call) {
                     return Err(self.no_overload(call));
@@ -932,6 +1002,15 @@ impl<'c> Evaluator<'c> {
                 self.check_time_range(call, out)
             }
         }
+    }
+
+    fn has_ref(&self, target: &Target<'_>) -> bool {
+        let Target::Value(Value::Map(m)) = target else {
+            return true;
+        };
+        ["data", "linkedData", "auth"].iter().any(
+            |root| matches!(self.roots.get(root), Some(Value::Map(r)) if Arc::ptr_eq(&r.map, &m.map)),
+        )
     }
 
     /// Whether some overload of the call's function takes these runtime

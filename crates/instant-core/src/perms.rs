@@ -11,8 +11,9 @@ use crate::attr::{AttrMap, Cardinality, ValueType};
 use crate::error::{InstantError, Result};
 use crate::instaql::QueryResult;
 use crate::topics::LookupTopics;
-use crate::triple::EidRef;
-use crate::tx::{self, TxOptions, TxReport, TxStep};
+
+mod transact;
+pub use transact::{permissioned_transact, permissioned_transact_checked};
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
@@ -308,74 +309,6 @@ impl<'a> EvalEnv<'a> {
         self.modified_fields = fields;
         self
     }
-}
-
-/// A legacy pre-check replayed when the steps fail: (action, (eid, etype),
-/// pre-tx `data`, `newData`).
-type PreCheck = (
-    &'static str,
-    (Uuid, String),
-    Map<String, Value>,
-    Option<Value>,
-);
-
-/// One triple step as legacy applies it to the pre-tx entity.
-enum LocalStep {
-    Assoc(String, Value),
-    Merge(String, Value),
-    Dissoc(String),
-}
-
-/// Legacy's `newData` for an update check is not the stored post-tx
-/// entity but the pre-tx one with the tx's triple steps applied in order
-/// (permissioned_transaction.clj updated-entities-map): an add sets the
-/// label, a merge deep-merges into it, and a retract drops the label
-/// whatever value it named.
-fn apply_local_steps(
-    old: &Map<String, Value>,
-    steps: &[((Uuid, String), LocalStep)],
-    key: &(Uuid, String),
-) -> Map<String, Value> {
-    let mut new = old.clone();
-    for (k, step) in steps {
-        if k != key {
-            continue;
-        }
-        match step {
-            LocalStep::Assoc(label, v) => {
-                new.insert(label.clone(), v.clone());
-            }
-            LocalStep::Merge(label, v) => {
-                let merged = crate::triple::deep_merge(new.get(label).unwrap_or(&Value::Null), v);
-                new.insert(label.clone(), merged);
-            }
-            LocalStep::Dissoc(label) => {
-                new.remove(label);
-            }
-        }
-    }
-    new
-}
-
-/// Legacy `get-modified-fields-for-eid` (permissioned_transaction.clj:262-279):
-/// the forward labels of every add-triple / deep-merge-triple step aimed at
-/// `eid` anywhere in the tx, in step order, distinct, without `id`;
-/// retractions contribute nothing and forward link labels are included.
-pub fn modified_fields_for(writes: &[(Uuid, Uuid)], attrs: &AttrMap, eid: Uuid) -> Vec<String> {
-    let mut out: Vec<String> = vec![];
-    for (e, attr_id) in writes {
-        if *e != eid {
-            continue;
-        }
-        let Some(attr) = attrs.get(attr_id) else {
-            continue;
-        };
-        if attr.label == "id" || out.contains(&attr.label) {
-            continue;
-        }
-        out.push(attr.label.clone());
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -869,10 +802,29 @@ async fn fetch_entity_maps(
     etype: &str,
     eids: &[Uuid],
 ) -> Result<HashMap<Uuid, Map<String, Value>>> {
+    let mut out = fetch_stored_entity_maps(conn, app_id, attrs, etype, eids).await?;
+    for (eid, m) in &mut out {
+        let stored = std::mem::replace(m, base_entity_map(attrs, etype, *eid));
+        m.extend(stored);
+    }
+    Ok(out)
+}
+
+/// [`fetch_entity_maps`] with only the labels that have a triple (plus
+/// `id`), the maps legacy's `triples->map` builds from the `ea` index (so
+/// cardinality-many links aren't in them): rules read a missing label
+/// as null either way, but the perms-check sandbox shows the map.
+async fn fetch_stored_entity_maps(
+    conn: &mut PgConnection,
+    app_id: Uuid,
+    attrs: &AttrMap,
+    etype: &str,
+    eids: &[Uuid],
+) -> Result<HashMap<Uuid, Map<String, Value>>> {
     let attr_ids: Vec<Uuid> = attrs.attrs_of_etype(etype).map(|a| a.id).collect();
     let rows = sqlx::query(
         "SELECT entity_id, attr_id, value FROM triples
-         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3)",
+         WHERE app_id = $1 AND entity_id = ANY($2) AND attr_id = ANY($3) AND ea",
     )
     .bind(app_id)
     .bind(eids)
@@ -884,12 +836,10 @@ async fn fetch_entity_maps(
         let eid: Uuid = row.get("entity_id");
         let m = out
             .entry(eid)
-            .or_insert_with(|| base_entity_map(attrs, etype, eid));
+            .or_insert_with(|| Map::from_iter([("id".to_string(), json!(eid))]));
         let attr_id: Uuid = row.get("attr_id");
         if let Some(a) = attrs.get(&attr_id) {
-            if a.cardinality == Cardinality::One {
-                m.insert(a.label.clone(), row.get("value"));
-            }
+            m.insert(a.label.clone(), row.get("value"));
         }
     }
     Ok(out)
@@ -982,7 +932,40 @@ pub async fn eval_program_full(
     actions: Option<&Value>,
     env: &EvalEnv<'_>,
 ) -> Result<bool> {
-    let (ok, calls) = eval_program_pure(
+    let result = eval_program_result(
+        program,
+        data,
+        new_data,
+        auth,
+        rule_params,
+        linked_data,
+        actions,
+        env,
+    )
+    .await?;
+    Ok(is_permitted(&result))
+}
+
+/// Legacy `assert-permitted!` (util/exception.clj:291-297) tests a rule's
+/// result with Clojure truthiness: only false and null deny.
+pub(crate) fn is_permitted(result: &Value) -> bool {
+    !matches!(result, Value::Null | Value::Bool(false))
+}
+
+/// [`eval_program_full`], returning the rule's own result: the perms-check
+/// sandbox shows it as `check-result`.
+#[allow(clippy::too_many_arguments)]
+async fn eval_program_result(
+    program: &Program,
+    data: &Value,
+    new_data: Option<&Value>,
+    auth: &Value,
+    rule_params: &Value,
+    linked_data: Option<&Value>,
+    actions: Option<&Value>,
+    env: &EvalEnv<'_>,
+) -> Result<Value> {
+    let (result, calls) = eval_program_value(
         program,
         data,
         new_data,
@@ -999,7 +982,7 @@ pub async fn eval_program_full(
     // wins over the rule's own verdict. Legacy does exactly this on its
     // rule-wheres path (instaql.clj check-rate-limits-for-rule-wheres).
     consume_rate_limits(env, &calls).await?;
-    Ok(ok)
+    Ok(result)
 }
 
 /// Legacy `throw-permission-evaluation-failed!` (util/exception.clj:299-323)
@@ -1382,6 +1365,30 @@ pub fn undeclared_reference(program: &Program) -> Option<InstantError> {
     ))
 }
 
+/// The compile problem of a loaded rule program, as legacy's `get-program!`
+/// raises it (model/rule.clj:255-276): `validation-failed` for `permission`
+/// with the rule's path as `input`. Rules pushed through the dashboard are
+/// validated on save, except the `link` / `unlink` ones, which
+/// `rule-validation-errors` never looks at: a syntax error in one only
+/// surfaces here, on the first transaction that loads it.
+pub fn compile_error(program: &Program) -> Option<InstantError> {
+    if program.path.is_empty() {
+        return None;
+    }
+    let message = match compile_cached(&program.expr) {
+        Err(e) => cel_error_message(&e),
+        Ok(compiled) => match undefined_request_field(compiled.expression()) {
+            Some(field) => format!("undefined field '{field}'"),
+            None => return undeclared_reference(program),
+        },
+    };
+    Some(InstantError::validation_failed_input(
+        "permission",
+        json!(program.path),
+        json!([{"message": message}]),
+    ))
+}
+
 /// Proto semantics for `has(request.<field>)`: an unset singular field is
 /// "absent" for `has()` but still reads as its default (`""`). A plain CEL
 /// map can't do both, so `has(request.x)` tests are folded to literals before
@@ -1549,11 +1556,42 @@ pub fn eval_program_pure(
     actions: Option<&Value>,
     env: &EvalEnv<'_>,
 ) -> Result<(bool, Vec<RateLimitCall>)> {
+    let (result, calls) = eval_program_value(
+        program,
+        data,
+        new_data,
+        auth,
+        rule_params,
+        linked_data,
+        actions,
+        env,
+    )?;
+    Ok((is_permitted(&result), calls))
+}
+
+/// Marker in a bound map's `_refs`, holding the map's root name: paths that
+/// aren't there are not fetched yet, and a rule whose result depends on one
+/// fails with [`crate::cel_eval::PENDING_REF`] (legacy's CelUnknownSet of
+/// missing refs, cel.clj:634-672).
+const REFS_PENDING_KEY: &str = "__instant_refs_pending__";
+
+/// [`eval_program_pure`] with the rule's result as JSON instead of a verdict.
+#[allow(clippy::too_many_arguments)]
+fn eval_program_value(
+    program: &Program,
+    data: &Value,
+    new_data: Option<&Value>,
+    auth: &Value,
+    rule_params: &Value,
+    linked_data: Option<&Value>,
+    actions: Option<&Value>,
+    env: &EvalEnv<'_>,
+) -> Result<(Value, Vec<RateLimitCall>)> {
     if program.is_true() {
-        return Ok((true, vec![]));
+        return Ok((Value::Bool(true), vec![]));
     }
     if program.is_false() && program.binds.is_empty() {
-        return Ok((false, vec![]));
+        return Ok((Value::Bool(false), vec![]));
     }
     let compiled = compile_cached(&program.expr).map_err(|e| {
         InstantError::permission_denied(json!([]), format!("Invalid permission rule: {e}"))
@@ -1600,6 +1638,10 @@ pub fn eval_program_pure(
     let auth = json_to_cel(&auth);
     let rule_params = json_to_cel(rule_params);
     let new_data = new_data.map(json_to_cel);
+    // a link / unlink check whose other side doesn't exist (yet) runs without
+    // `linkedData` (cel.clj:618-622): reading it is an evaluation error
+    let linked_unbound = linked_data.is_none()
+        && matches!(&program.rule, Some((_, action)) if action == "link" || action == "unlink");
     let linked_data = linked_data.map(json_to_cel);
     let actions = actions.map(json_to_cel);
 
@@ -1632,6 +1674,14 @@ pub fn eval_program_pure(
                             }
                         }
                         return Ok(v.clone());
+                    }
+                    if let Some(cel::Value::String(root)) = refs.map.get(&cel_key(REFS_PENDING_KEY))
+                    {
+                        let pending = crate::cel_eval::EvalFailure::pending_ref(root, &path);
+                        return Err(cel::ExecutionError::function_error(
+                            "ref",
+                            format!("{}{pending}", crate::cel_eval::PASSTHROUGH_PREFIX),
+                        ));
                     }
                 }
             }
@@ -1733,11 +1783,29 @@ pub fn eval_program_pure(
     .into_iter()
     .filter_map(|(name, v)| v.map(|v| (name, v)))
     .collect();
-    let evaluator = crate::cel_eval::Evaluator::new(&ctx, lenient);
-    let verdict = match evaluator.evaluate(&main) {
-        Ok(cel::Value::Bool(b)) => b,
-        Ok(cel::Value::Null) => false,
-        Ok(_) => true,
+    let mut evaluator = crate::cel_eval::Evaluator::new(&ctx, lenient);
+    if linked_unbound {
+        evaluator.leave_unbound("linkedData");
+    }
+    // legacy shows the CEL message only with `show-cel-errors?` (the
+    // perms-check sandbox routes, admin/routes.clj:240, :355); every
+    // other session sees "You may have a typo"
+    let shown = |cel_message: &str| {
+        if env.request.show_cel_errors {
+            cel_message.to_string()
+        } else {
+            "You may have a typo".to_string()
+        }
+    };
+    let result = match evaluator.evaluate(&main) {
+        Ok(v) => cel_to_json(&v),
+        Err(failure) if failure.unbound_variable() => {
+            return Err(permission_evaluation_failed(
+                program,
+                &shown(&failure.message),
+                failure.code,
+            ));
+        }
         Err(failure) => {
             if let Some(err) = &failure.passthrough {
                 return Err(InstantError::new(
@@ -1761,19 +1829,15 @@ pub fn eval_program_pure(
                     "permission rule evaluation failed"
                 );
             }
-            // legacy shows the CEL message only with `show-cel-errors?` (the
-            // perms-check sandbox routes, admin/routes.clj:240, :355); every
-            // other session sees "You may have a typo"
-            let cause = if env.request.show_cel_errors {
-                cel_message.as_str()
-            } else {
-                "You may have a typo"
-            };
-            return Err(permission_evaluation_failed(program, cause, failure.code));
+            return Err(permission_evaluation_failed(
+                program,
+                &shown(&cel_message),
+                failure.code,
+            ));
         }
     };
     let calls = std::mem::take(&mut *calls.lock().unwrap());
-    Ok((verdict, calls))
+    Ok((result, calls))
 }
 
 // ---------------------------------------------------------------------------
@@ -2741,1197 +2805,6 @@ fn prune_node(attrs: &AttrMap, memo: &CheckMemo, node: &mut crate::instaql::Enti
         child.entities.retain_mut(|n| prune_node(attrs, memo, n));
     }
     true
-}
-
-// ---------------------------------------------------------------------------
-// Permissioned transact
-
-#[allow(clippy::large_enum_variant)]
-enum Check {
-    Create {
-        etype: String,
-        eid: Uuid,
-    },
-    Update {
-        etype: String,
-        eid: Uuid,
-        old: Map<String, Value>,
-    },
-    Delete {
-        etype: String,
-        eid: Uuid,
-        old: Map<String, Value>,
-        /// a delete-entity step for an entity that did not exist pre-tx
-        /// (legacy still runs its delete pre-check, but with a nil data map)
-        existed: bool,
-    },
-    ViewLinked {
-        etype: String,
-        eid: Uuid,
-    },
-    /// explicit [etype allow link/unlink <label>] rule on one link side
-    LinkRule {
-        action: &'static str, // "link" | "unlink"
-        etype: String,
-        eid: Uuid,
-        /// pre-tx entity map (with its `data.ref` snapshot); None when this
-        /// tx creates the entity
-        old: Option<Map<String, Value>>,
-        linked_etype: String,
-        linked_eid: Uuid,
-        /// pre-tx map of the linked entity (with its `linkedData.ref`
-        /// snapshot); None when this tx creates it
-        linked_old: Option<Map<String, Value>>,
-        program: Program,
-    },
-}
-
-/// A link step with an explicit rule, noted in the pre-pass and turned into
-/// a [`Check::LinkRule`] once the pre-tx snapshots are complete.
-struct LinkSpec {
-    action: &'static str,
-    etype: String,
-    eid: Uuid,
-    linked_etype: String,
-    linked_eid: Uuid,
-    program: Program,
-}
-
-/// `hint.input` of a failed object check: legacy `run-checks!`
-/// (permissioned_transaction.clj:613-631) asserts with `[etype scope]`, and
-/// the scope of an entity check is always `object`.
-fn object_denied(etype: &str) -> InstantError {
-    InstantError::permission_denied(
-        json!([etype, "object"]),
-        "Permission denied: not perms-pass?",
-    )
-}
-
-/// A binding as the debug routes echo it: the internal `_refs` prefetch is
-/// not part of the wire shape.
-fn binding_value(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let mut out = m.clone();
-            out.remove("_refs");
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
-/// Legacy `load-entities-map` + `resolve-lookups-tx-steps`
-/// (permissioned_transaction.clj:142-190, :689-691): before any step runs,
-/// every eid lookup (and every lookup value of a link) that names an
-/// existing entity becomes that entity's id, so the tx writes to the entity
-/// as it was found pre-tx even when an earlier step deletes it or renames
-/// the lookup attr. Only lookups that still miss are resolved (and, in the
-/// eid position, created) while the steps run. A lookup outside the step's
-/// namespace is left for the namespace validation that runs with the steps
-/// (legacy `validate-lookup-etypes` comes first). Delete-entity lookups are
-/// included too: legacy's `load-entities-map` covers every step with an
-/// eid/etype, so a delete by a lookup an earlier step renames still names
-/// the pre-tx entity (permissioned_transaction.clj:142-190).
-async fn pre_resolve_lookups(
-    conn: &mut PgConnection,
-    app_id: Uuid,
-    attrs: &AttrMap,
-    steps: Vec<TxStep>,
-) -> Result<Vec<TxStep>> {
-    async fn existing(
-        conn: &mut PgConnection,
-        app_id: Uuid,
-        attrs: &AttrMap,
-        lookup_attr: Uuid,
-        value: &str,
-        etype: Option<&str>,
-    ) -> Result<Option<Uuid>> {
-        let in_ns = attrs
-            .get(&lookup_attr)
-            .is_some_and(|a| a.is_unique && Some(a.etype.as_str()) == etype);
-        if !in_ns {
-            return Ok(None);
-        }
-        let row = sqlx::query(
-            "SELECT entity_id FROM triples
-             WHERE app_id = $1 AND attr_id = $2 AND av
-               AND json_null_to_null(value) IS NOT DISTINCT FROM json_null_to_null($3::jsonb)",
-        )
-        .bind(app_id)
-        .bind(lookup_attr)
-        .bind(value)
-        .fetch_optional(&mut *conn)
-        .await?;
-        Ok(row.map(|r| r.get("entity_id")))
-    }
-    let mut out = Vec::with_capacity(steps.len());
-    for mut step in steps {
-        // the step's namespace, and a link's target namespace
-        let (etype, rev_etype) = match &step {
-            TxStep::AddTriple { attr_id, .. }
-            | TxStep::DeepMergeTriple { attr_id, .. }
-            | TxStep::RetractTriple { attr_id, .. } => {
-                let a = attrs.get(attr_id);
-                (
-                    a.map(|a| a.etype.clone()),
-                    a.filter(|a| a.value_type == ValueType::Ref)
-                        .and_then(|a| a.reverse_etype.clone()),
-                )
-            }
-            TxStep::RuleParams { etype, .. } | TxStep::DeleteEntity { etype, .. } => {
-                (etype.clone(), None)
-            }
-            _ => (None, None),
-        };
-        let (eid, value) = match &mut step {
-            TxStep::AddTriple { eid, value, .. }
-            | TxStep::DeepMergeTriple { eid, value, .. }
-            | TxStep::RetractTriple { eid, value, .. } => (Some(eid), Some(value)),
-            TxStep::RuleParams { eid, .. } | TxStep::DeleteEntity { eid, .. } => (Some(eid), None),
-            _ => (None, None),
-        };
-        if let Some(eid) = eid {
-            if let EidRef::Lookup(la, lv) = &*eid {
-                let (la, lv) = (*la, lv.0.clone());
-                if let Some(id) = existing(conn, app_id, attrs, la, &lv, etype.as_deref()).await? {
-                    *eid = EidRef::Id(id);
-                }
-            }
-        }
-        if let (Some(value), Some(rev)) = (value, rev_etype.as_deref()) {
-            if let Some((la, lv)) = crate::triple::value_lookup(value) {
-                if let Some(id) = existing(conn, app_id, attrs, la, &lv.0, Some(rev)).await? {
-                    *value = json!(id);
-                }
-            }
-        }
-        out.push(step);
-    }
-    Ok(out)
-}
-
-/// Run tx-steps with permission checks. Must be called inside an open DB tx;
-/// returns Err (aborting) when a check fails.
-pub async fn permissioned_transact(
-    conn: &mut PgConnection,
-    app_id: Uuid,
-    attrs: &mut AttrMap,
-    steps: Vec<TxStep>,
-    rules: &Rules,
-    auth: &AuthCtx,
-    global_rule_params: &Value,
-) -> Result<TxReport> {
-    let (report, _checks) = permissioned_transact_checked(
-        conn,
-        app_id,
-        attrs,
-        steps,
-        rules,
-        auth,
-        global_rule_params,
-        true,
-    )
-    .await?;
-    Ok(report)
-}
-
-/// Like permissioned_transact but returns per-check results; with
-/// `fail_fast` false, failing checks are recorded instead of aborting
-/// (used by /admin/transact_perms_check dry runs).
-///
-/// Order follows legacy `transact!` (permissioned_transaction.clj:625-745):
-/// the pre-tx entity maps and every `data.ref` / `linkedData.ref` an update,
-/// delete, link or unlink rule can read are snapshotted before the steps
-/// run, so those checks see the pre-tx link graph; create checks (and the
-/// `attrs` create check for inline add-attr steps) run against the post-tx
-/// state.
-#[allow(clippy::too_many_arguments)]
-pub async fn permissioned_transact_checked(
-    conn: &mut PgConnection,
-    app_id: Uuid,
-    attrs: &mut AttrMap,
-    steps: Vec<TxStep>,
-    rules: &Rules,
-    auth: &AuthCtx,
-    global_rule_params: &Value,
-    fail_fast: bool,
-) -> Result<(TxReport, Vec<Value>)> {
-    // legacy coerce-value-uuids runs over every step before any pre-check
-    // (permissioned_transaction.clj:684-687): a bad link value is a
-    // validation-failed even when an attr-scope check would deny the tx
-    for step in &steps {
-        if let TxStep::AddTriple { attr_id, value, .. }
-        | TxStep::DeepMergeTriple { attr_id, value, .. }
-        | TxStep::RetractTriple { attr_id, value, .. } = step
-        {
-            crate::tx::check_ref_value(attrs, attr_id, value)?;
-        }
-    }
-    let steps = pre_resolve_lookups(conn, app_id, attrs, steps).await?;
-
-    // ---- pre-pass: snapshot old entity data + note link targets ----
-    let mut old_maps: HashMap<(Uuid, String), Option<Map<String, Value>>> = HashMap::new();
-    // the triple steps per (eid, etype), for legacy's approximated
-    // post-tx entity (see `apply_local_steps`)
-    let mut local_steps: Vec<((Uuid, String), LocalStep)> = vec![];
-    // entities a ref retract-triple names (legacy's unlink fallback is an
-    // update check; a plain retract has no pre-check at all)
-    let mut ref_retracted: HashSet<(Uuid, String)> = HashSet::new();
-    let mut link_targets: Vec<(Uuid, String)> = vec![]; // entities linked-to (view check)
-    let mut delete_seeds: Vec<(Uuid, String)> = vec![];
-    // explicit link/unlink checks; (eid, etype) pairs whose only touches are
-    // explicitly-ruled ref steps skip the generic create / update fallback
-    let mut link_specs: Vec<LinkSpec> = vec![];
-    let mut explicit_ref_touch: HashSet<(Uuid, String)> = HashSet::new();
-    let mut other_touch: HashSet<(Uuid, String)> = HashSet::new();
-    // eid-position lookups of add / merge steps that matched nothing in the
-    // pre-pass. Legacy decides create vs update from this pre-tx snapshot
-    // (post-create-checks `create?` is `(nil? entity)`), so the entity they
-    // resolve to in the write is checked as a create even when a concurrent
-    // transaction committed it in between and the write reuses it.
-    let mut unpeeked_lookups: Vec<(Uuid, crate::triple::CanonicalValue, String)> = vec![];
-
-    // resolve an EidRef without creating
-    async fn peek_eid(
-        conn: &mut PgConnection,
-        app_id: Uuid,
-        attrs: &AttrMap,
-        eid: &EidRef,
-    ) -> Result<Option<Uuid>> {
-        match eid {
-            EidRef::Id(id) => Ok(Some(*id)),
-            EidRef::Lookup(attr_id, v) => {
-                let row = sqlx::query(
-                    "SELECT entity_id FROM triples
-                     WHERE app_id = $1 AND attr_id = $2 AND av
-                       AND json_null_to_null(value) IS NOT DISTINCT FROM json_null_to_null($3::jsonb)",
-                )
-                .bind(app_id)
-                .bind(attr_id)
-                .bind(&v.0)
-                .fetch_optional(&mut *conn)
-                .await?;
-                let _ = attrs;
-                Ok(row.map(|r| r.get("entity_id")))
-            }
-        }
-    }
-
-    for step in &steps {
-        match step {
-            TxStep::AddTriple {
-                eid,
-                attr_id,
-                value,
-                ..
-            }
-            | TxStep::DeepMergeTriple {
-                eid,
-                attr_id,
-                value,
-                ..
-            }
-            | TxStep::RetractTriple {
-                eid,
-                attr_id,
-                value,
-            } => {
-                let Some(attr) = attrs.get(attr_id).cloned() else {
-                    continue;
-                };
-                if let Some(e) = peek_eid(conn, app_id, attrs, eid).await? {
-                    let key = (e, attr.etype.clone());
-                    let local = match step {
-                        TxStep::AddTriple { .. } => {
-                            LocalStep::Assoc(attr.label.clone(), value.clone())
-                        }
-                        TxStep::DeepMergeTriple { .. } => {
-                            LocalStep::Merge(attr.label.clone(), value.clone())
-                        }
-                        _ => {
-                            if attr.value_type == ValueType::Ref {
-                                ref_retracted.insert(key.clone());
-                            }
-                            LocalStep::Dissoc(attr.label.clone())
-                        }
-                    };
-                    local_steps.push((key.clone(), local));
-                    if let std::collections::hash_map::Entry::Vacant(slot) = old_maps.entry(key) {
-                        let m = fetch_entity_map(conn, app_id, attrs, &attr.etype, e).await?;
-                        slot.insert(m);
-                    }
-                } else if let EidRef::Lookup(la, lv) = eid {
-                    if !matches!(step, TxStep::RetractTriple { .. }) {
-                        unpeeked_lookups.push((*la, lv.clone(), attr.etype.clone()));
-                    }
-                }
-                if attr.value_type == ValueType::Ref {
-                    let action = if matches!(step, TxStep::RetractTriple { .. }) {
-                        "unlink"
-                    } else {
-                        "link"
-                    };
-                    let fwd_eid = peek_eid(conn, app_id, attrs, eid).await?;
-                    // legacy resolves lookup-ref values before the pre-checks
-                    // (permissioned_transaction.clj:173-190
-                    // resolve-lookups-tx-steps), so a link / unlink to
-                    // `[attr, value]` runs the same rules as one to a uuid
-                    let target = match crate::triple::value_lookup(value) {
-                        Some((a, v)) if attrs.get(&a).map(|x| x.is_unique).unwrap_or(false) => {
-                            peek_eid(conn, app_id, attrs, &EidRef::Lookup(a, v)).await?
-                        }
-                        _ => value.as_str().and_then(|s| Uuid::parse_str(s).ok()),
-                    };
-                    let retype = attr.reverse_etype.clone().unwrap_or_default();
-                    let rlabel = attr.reverse_label.clone().unwrap_or_default();
-                    // legacy pre-checks load the link AND unlink programs of
-                    // both sides for every ref step (:305-329), so a program
-                    // that doesn't compile fails the transaction whatever the
-                    // step's own action
-                    for (et, act, label) in [
-                        (&attr.etype, "link", &attr.label),
-                        (&retype, "link", &rlabel),
-                        (&attr.etype, "unlink", &attr.label),
-                        (&retype, "unlink", &rlabel),
-                    ] {
-                        if let Some(p) = rules.link_program(et, act, label) {
-                            if let Some(e) = undeclared_reference(&p) {
-                                return Err(e);
-                            }
-                        }
-                    }
-                    let fwd_prog = rules.link_program(&attr.etype, action, &attr.label);
-                    let rev_prog = rules.link_program(&retype, action, &rlabel);
-                    if fwd_prog.is_some() || rev_prog.is_some() {
-                        // explicit rule on at least one side: replaces fallback
-                        if let (Some(e), Some(t)) = (fwd_eid, target) {
-                            explicit_ref_touch.insert((e, attr.etype.clone()));
-                            // snapshot the linked side too
-                            let tkey = (t, retype.clone());
-                            if !old_maps.contains_key(&tkey) {
-                                let m = fetch_entity_map(conn, app_id, attrs, &retype, t).await?;
-                                old_maps.insert(tkey.clone(), m);
-                            }
-                            if let Some(p) = fwd_prog {
-                                link_specs.push(LinkSpec {
-                                    action,
-                                    etype: attr.etype.clone(),
-                                    eid: e,
-                                    linked_etype: retype.clone(),
-                                    linked_eid: t,
-                                    program: p,
-                                });
-                            }
-                            if let Some(p) = rev_prog {
-                                link_specs.push(LinkSpec {
-                                    action,
-                                    etype: retype.clone(),
-                                    eid: t,
-                                    linked_etype: attr.etype.clone(),
-                                    linked_eid: e,
-                                    program: p,
-                                });
-                            }
-                        }
-                    } else if let Some(t) = target {
-                        if !retype.is_empty() {
-                            link_targets.push((t, retype.clone()));
-                        }
-                        if let Some(e) = fwd_eid {
-                            other_touch.insert((e, attr.etype.clone()));
-                        }
-                    }
-                } else if let Some(e) = peek_eid(conn, app_id, attrs, eid).await? {
-                    other_touch.insert((e, attr.etype.clone()));
-                }
-            }
-            TxStep::DeleteEntity { eid, etype } => {
-                if let Some(e) = peek_eid(conn, app_id, attrs, eid).await? {
-                    match etype {
-                        Some(et) => delete_seeds.push((e, et.clone())),
-                        None => {
-                            for et in crate::triple::resolve_etypes_for_delete(
-                                &mut *conn, app_id, attrs, e,
-                            )
-                            .await?
-                            {
-                                delete_seeds.push((e, et));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // expand cascades pre-tx and snapshot delete targets
-    let delete_set =
-        crate::triple::expand_delete_cascade(&mut *conn, app_id, attrs, &delete_seeds).await?;
-    for (e, et) in &delete_set {
-        let key = (*e, et.clone());
-        if let std::collections::hash_map::Entry::Vacant(slot) = old_maps.entry(key) {
-            let m = fetch_entity_map(conn, app_id, attrs, et, *e).await?;
-            slot.insert(m);
-        }
-    }
-
-    // ---- pre-tx ref snapshots (permissioned_transaction.clj:697-715) ----
-    // update / delete / link / unlink checks read `data.ref(...)` (and
-    // `linkedData.ref(...)`) against the graph as it was before the steps
-    // ran; the paths are resolved now and kept on the snapshot maps
-    {
-        let mut wanted: Vec<((Uuid, String), Vec<String>)> = vec![];
-        for key in &other_touch {
-            let program = rules.program(&key.1, "update");
-            let paths = extract_ref_paths(&program.all_sources(), "data");
-            if !paths.is_empty() {
-                wanted.push((key.clone(), paths));
-            }
-        }
-        for (e, et) in &delete_set {
-            let program = rules.program(et, "delete");
-            let paths = extract_ref_paths(&program.all_sources(), "data");
-            if !paths.is_empty() {
-                wanted.push(((*e, et.clone()), paths));
-            }
-        }
-        for spec in &link_specs {
-            let sources = spec.program.all_sources();
-            let data_paths = extract_ref_paths(&sources, "data");
-            if !data_paths.is_empty() {
-                wanted.push(((spec.eid, spec.etype.clone()), data_paths));
-            }
-            let linked_paths = extract_ref_paths(&sources, "linkedData");
-            if !linked_paths.is_empty() {
-                wanted.push(((spec.linked_eid, spec.linked_etype.clone()), linked_paths));
-            }
-        }
-        for (key, paths) in wanted {
-            if let Some(Some(map)) = old_maps.get_mut(&key) {
-                attach_refs(conn, app_id, attrs, &key.1, key.0, &paths, map, None).await?;
-            }
-        }
-    }
-
-    // attr-scope checks (permissioned_transaction.clj:338-352): update /
-    // delete / restore-attr carry `{:result admin?}`, and this path is only
-    // taken for non-admins, so they always fail
-    let mut check_results: Vec<Value> = vec![];
-    for step in &steps {
-        let action = match step {
-            TxStep::UpdateAttr(_) => "update",
-            TxStep::DeleteAttr(_) => "delete",
-            TxStep::RestoreAttr(_) => "restore",
-            _ => continue,
-        };
-        check_results.push(json!({
-            "scope": "attr",
-            "etype": "attrs",
-            "action": action,
-            "check-result": false,
-            "check-pass?": false,
-            "program": {"result": false},
-        }));
-        if fail_fast {
-            return Err(InstantError::permission_denied(
-                json!(["attrs", "attr"]),
-                "Permission denied: not perms-pass?",
-            ));
-        }
-    }
-
-    // request.modifiedFields inputs: (eid ref, attr) of every add / deep-merge
-    // step; lookup eids resolve after the tx ran
-    let write_refs: Vec<(EidRef, Uuid)> = steps
-        .iter()
-        .filter_map(|s| match s {
-            TxStep::AddTriple { eid, attr_id, .. }
-            | TxStep::DeepMergeTriple { eid, attr_id, .. } => Some((eid.clone(), *attr_id)),
-            _ => None,
-        })
-        .collect();
-    // inline add-attr steps: checked post-tx against `attrs.allow.create`
-    // (permissioned_transaction.clj:519-527)
-    let added_attrs: Vec<Value> = steps
-        .iter()
-        .filter_map(|s| match s {
-            TxStep::AddAttr { attr: a, .. } => Some(a.to_wire()),
-            _ => None,
-        })
-        .collect();
-
-    // ---- pre-tx auth (permissioned_transaction.clj:697-715, cel.clj:556-580) ----
-    // the update / delete / link / unlink checks are legacy's pre-checks: they
-    // bind `auth` (an AuthCelMap whose `ref` walks the same tx conn) before
-    // the steps run, so a tx can't grant itself a role and then use it.
-    // Every `auth.ref(...)` path those programs can read is resolved now;
-    // create and linked-`view` checks keep reading the post-tx graph like
-    // legacy's post-create checks.
-    let pre_auth: Option<Value> = {
-        let mut programs: Vec<Program> = vec![];
-        let mut etypes: HashSet<&str> = HashSet::new();
-        for (_, et) in other_touch.iter().chain(explicit_ref_touch.iter()) {
-            etypes.insert(et.as_str());
-        }
-        for et in &etypes {
-            programs.push(rules.program(et, "update"));
-        }
-        let mut delete_etypes: HashSet<&str> = HashSet::new();
-        for (_, et) in &delete_set {
-            delete_etypes.insert(et.as_str());
-        }
-        for et in &delete_etypes {
-            programs.push(rules.program(et, "delete"));
-        }
-        for spec in &link_specs {
-            programs.push(spec.program.clone());
-        }
-        if programs.is_empty() || auth.user_id.is_none() {
-            None
-        } else {
-            let refs: Vec<&Program> = programs.iter().collect();
-            Some(build_auth_value(conn, app_id, attrs, auth, &refs).await?)
-        }
-    };
-
-    // ---- execute ----
-    // Legacy runs the update / delete pre-checks before any step does
-    // (permissioned_transaction.clj transact!: pre-checks, then
-    // transact-without-tx-conn: validate-mode, the writes, checked types,
-    // required attrs), so a tx that fails a pre-check AND errors while
-    // running is permission-denied. Here the checks run after the steps;
-    // when the steps fail, the pre-checks are replayed on the pre-tx
-    // snapshots from a savepoint.
-    let pre_checks: Vec<PreCheck> = if fail_fast {
-        let mut out = vec![];
-        let mut seen = HashSet::new();
-        for (key, step) in &local_steps {
-            // a ref retract without an unlink rule falls back to an update
-            // check too (pre-checks, the unlink fallback)
-            if (matches!(step, LocalStep::Dissoc(_)) && !ref_retracted.contains(key))
-                || (explicit_ref_touch.contains(key) && !other_touch.contains(key))
-                || !seen.insert(key.clone())
-            {
-                continue;
-            }
-            let Some(Some(old)) = old_maps.get(key) else {
-                continue;
-            };
-            if rules.program(&key.1, "update").is_true() {
-                continue;
-            }
-            let new = Value::Object(apply_local_steps(old, &local_steps, key));
-            out.push(("update", key.clone(), old.clone(), Some(new)));
-        }
-        for key in &delete_set {
-            if rules.program(&key.1, "delete").is_true() {
-                continue;
-            }
-            let old = old_maps.get(key).cloned().flatten().unwrap_or_default();
-            out.push(("delete", key.clone(), old, None));
-        }
-        // the link / unlink fallback views a target that exists before the
-        // tx as a pre-check; a target the tx brings into being is a post
-        // check (post-create-checks)
-        let mut view_seen = HashSet::new();
-        for key in &link_targets {
-            if !view_seen.insert(key.clone()) || rules.program(&key.1, "view").is_true() {
-                continue;
-            }
-            if let Some(old) = fetch_entity_map(conn, app_id, attrs, &key.1, key.0).await? {
-                out.push(("view", key.clone(), old, None));
-            }
-        }
-        out
-    } else {
-        vec![]
-    };
-    let step_rule_params: HashMap<(Uuid, String), Value> = steps
-        .iter()
-        .filter_map(|s| match s {
-            TxStep::RuleParams {
-                eid: EidRef::Id(e),
-                etype: Some(et),
-                params,
-            } => Some(((*e, et.clone()), params.clone())),
-            _ => None,
-        })
-        .collect();
-    let pre_writes: Vec<(Uuid, Uuid)> = write_refs
-        .iter()
-        .filter_map(|(eid, attr_id)| match eid {
-            EidRef::Id(id) => Some((*id, *attr_id)),
-            EidRef::Lookup(..) => None,
-        })
-        .collect();
-    // the system-catalog guards come first in legacy too
-    tx::validate_system_steps(attrs, &steps, &TxOptions::default())?;
-    // legacy pre-checks also run the explicit link / unlink rules of every
-    // ref step whose entity exists before the tx (:396-430, `when entity`,
-    // `when rev-entity`); a link that creates its entity is a post check
-    let link_pre_checks: Vec<&LinkSpec> = if fail_fast {
-        link_specs
-            .iter()
-            .filter(|s| matches!(old_maps.get(&(s.eid, s.etype.clone())), Some(Some(_))))
-            .collect()
-    } else {
-        vec![]
-    };
-    let replay = !pre_checks.is_empty() || !link_pre_checks.is_empty();
-    if replay {
-        sqlx::query("SAVEPOINT instant_pre_checks")
-            .execute(&mut *conn)
-            .await?;
-    }
-    let report = match tx::transact(conn, app_id, attrs, steps, &TxOptions::default()).await {
-        Ok(report) => report,
-        Err(e) if !replay => return Err(e),
-        Err(e) => {
-            sqlx::query("ROLLBACK TO SAVEPOINT instant_pre_checks")
-                .execute(&mut *conn)
-                .await?;
-            for (action, (eid, etype), old, new) in &pre_checks {
-                let program = rules.program(etype, action);
-                let mut rp = match global_rule_params {
-                    Value::Object(m) => m.clone(),
-                    _ => Map::new(),
-                };
-                if let Some(Value::Object(step_rp)) = step_rule_params.get(&(*eid, etype.clone())) {
-                    rp.extend(step_rp.clone());
-                }
-                let auth_val = match &pre_auth {
-                    Some(v) => v.clone(),
-                    None => build_auth_value(conn, app_id, attrs, auth, &[&program]).await?,
-                };
-                let mut env = EvalEnv::new(app_id, rules, &auth.request);
-                if *action == "update" {
-                    env = env.with_modified_fields(modified_fields_for(&pre_writes, attrs, *eid));
-                }
-                let ok = eval_program(
-                    &program,
-                    &Value::Object(old.clone()),
-                    new.as_ref(),
-                    &auth_val,
-                    &Value::Object(rp),
-                    &env,
-                )
-                .await?;
-                if !ok {
-                    return Err(object_denied(etype));
-                }
-            }
-            for spec in &link_pre_checks {
-                let key = (spec.eid, spec.etype.clone());
-                let Some(Some(old)) = old_maps.get(&key) else {
-                    continue;
-                };
-                let lkey = (spec.linked_eid, spec.linked_etype.clone());
-                let linked_old = old_maps.get(&lkey).cloned().flatten();
-                let new = Value::Object(apply_local_steps(old, &local_steps, &key));
-                let linked = Value::Object(linked_old.clone().unwrap_or_else(|| {
-                    base_entity_map(attrs, &spec.linked_etype, spec.linked_eid)
-                }));
-                // legacy merges the linked side's rule-params under the
-                // entity's own (:360, :372)
-                let mut rp = match global_rule_params {
-                    Value::Object(m) => m.clone(),
-                    _ => Map::new(),
-                };
-                for k in [&lkey, &key] {
-                    if let Some(Value::Object(step_rp)) = step_rule_params.get(k) {
-                        rp.extend(step_rp.clone());
-                    }
-                }
-                let actions = (spec.action == "link").then(|| {
-                    json!({
-                        "data": "update",
-                        "linkedData": if linked_old.is_some() { "update" } else { "create" },
-                    })
-                });
-                let auth_val = match &pre_auth {
-                    Some(v) => v.clone(),
-                    None => build_auth_value(conn, app_id, attrs, auth, &[&spec.program]).await?,
-                };
-                let env = EvalEnv::new(app_id, rules, &auth.request);
-                let ok = eval_program_full(
-                    &spec.program,
-                    &Value::Object(old.clone()),
-                    Some(&new),
-                    &auth_val,
-                    &Value::Object(rp),
-                    Some(&linked),
-                    actions.as_ref(),
-                    &env,
-                )
-                .await?;
-                if !ok {
-                    return Err(object_denied(&spec.etype));
-                }
-            }
-            return Err(e);
-        }
-    };
-    let writes: Vec<(Uuid, Uuid)> = write_refs
-        .into_iter()
-        .filter_map(|(eid, attr_id)| match eid {
-            EidRef::Id(id) => Some((id, attr_id)),
-            EidRef::Lookup(a, v) => report
-                .resolved_lookups
-                .get(&(a, v))
-                .map(|id| (*id, attr_id)),
-        })
-        .collect();
-
-    // ---- collect checks ----
-    let mut checks: Vec<Check> = vec![];
-    // legacy decides create vs update from the pre-tx entity
-    // (post-create-checks `create?`, pre-checks `when entity`): an entity
-    // the tx deletes and then writes again is updated, not created
-    let existed = |key: &(Uuid, String)| matches!(old_maps.get(key), Some(Some(_)));
-    // an add / merge step on an entity without pre-tx data is a create even
-    // when it writes no id triple, e.g. a link step alone
-    // (post-create-checks `create?` is `(nil? entity)`)
-    let mut created_order: Vec<(Uuid, String)> = report.created.clone();
-    for (key, s) in &local_steps {
-        if !matches!(s, LocalStep::Dissoc(_)) && !created_order.contains(key) {
-            created_order.push(key.clone());
-        }
-    }
-    // a lookup that matched nothing before the tx is a create, also when the
-    // write reused an entity a concurrent transaction committed meanwhile
-    for (la, lv, et) in &unpeeked_lookups {
-        if let Some(e) = report.resolved_lookups.get(&(*la, lv.clone())) {
-            let key = (*e, et.clone());
-            if !created_order.contains(&key) {
-                created_order.push(key);
-            }
-        }
-    }
-    let created: HashSet<(Uuid, String)> = created_order
-        .iter()
-        .filter(|k| !existed(k))
-        .cloned()
-        .collect();
-    for (e, et) in &created_order {
-        let key = (*e, et.clone());
-        if !created.contains(&key) {
-            continue;
-        }
-        if explicit_ref_touch.contains(&key) && !other_touch.contains(&key) {
-            // an entity brought into being by a link step alone runs the
-            // link rule (with actions.data == "create"), not the create rule
-            continue;
-        }
-        checks.push(Check::Create {
-            etype: et.clone(),
-            eid: *e,
-        });
-    }
-    for (e, et) in &report.deleted {
-        let old = old_maps.get(&(*e, et.clone())).cloned().flatten();
-        checks.push(Check::Delete {
-            etype: et.clone(),
-            eid: *e,
-            old: old.clone().unwrap_or_default(),
-            existed: old.is_some(),
-        });
-    }
-    // legacy's pre-checks run an update check for every add / merge step on
-    // an entity that existed before the tx, even when a later step of the
-    // tx deletes it (permissioned_transaction.clj pre-checks)
-    let written: HashSet<&(Uuid, String)> = local_steps
-        .iter()
-        .filter(|(_, s)| !matches!(s, LocalStep::Dissoc(_)))
-        .map(|(k, _)| k)
-        .collect();
-    // legacy's update pre-check: an add / merge step, or a ref retract
-    // without an unlink rule, on an entity that existed before the tx
-    // (permissioned_transaction.clj pre-checks); plain retracts and the
-    // entities a delete unlinks get none
-    let mut update_seen = HashSet::new();
-    for (e, et) in &report.touched {
-        let key = (*e, et.clone());
-        if !existed(&key)
-            || !(written.contains(&key) || ref_retracted.contains(&key))
-            || !update_seen.insert(key.clone())
-        {
-            continue;
-        }
-        if explicit_ref_touch.contains(&key) && !other_touch.contains(&key) {
-            continue; // link rule replaces the update fallback for this entity
-        }
-        let old = old_maps
-            .get(&key)
-            .cloned()
-            .flatten()
-            .unwrap_or_else(|| base_entity_map(attrs, et, *e));
-        checks.push(Check::Update {
-            etype: et.clone(),
-            eid: *e,
-            old,
-        });
-    }
-    for spec in link_specs {
-        let old = old_maps
-            .get(&(spec.eid, spec.etype.clone()))
-            .cloned()
-            .flatten();
-        let linked_old = old_maps
-            .get(&(spec.linked_eid, spec.linked_etype.clone()))
-            .cloned()
-            .flatten();
-        checks.push(Check::LinkRule {
-            action: spec.action,
-            etype: spec.etype,
-            eid: spec.eid,
-            old,
-            linked_etype: spec.linked_etype,
-            linked_eid: spec.linked_eid,
-            linked_old,
-            program: spec.program,
-        });
-    }
-    let mut linked_seen = HashSet::new();
-    for (e, et) in link_targets {
-        let key = (e, et.clone());
-        if created.contains(&key) || !linked_seen.insert(key.clone()) {
-            continue;
-        }
-        checks.push(Check::ViewLinked { etype: et, eid: e });
-    }
-
-    // merged rule params for an entity: step-level overrides global
-    let rule_params_for = |eid: Uuid, etype: &str| -> Value {
-        let mut rp = match global_rule_params {
-            Value::Object(m) => m.clone(),
-            _ => Map::new(),
-        };
-        if let Some(Value::Object(step_rp)) = report.rule_params.get(&(eid, etype.to_string())) {
-            for (k, v) in step_rp {
-                rp.insert(k.clone(), v.clone());
-            }
-        }
-        Value::Object(rp)
-    };
-    // the check-result bindings show legacy's `rule-params` as given: nil
-    // when neither the tx nor the entity's steps carried any
-    let rule_params_shown = |rp: &Value, eids: &[(Uuid, &str)]| -> Value {
-        let given = global_rule_params
-            .as_object()
-            .is_some_and(|m| !m.is_empty())
-            || eids
-                .iter()
-                .any(|(e, t)| report.rule_params.contains_key(&(*e, t.to_string())));
-        if given {
-            rp.clone()
-        } else {
-            Value::Null
-        }
-    };
-
-    // ---- evaluate ----
-    for check in checks {
-        let (action, etype, eid, data, new_data, attach_data_refs) = match &check {
-            Check::Create { etype, eid } => {
-                // legacy binds its approximated post-tx entity, the steps
-                // applied locally (update-entities-map), so a create the tx
-                // then deletes still sees what it wrote; an entity created
-                // through a lookup has no local steps and is read back
-                let key = (*eid, etype.clone());
-                let new = if local_steps.iter().any(|(k, _)| *k == key) {
-                    apply_local_steps(&base_entity_map(attrs, etype, *eid), &local_steps, &key)
-                } else {
-                    fetch_entity_map(conn, app_id, attrs, etype, *eid)
-                        .await?
-                        .unwrap_or_else(|| base_entity_map(attrs, etype, *eid))
-                };
-                (
-                    "create",
-                    etype.clone(),
-                    *eid,
-                    Value::Object(new),
-                    None,
-                    true,
-                )
-            }
-            Check::Update { etype, eid, old } => {
-                let new = apply_local_steps(old, &local_steps, &(*eid, etype.clone()));
-                (
-                    "update",
-                    etype.clone(),
-                    *eid,
-                    Value::Object(old.clone()),
-                    Some(Value::Object(new)),
-                    true,
-                )
-            }
-            Check::Delete {
-                etype,
-                eid,
-                old,
-                existed,
-            } => (
-                "delete",
-                etype.clone(),
-                *eid,
-                Value::Object(old.clone()),
-                None,
-                *existed,
-            ),
-            Check::ViewLinked { etype, eid } => {
-                let m = fetch_entity_map(conn, app_id, attrs, etype, *eid)
-                    .await?
-                    .unwrap_or_else(|| base_entity_map(attrs, etype, *eid));
-                ("view", etype.clone(), *eid, Value::Object(m), None, true)
-            }
-            Check::LinkRule {
-                action,
-                etype,
-                eid,
-                old,
-                linked_etype,
-                linked_eid,
-                linked_old,
-                program,
-            } => {
-                let created_here = old.is_none();
-                if created_here && *action == "unlink" {
-                    // nothing to unlink from an entity that did not exist
-                    continue;
-                }
-                let sources = program.all_sources();
-                let data_paths = extract_ref_paths(&sources, "data");
-                let linked_paths = extract_ref_paths(&sources, "linkedData");
-                let new = fetch_entity_map(conn, app_id, attrs, etype, *eid)
-                    .await?
-                    .unwrap_or_else(|| base_entity_map(attrs, etype, *eid));
-                // pre-checks (:344-374) bind the pre-tx entity as `data`;
-                // post-create checks (:528-560) bind the created entity
-                let mut data = match old {
-                    Some(o) => o.clone(),
-                    None => new.clone(),
-                };
-                attach_refs(
-                    conn,
-                    app_id,
-                    attrs,
-                    etype,
-                    *eid,
-                    &data_paths,
-                    &mut data,
-                    None,
-                )
-                .await?;
-                let mut linked = match linked_old {
-                    Some(l) => l.clone(),
-                    None => fetch_entity_map(conn, app_id, attrs, linked_etype, *linked_eid)
-                        .await?
-                        .unwrap_or_else(|| base_entity_map(attrs, linked_etype, *linked_eid)),
-                };
-                attach_refs(
-                    conn,
-                    app_id,
-                    attrs,
-                    linked_etype,
-                    *linked_eid,
-                    &linked_paths,
-                    &mut linked,
-                    None,
-                )
-                .await?;
-                let actions = (*action == "link").then(|| {
-                    json!({
-                        "data": if created_here { "create" } else { "update" },
-                        "linkedData": if linked_old.is_some() { "update" } else { "create" },
-                    })
-                });
-                let data = Value::Object(data);
-                let new_data = Value::Object(new);
-                let linked = Value::Object(linked);
-                // a link that created its entity is a post-create check
-                let auth_val = match (&pre_auth, created_here) {
-                    (Some(v), false) => v.clone(),
-                    _ => build_auth_value(conn, app_id, attrs, auth, &[program]).await?,
-                };
-                // legacy merges the linked side's rule-params under the
-                // entity's own (:360, :372)
-                let mut rp = match rule_params_for(*linked_eid, linked_etype) {
-                    Value::Object(m) => m,
-                    _ => Map::new(),
-                };
-                if let Value::Object(own) = rule_params_for(*eid, etype) {
-                    for (k, v) in own {
-                        rp.insert(k, v);
-                    }
-                }
-                let rp = Value::Object(rp);
-                let env = EvalEnv::new(app_id, rules, &auth.request);
-                let ok = eval_program_full(
-                    program,
-                    &data,
-                    Some(&new_data),
-                    &auth_val,
-                    &rp,
-                    Some(&linked),
-                    actions.as_ref(),
-                    &env,
-                )
-                .await?;
-                let mut bindings = json!({
-                    "data": binding_value(&data),
-                    "new-data": binding_value(&new_data),
-                    "linked-data": binding_value(&linked),
-                    "linked-etype": linked_etype,
-                    "rule-params": rule_params_shown(&rp, &[(*eid, etype.as_str()), (*linked_eid, linked_etype.as_str())]),
-                });
-                if let Some(a) = &actions {
-                    bindings["actions"] = a.clone();
-                }
-                check_results.push(json!({
-                    "scope": "object",
-                    "etype": etype,
-                    "action": action,
-                    "eid": eid,
-                    "bindings": bindings,
-                    "check-result": ok,
-                    "check-pass?": ok,
-                    "program": {
-                        "etype": etype,
-                        "action": action,
-                        "code": program.code(),
-                        "display-code": program.expr,
-                    },
-                }));
-                if !ok && fail_fast {
-                    return Err(object_denied(etype));
-                }
-                continue;
-            }
-        };
-        let program = rules.program(&etype, action);
-        // legacy passes modified-fields only to create / update checks
-        let modified_fields = if matches!(action, "create" | "update") {
-            Some(modified_fields_for(&writes, attrs, eid))
-        } else {
-            None
-        };
-        let rp = rule_params_for(eid, &etype);
-        let mut bindings = json!({
-            "data": binding_value(&data),
-            "rule-params": rule_params_shown(&rp, &[(eid, etype.as_str())]),
-        });
-        match action {
-            "create" => {
-                bindings["new-data"] = binding_value(&data);
-            }
-            "update" => {
-                bindings["new-data"] = new_data.as_ref().map(binding_value).unwrap_or(Value::Null);
-            }
-            _ => {}
-        }
-        if let Some(mf) = &modified_fields {
-            bindings["modified-fields"] = json!(mf);
-        }
-        if program.is_true() {
-            check_results.push(json!({
-                "scope": "object",
-                "etype": etype,
-                "action": action,
-                "eid": eid,
-                "bindings": bindings,
-                "check-result": true,
-                "check-pass?": true,
-                "program": {
-                    "etype": etype,
-                    "action": action,
-                    "code": program.code(),
-                    "display-code": program.expr,
-                },
-            }));
-            continue;
-        }
-        // data refs prefetch (update / delete snapshots already carry their
-        // pre-tx paths; create / view read the post-tx graph)
-        let mut data = data;
-        if attach_data_refs {
-            if let Value::Object(ref mut m) = data {
-                let sources = program.all_sources();
-                let paths = extract_ref_paths(&sources, "data");
-                attach_refs(conn, app_id, attrs, &etype, eid, &paths, m, None).await?;
-            }
-        }
-        let auth_val = match (&pre_auth, action) {
-            (Some(v), "update" | "delete") => v.clone(),
-            _ => build_auth_value(conn, app_id, attrs, auth, &[&program]).await?,
-        };
-        let env = EvalEnv::new(app_id, rules, &auth.request)
-            .with_modified_fields(modified_fields.unwrap_or_default());
-        let ok = eval_program(&program, &data, new_data.as_ref(), &auth_val, &rp, &env).await?;
-        check_results.push(json!({
-            "scope": "object",
-            "etype": etype,
-            "action": action,
-            "eid": eid,
-            "bindings": bindings,
-            "check-result": ok,
-            "check-pass?": ok,
-            "program": {
-                "etype": etype,
-                "action": action,
-                "code": program.code(),
-                "display-code": program.expr,
-            },
-        }));
-        if !ok && fail_fast {
-            return Err(object_denied(&etype));
-        }
-    }
-
-    // ---- attrs.allow.create for inline add-attr steps ----
-    // (permissioned_transaction.clj:519-527: `data` is the attr map itself;
-    // rule.clj:278-290 walks attrs.allow.create -> attrs.allow.$default ->
-    // $default.allow.create -> $default.allow.$default, else allow)
-    for attr_map in added_attrs {
-        let program = rules.program("attrs", "create");
-        let ok = if program.is_true() {
-            true
-        } else {
-            let auth_val = build_auth_value(conn, app_id, attrs, auth, &[&program]).await?;
-            let env = EvalEnv::new(app_id, rules, &auth.request);
-            eval_program(
-                &program,
-                &attr_map,
-                None,
-                &auth_val,
-                global_rule_params,
-                &env,
-            )
-            .await?
-        };
-        check_results.push(json!({
-            "scope": "attr",
-            "etype": "attrs",
-            "action": "create",
-            "bindings": {"data": attr_map},
-            "check-result": ok,
-            "check-pass?": ok,
-            "program": {
-                "etype": "attrs",
-                "action": "create",
-                "code": program.code(),
-                "display-code": program.expr,
-            },
-        }));
-        if !ok && fail_fast {
-            return Err(InstantError::permission_denied(
-                json!(["attrs", "attr"]),
-                "Permission denied: not perms-pass?",
-            ));
-        }
-    }
-
-    Ok((report, check_results))
 }
 
 #[cfg(test)]
