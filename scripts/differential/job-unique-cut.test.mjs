@@ -41,9 +41,9 @@ const legacyJob = (over = {}) => ({
 });
 const collision = { value: [1, 2], sample: [holder("e6"), holder("e17")] };
 const rustJob = (over = {}) => legacyJob({ error: "triple-not-unique-error", invalid_unique_value: [1, 2], invalid_triples_sample: collision.sample, ...over });
-const picked = (over, detail = LEGACY_BAD_CAST_DETAIL) => legacyBadCastUniqueJobs([legacyJob(over)], { j: detail }).length;
+const picked = (over, detail) => legacyBadCastUniqueJobs([legacyJob(over)], { j: detail }).length;
 
-assert.equal(picked({}), 1);
+assert.equal(picked({}, LEGACY_BAD_CAST_DETAIL), 1);
 for (const over of [
   { job_type: "index" },
   { job_type: "check-data-type" },
@@ -52,7 +52,7 @@ for (const over of [
   { error: "triple-not-unique-error" },
   { error: "invalid-attr-state-error" },
 ]) {
-  assert.equal(picked(over), 0, canon(over));
+  assert.equal(picked(over, LEGACY_BAD_CAST_DETAIL), 0, canon(over));
 }
 for (const detail of [undefined, null, "", LEGACY_DEADLOCK_DETAIL, "[instant-exception] SQL Exception: query-canceled", `x ${LEGACY_BAD_CAST_DETAIL}`]) {
   assert.equal(picked({}, detail), 0, `detail ${detail}`);
