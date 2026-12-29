@@ -919,10 +919,14 @@ rotation doesn't run it twice).
   (`pinSameInstantDates`): legacy sends no change for it. The fixed probe
   `probe-date-reencode` (and `-back`, which restores the encoding before the entity is deleted) keeps that shape under exception
   `same-instant-date-sync` (docs/PARITY.md) and fails the seed if it stops
-  hitting. Folded stores sort a date order by instant. Start-sync order validation uses the same per-problem
+  hitting. The fixed `probe-null-*` ops pin when an indexed attr without a
+  triple gets its `null` row back (with the next update that carries the
+  entity's `id`; not with a no-op, a change without the `id` or a merge) and
+  fail the seed if either server sends it with any other op (seed 106645,
+  scheduled run 52414865766). Folded stores sort a date order by instant. Start-sync order validation uses the same per-problem
   messages as regular queries (`order_attr_errors`). `node fuzz-sync.mjs <app> <app>
-  <token> [seed] [rounds]`; seeds 301, 302, 308, 104943 and 104969 at 60 rounds per PR
-  (`FUZZ_SYNC_SEEDS` / `FUZZ_SYNC_ROUNDS`), 10 seeds at 120 nightly through
+  <token> [seed] [rounds]`; seeds 301, 302, 308, 104943 and 104969 at 60 rounds and 106645 at 90 per PR
+  (`FUZZ_SYNC_SEEDS` / `FUZZ_SYNC_ROUNDS` / `FUZZ_SYNC_SEED_ROUNDS`), 13 seeds at 120 nightly through
   `run_seeded_layer` (`FUZZ_SYNC_JOBS` defaults to 1).
 - `fuzz-streams.mjs` — seeded **streams** over client, signed-in and admin
   writers under generated `$streams` create / view rules. Guest create only
@@ -1101,6 +1105,14 @@ rotation doesn't run it twice).
   the second run exactly (`legacyDeadlockVictims` / `rerunInPlaceOf` in
   lib.mjs, pinned by `job-deadlock.test.mjs`; counted as
   `legacyDeadlockVictims`; seed 106031 round 97, scheduled run 50916468102).
+  A background `unique` job over a duplicated array or object crashes on
+  legacy when it cuts the value at a comma (`[1, 2]` is read as `[1`): when
+  `error_detail` says `invalid-text-representation`, the layer reads the
+  collision and its holders from legacy's own rows and rust's job must name
+  exactly those (exception `unique-job-cut-value`, `uncutUniqueJob` in
+  lib.mjs, pinned by `job-unique-cut.test.mjs`; counted as
+  `legacyCutUniqueValues`; seed 106639 round 41, scheduled run 52374483986).
+  `fixed/dup-cut` runs it over three values legacy cuts and three it doesn't.
   Any other `unexpected-error` fails, with legacy's recorded reason in the
   log. A fixed prefix
   per seed covers a realistic first push (pulled system namespaces plus user
@@ -1143,9 +1155,9 @@ rotation doesn't run it twice).
   only planned in random rounds. A seed fails unless it saw an errored job,
   a completed job, a refused plan and an in-order step comparison.
   `node fuzz-schema-push.mjs <app> <app> <token> [seed] [rounds]`; seeds
-  601-603 and 607 at 30 rounds plus 610, 105832 and 106031 at 100 per PR
+  601-603 and 607 at 30 rounds plus 610, 105832, 106031 and 106639 at 100 per PR
   (`FUZZ_SCHEMAPUSH_SEEDS` / `FUZZ_SCHEMAPUSH_ROUNDS` /
-  `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 14 seeds at 100 nightly, three at a time
+  `FUZZ_SCHEMAPUSH_SEED_ROUNDS`), 15 seeds at 100 nightly, three at a time
   (`FUZZ_SCHEMAPUSH_JOBS`); a seed is seconds of work.
 - `fuzz-dash.mjs` — seeded **dashboard / platform route** sequences: the
   routes the self-hosted dashboard and instant-cli call, driven by five

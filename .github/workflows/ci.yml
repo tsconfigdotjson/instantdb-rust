@@ -660,9 +660,15 @@ jobs:
           # arriving in different orders. 104943 and 104969 (fresh nightly)
           # caught the harness waiting for a frame of a tx whose grouped
           # steps wrote nothing, and legacy dropping a same-instant date
-          # re-encoding; both diverged within the first 30 ops.
-          FUZZ_SYNC_SEEDS: "301 302 308 104943 104969"
+          # re-encoding; both diverged within the first 30 ops. 106645
+          # (scheduled run 52414865766) updated an entity whose indexed attrs
+          # had been retracted: legacy puts their null triples back with the
+          # `id` row, rust did only for new entities. Its last mismatch was in
+          # round 83, so it runs 90 on PRs; the fixed probe-null-* ops cover
+          # the shape on every seed.
+          FUZZ_SYNC_SEEDS: "301 302 308 104943 104969 106645"
           FUZZ_SYNC_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '120' || '60' }}
+          FUZZ_SYNC_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '106645:90' || '' }}
           # streams: three cheap seeds ride the replay leg at PR depth, run
           # together (each ~28s alone on run 46376769940, so the leg spends
           # less wall time on them than the two serial seeds did); the
@@ -710,11 +716,14 @@ jobs:
           # way; fixed/dup-order covers its shape on every seed. 106031
           # (scheduled run 50916468102, legacy's remove-index job lost a
           # deadlock at round 97) runs at 100 rounds too;
-          # fixed/legacy-deadlock forces that loss on every seed.
-          FUZZ_SCHEMAPUSH_SEEDS: "601 602 603 607 610 105832 106031"
+          # fixed/legacy-deadlock forces that loss on every seed. 106639
+          # (scheduled run 52374483986, legacy's unique job crashed recording
+          # the duplicate [1,2] at round 41) runs at 100 rounds as well;
+          # fixed/dup-cut covers its shape on every seed.
+          FUZZ_SCHEMAPUSH_SEEDS: "601 602 603 607 610 105832 106031 106639"
           FUZZ_SCHEMAPUSH_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '100' || '30' }}
           # (PR depth only; `cond && '' || x` would yield x, '' being falsy)
-          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:100 105832:100 106031:100' || '' }}
+          FUZZ_SCHEMAPUSH_SEED_ROUNDS: ${{ (github.event_name != 'schedule' && !inputs.nightly) && '610:100 105832:100 106031:100 106639:100' || '' }}
           FUZZ_SCHEMAPUSH_JOBS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '3' || '1' }}
           # dashboard / platform route fuzz (fuzz-dash.mjs): three seeds per
           # PR, twelve nightly at a longer script, three at a time on the
