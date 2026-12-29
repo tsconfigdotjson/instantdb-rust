@@ -153,6 +153,11 @@ console.log("wait-frames: no-op sync targets passed");
     tx([["add-triple", "e", "rank", 1], ["retract-triple", "e", "rank", 1]]),
     tx([["delete-entity", "e", "docs"]]),
     tx([["delete-entity", "e", "docs"]]),
+    // a merge whose patch replaces the value (fuzz-sync probe-null-merge),
+    // next to a repeated id
+    tx([["add-triple", "m", "id", "m"], ["add-triple", "m", "title", "a"]]),
+    tx([["add-triple", "m", "id", "m"], ["deep-merge-triple", "m", "title", "b"]]),
+    tx([["add-triple", "m", "title", "b"]]),
   ];
   annotateSyncChanges(plan, ["tags"]);
   assert.deepEqual(plan[0].changedAttrs.sort(), ["id", "owner"]);
@@ -164,6 +169,8 @@ console.log("wait-frames: no-op sync targets passed");
   assert.deepEqual(plan[6].changedAttrs, ["rank"]);
   assert.deepEqual(plan[7].changedAttrs.sort(), ["id", "owner", "title"]);
   assert.deepEqual(plan[8].changedAttrs, []);
+  assert.deepEqual(plan[10].changedAttrs, ["title"]);
+  assert.deepEqual(plan[11].changedAttrs, []);
   console.log("wait-frames: grouped tx-step semantics passed");
 }
 

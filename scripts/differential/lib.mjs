@@ -120,10 +120,12 @@ export function syncTargets(committed, subs, etypes = null) {
 // one): a write of the value already held is no row. So
 // `[retract owner o] [add owner o]` deletes the link (the add runs first and
 // is a no-op), and `[add owner a] [add owner b]` holding b writes nothing.
+// A deep-merge is modelled only where its patch replaces the value outright
+// (either side is no object).
 export function applyTxSteps(store, steps, many) {
   const groups = new Map();
   for (const step of steps) {
-    if (!["add-triple", "retract-triple", "delete-entity"].includes(step[0])) continue;
+    if (!["add-triple", "deep-merge-triple", "retract-triple", "delete-entity"].includes(step[0])) continue;
     if (!groups.has(step[0])) groups.set(step[0], []);
     groups.get(step[0]).push(step);
   }
@@ -145,6 +147,14 @@ export function applyTxSteps(store, steps, many) {
     } else if (kind === "retract-triple") {
       for (const [, e, a, v] of group) {
         if (store.get(`${e}|${a}`)?.delete(canon(v))) changed.add(a);
+      }
+    } else if (kind === "deep-merge-triple") {
+      const isMap = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+      for (const [, e, a, v] of group) {
+        const cur = store.get(`${e}|${a}`) ?? new Map();
+        if (isMap(v) && [...cur.values()].some(isMap)) throw new Error("applyTxSteps: a merge of two objects is not modelled");
+        if (!(cur.size === 1 && cur.has(canon(v)))) changed.add(a);
+        store.set(`${e}|${a}`, new Map([[canon(v), v]]));
       }
     } else {
       for (const [, e] of group) {
@@ -1140,6 +1150,74 @@ export function rerunInPlaceOf(victim, rerun) {
     }
   }
   return { ...rerun, id: victim.id, group_id: victim.group_id };
+}
+
+// Exception `unique-job-cut-value` (docs/PARITY.md). Legacy reads the value a
+// `unique` job collided on out of Postgres' violation detail,
+// `Key (app_id, attr_id, json_null_to_null(value))=(…, …, [1, 2]) already
+// exists.`, with parse-unique-detail-column! (util/exception.clj:143-187),
+// which ends a value at the first comma outside quotes and parentheses and
+// knows no brackets: `[1, 2]` is read as `[1`. A transact only shows that text
+// in its error message; the job casts it to jsonb to record it
+// (mark-error-from-ex-info!, indexing_jobs.clj:428-441), Postgres refuses the
+// cast, and handle-process's catch-all errors the job with `unexpected-error`
+// instead of `triple-not-unique-error`, naming no value (indexing_jobs.clj:
+// 1280-1302). This is that parser on one value of the detail.
+export function legacyDetailValue(text) {
+  const s = `${text}) already exists.`;
+  let out = "";
+  let parens = 0;
+  let quoted = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "," && !quoted) return out;
+    if (c === ")" && parens === 0) return out;
+    if (c === ")") parens--;
+    if (c === "(") parens++;
+    if (c === '"' && s[i - 1] !== "\\") quoted = !quoted;
+    out += c;
+  }
+  return out;
+}
+
+// Whether legacy cuts this duplicated value: an array or object whose text
+// the parser above ends early. One element or one key has no such comma, and
+// legacy names those values. Scalars are never excused: a string's commas are
+// inside its quotes.
+export function legacyCutsUniqueValue(value) {
+  if (value === null || typeof value !== "object") return false;
+  const text = JSON.stringify(value);
+  const read = legacyDetailValue(text);
+  return read !== text && read.length < text.length;
+}
+
+export const LEGACY_BAD_CAST_DETAIL = "[instant-exception] SQL Exception: invalid-text-representation";
+
+// The legacy jobs of one settled group (client format) that failed on that
+// cast. details: job id -> error_detail, read from legacy's own database. The
+// failed cast alone does not say which value it was, so uncutUniqueJob
+// decides whether the job is excused.
+export function legacyBadCastUniqueJobs(jobs, details) {
+  return jobs.filter(
+    (j) =>
+      j.job_status === "errored" &&
+      j.error === "unexpected-error" &&
+      j.job_stage === "update-triples" &&
+      j.job_type === "unique" &&
+      details[j.id] === LEGACY_BAD_CAST_DETAIL,
+  );
+}
+
+// The job to compare in such a job's place: what legacy would have reported
+// had it read the whole value. `collision` is `{value, sample}` read from
+// legacy's own rows: the first value its ordered batch collides on, and that
+// value's holders. rust must then report exactly that value and sample, and
+// everything else is legacy's own answer. Returns the job unchanged, so it
+// still differs from rust's, unless the value is one legacy cuts and really
+// is duplicated.
+export function uncutUniqueJob(job, collision) {
+  if (!collision || !legacyCutsUniqueValue(collision.value) || !(collision.sample?.length > 1)) return job;
+  return { ...job, error: "triple-not-unique-error", invalid_unique_value: collision.value, invalid_triples_sample: collision.sample };
 }
 
 // An attr's first inferred type reaches a session only through a refresh

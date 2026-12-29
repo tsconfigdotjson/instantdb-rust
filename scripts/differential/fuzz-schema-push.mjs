@@ -58,7 +58,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyBadCastUniqueJobs, legacyCutsUniqueValue, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf, uncutUniqueJob } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -298,7 +298,7 @@ function txView(name, res) {
 // comparison
 
 const allowlist = loadAllowlist(path.join(here, "allowed-divergences.json"), { prefixes: DIVERGENCE_PREFIXES.schemapush });
-const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0, legacyAttrCacheLag: 0, legacyDeadlockVictims: 0 };
+const stats = { compared: 0, allowed: 0, exactOrder: 0, unorderedPlans: 0, plans: 0, planErrors: 0, applies: 0, applyErrors: 0, jobGroups: 0, jobsErrored: 0, jobsCompleted: 0, writes: 0, writeErrors: 0, cliSteps: 0, legacyAttrCacheLag: 0, legacyDeadlockVictims: 0, legacyCutUniqueValues: 0 };
 class Divergence extends Error {}
 
 function compare(label, views, raw) {
@@ -736,11 +736,13 @@ async function settleJobs(name, groupId) {
 // legacy to run that same job again (the route the dashboard starts jobs
 // with), now that the group has settled and nothing competes for the rows, and
 // compare the second run's outcome, exactly. It also finishes the attr, so the
-// later rounds compare the same schema on both. Any other `unexpected-error`
-// is left as it is, with legacy's recorded reason in the log.
+// later rounds compare the same schema on both. A `unique` job that failed to
+// record its duplicate goes through uncutUniqueJobs. Any other
+// `unexpected-error` is left as it is, with legacy's recorded reason in the
+// log.
 async function rerunLegacyDeadlockVictims(label, jobs) {
   const errored = jobs.filter((j) => j.job_status === "errored" && j.error === "unexpected-error");
-  if (!errored.length) return { jobs, victims: [] };
+  if (!errored.length) return { jobs, victims: [], cut: [] };
   // to_json keeps a multi-line message on one row; '' for a null detail
   const rows = psqlRows(DBS.legacy, `SELECT id, to_json(error_detail) FROM indexing_jobs WHERE id IN (${errored.map((j) => `${sqlStr(j.id)}::uuid`).join(", ")})`);
   const details = Object.fromEntries(rows.map(([id, d]) => [id, d ? JSON.parse(d) : null]));
@@ -765,7 +767,49 @@ async function rerunLegacyDeadlockVictims(label, jobs) {
     stats.legacyDeadlockVictims++;
     console.log(`${label}: legacy's ${v.attr_name} ${v.job_type} lost a deadlock; its second run ${job.job_status}`);
   }
-  return { jobs: jobs.map((j) => second.get(j.id) ?? j), victims };
+  const cut = uncutUniqueJobs(label, legacyBadCastUniqueJobs(jobs, details));
+  return { jobs: jobs.map((j) => second.get(j.id) ?? cut.get(j.id) ?? j), victims, cut: [...cut.values()] };
+}
+
+// Exception `unique-job-cut-value` (docs/PARITY.md, seed 106639 round 41, run
+// 52374483986): legacy's `unique` job crashes while recording a duplicated
+// array / object, because it cut the value at a comma (lib.mjs
+// legacyDetailValue). Its batch did collide, on the first row in (created_at,
+// entity_id, value_md5) order whose value an earlier one holds
+// (indexing_jobs.clj unique--update-triples; probe fixed/dup-order pins that
+// order), so read that value and its holders from legacy's own rows and
+// compare rust's report with them. A value legacy doesn't cut leaves the job
+// as it is, and it fails. Returns job id -> the job to compare.
+function uncutUniqueJobs(label, jobs) {
+  const out = new Map();
+  for (const j of jobs) {
+    const rows = `FROM triples WHERE app_id = ${sqlStr(j.app_id)}::uuid AND attr_id = ${sqlStr(j.attr_id)}::uuid`;
+    const [found] = psqlRows(
+      DBS.legacy,
+      `WITH held AS (
+         SELECT value, created_at, entity_id, value_md5,
+                row_number() OVER (PARTITION BY value ORDER BY created_at, entity_id, value_md5) AS holder
+           ${rows} AND value <> 'null'::jsonb),
+       hit AS (SELECT value FROM held WHERE holder = 2 ORDER BY created_at, entity_id, value_md5 LIMIT 1)
+       SELECT jsonb_build_object(
+         'value', hit.value,
+         'sample', (SELECT jsonb_agg(t) FROM (SELECT entity_id, value, jsonb_typeof(value) AS json_type ${rows} AND value = hit.value) t))
+       FROM hit`,
+    );
+    const collision = found ? JSON.parse(found[0]) : null;
+    // the client format samples ten holders in no order; which ten is not
+    // decided by the data
+    if (collision && collision.sample.length > 10) throw new Error(`${label}: ${j.attr_name} has more holders than a job samples`);
+    const whole = uncutUniqueJob(j, collision);
+    if (whole === j) {
+      console.log(`${label}: legacy's ${j.attr_name} unique failed a cast, but not on a value it cuts: ${JSON.stringify(collision?.value)}`);
+      continue;
+    }
+    out.set(j.id, whole);
+    stats.legacyCutUniqueValues++;
+    console.log(`[EXCEPTION unique-job-cut-value] ${label}: legacy's ${j.attr_name} unique job crashed recording its duplicate ${JSON.stringify(collision.value)}; rust must name it`);
+  }
+  return out;
 }
 
 // Values that more than one entity holds for an attr, as canonical JSON, read
@@ -881,9 +925,10 @@ async function push(label, route, op, body) {
       const settled = { legacy: await settleJobs("legacy", gl), rust: await settleJobs("rust", gr) };
       stats.jobGroups++;
       if (settled.legacy.status === 200) {
-        const { jobs, victims } = await rerunLegacyDeadlockVictims(label, settled.legacy.body.jobs ?? []);
+        const { jobs, victims, cut } = await rerunLegacyDeadlockVictims(label, settled.legacy.body.jobs ?? []);
         settled.legacy.body.jobs = jobs;
         res.legacyDeadlockVictims = victims;
+        res.legacyCutUniqueJobs = cut;
       }
       for (const j of settled.legacy.body?.jobs ?? []) {
         if (j.job_status === "errored") stats.jobsErrored++;
@@ -1234,6 +1279,40 @@ async function uniqueJobOrderProbe() {
   await pullBoth("fixed/dup-order/pull-after");
 }
 
+// The background `unique` job over one duplicated value of each JSON shape
+// (seed 106639 round 41, scheduled run 52374483986: `[1,2]`). Legacy crashes
+// on the values it cuts at a comma, exception `unique-job-cut-value`; the
+// probe requires it to crash on exactly those and rust to name every value.
+// The uncut ones (one element, one key, a comma inside a string) are compared
+// as they are.
+async function uniqueJobCutProbe() {
+  const values = { arr: [1, 2], obj: { a: 1, b: 2 }, nested: [[1, 2]], one: [1], key: { a: 1 }, str: "a, b" };
+  const defs = (unique) => ({
+    entities: { dupCut: { attrs: Object.fromEntries(Object.keys(values).map((l) => [l, attrDef("json", { unique, required: false })])), links: {} } },
+    links: {},
+    rooms: {},
+  });
+  await push("fixed/dup-cut/add", "dash", "apply", { schema: defs(false), check_types: true, supports_background_updates: false });
+  const ids = [mk(), mk()].sort();
+  for (const [i, id] of ids.entries()) {
+    for (const [l, v] of Object.entries(values)) await writeData(`fixed/dup-cut/data-${i}-${l}`, [["update", "dupCut", id, { [l]: v }]]);
+  }
+  await pullBoth("fixed/dup-cut/pull");
+  const { jobs, legacyCutUniqueJobs } = await push("fixed/dup-cut/unique", "dash", "apply", { schema: defs(true), ...PLATFORM_OPTS });
+  const crashed = (legacyCutUniqueJobs ?? []).map((j) => j.attr_name).sort();
+  const cut = Object.keys(values).filter((l) => legacyCutsUniqueValue(values[l])).map((l) => `dupCut.${l}`).sort();
+  if (canon(crashed) !== canon(cut) || cut.length !== 3) {
+    throw new Error(`fixed/dup-cut: legacy crashed recording ${canon(crashed)}, expected ${canon(cut)}; revisit unique-job-cut-value in docs/PARITY.md`);
+  }
+  for (const [l, value] of Object.entries(values)) {
+    const j = (jobs?.rust ?? []).find((x) => x.attr_name === `dupCut.${l}` && x.job_type === "unique");
+    const got = canon({ error: j?.error, value: j?.invalid_unique_value, holders: (j?.invalid_triples_sample ?? []).map((t) => t.entity_id).sort() });
+    const want = canon({ error: "triple-not-unique-error", value, holders: ids });
+    if (got !== want) throw new Error(`fixed/dup-cut: rust's unique job on ${l} reported ${got}, expected ${want}`);
+  }
+  await pullBoth("fixed/dup-cut/pull-after");
+}
+
 // Indexing jobs of different serial keys on one attr run at the same time on
 // both servers, and their triple batches lock rows in different orders
 // (remove-data-type by created_at, remove-index / remove-unique in scan
@@ -1406,6 +1485,7 @@ async function fixedSuffix() {
   await renameCollisionProbe();
   await uniqueLinkProbe();
   await uniqueJobOrderProbe();
+  await uniqueJobCutProbe();
   await deadlockProbe("rust");
   await deadlockProbe("legacy");
   const pulled = await pullBoth("fixed/pull-final");

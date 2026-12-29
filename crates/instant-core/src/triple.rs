@@ -789,16 +789,18 @@ pub async fn insert_triples(
     })
 }
 
-/// Back-fill `'null'::jsonb` rows for indexed blob attrs of newly created
-/// entities (so `ave` scans see nulls). Legacy: indexed-null-triples.
+/// Back-fill `'null'::jsonb` rows for the indexed blob attrs each entity has
+/// no triple for (so `ave` scans see nulls). `id_rows` are the distinct
+/// `(entity, etype)` whose `id` triple the add-triple batch wrote: new
+/// entities and existing ones it changed. Legacy: indexed-null-triples.
 pub async fn backfill_indexed_nulls(
     conn: &mut PgConnection,
     app_id: Uuid,
     attrs: &AttrMap,
-    new_entities: &[(Uuid, String)],
+    id_rows: &[(Uuid, String)],
 ) -> Result<()> {
-    let mut cols = InsertCols::with_capacity(new_entities.len());
-    for (eid, etype) in new_entities {
+    let mut cols = InsertCols::with_capacity(id_rows.len());
+    for (eid, etype) in id_rows {
         for attr in attrs.attrs_of_etype(etype) {
             // legacy indexed-null-triples joins attrs on the user's app id, so
             // system-catalog attrs ($users.email) are never null-backfilled
@@ -836,7 +838,7 @@ pub async fn backfill_indexed_nulls(
           SELECT 1 FROM triples x
            WHERE x.app_id = $1 AND x.entity_id = t.e AND x.attr_id = t.a)
         ORDER BY e, a
-        ON CONFLICT (app_id, entity_id, attr_id) WHERE ea DO NOTHING
+        ON CONFLICT DO NOTHING
         "#,
     )
     .bind(app_id)

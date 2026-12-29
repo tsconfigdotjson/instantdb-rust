@@ -1191,3 +1191,131 @@ async fn cardinality_many_writes_record_inferred_types() {
         Some(instant_core::attr::INFERRED_NUMBER)
     );
 }
+
+/// syncfuzz seed 106645 (scheduled run 52414865766): legacy's indexed-null
+/// insert follows the `id` row the statement writes (triple.clj
+/// indexed-null-triples joins `ea-inserts` on the `id` ident), and an
+/// existing entity's `id` row is written whenever the batch changed something
+/// else of it (ea-id-inserts). So an indexed attr whose triple was retracted
+/// gets a `null` row with the entity's next real update that carries its
+/// `id`, as every SDK update does, and not before.
+#[tokio::test]
+async fn an_update_puts_back_the_nulls_of_retracted_indexed_attrs() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let (id_attr, rank, due, title) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let blob = |id: Uuid, label: &str, unique: bool, index: bool| {
+        json!(["add-attr", {
+            "id": id, "forward-identity": [Uuid::new_v4(), "nul", label],
+            "value-type": "blob", "cardinality": "one", "unique?": unique, "index?": index
+        }])
+    };
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(id_attr, "id", true, true),
+            blob(rank, "rank", false, true),
+            blob(due, "due", false, true),
+            blob(title, "title", false, false),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let e = Uuid::new_v4();
+    // each step: the transaction, then the entity's triples without its `id`
+    let steps = [
+        (
+            "create",
+            json!([
+                ["add-triple", e, id_attr, e],
+                ["add-triple", e, rank, 1],
+                ["add-triple", e, title, "a"]
+            ]),
+            vec![
+                ("nul.due", json!(null)),
+                ("nul.rank", json!(1)),
+                ("nul.title", json!("a")),
+            ],
+        ),
+        (
+            "retract",
+            json!([
+                ["retract-triple", e, rank, 1],
+                ["retract-triple", e, due, null]
+            ]),
+            vec![("nul.title", json!("a"))],
+        ),
+        (
+            "only the id: nothing changed, so no id row is written",
+            json!([["add-triple", e, id_attr, e]]),
+            vec![("nul.title", json!("a"))],
+        ),
+        (
+            "a rewrite of the value it holds",
+            json!([["add-triple", e, id_attr, e], ["add-triple", e, title, "a"]]),
+            vec![("nul.title", json!("a"))],
+        ),
+        (
+            "a change without the id",
+            json!([["add-triple", e, title, "b"]]),
+            vec![("nul.title", json!("b"))],
+        ),
+        (
+            "a merge: the add-triple group holds only the id",
+            json!([
+                ["add-triple", e, id_attr, e],
+                ["deep-merge-triple", e, title, {"k": 1}]
+            ]),
+            vec![("nul.title", json!({"k": 1}))],
+        ),
+        (
+            "an update: the attr it writes gets its value, the other its null",
+            json!([["add-triple", e, id_attr, e], ["add-triple", e, rank, 2]]),
+            vec![
+                ("nul.due", json!(null)),
+                ("nul.rank", json!(2)),
+                ("nul.title", json!({"k": 1})),
+            ],
+        ),
+    ];
+    for (what, tx, want) in steps {
+        transact_json(&pool, app, tx).await.unwrap();
+        let mut got: Vec<(String, Value)> = entity_triples(&pool, app, e)
+            .await
+            .into_iter()
+            .filter(|(l, _)| l != "nul.id")
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let want: Vec<(String, Value)> =
+            want.into_iter().map(|(l, v)| (l.to_string(), v)).collect();
+        assert_eq!(got, want, "{what}");
+    }
+
+    // legacy's deep-merge-multi! has no indexed-null insert, even when the
+    // merge itself writes the entity's `id`
+    let merged = Uuid::new_v4();
+    transact_json(
+        &pool,
+        app,
+        json!([
+            ["deep-merge-triple", merged, id_attr, merged],
+            ["deep-merge-triple", merged, title, "m"]
+        ]),
+    )
+    .await
+    .unwrap();
+    let mut labels: Vec<String> = entity_triples(&pool, app, merged)
+        .await
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    labels.sort();
+    assert_eq!(labels, ["nul.id", "nul.title"]);
+}

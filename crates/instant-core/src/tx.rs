@@ -776,19 +776,12 @@ pub async fn transact(
         rule_params: HashMap::new(),
         resolved_lookups: HashMap::new(),
     };
-    // eid -> etype for entities created in this tx (for null backfill)
+    // eid -> etype for entities created in this tx
     let mut created_etypes: HashMap<Uuid, String> = HashMap::new();
     // what legacy feeds validate-required! (transaction.clj:608-616): the
     // rows each op's statement returned. An add-triple that wrote nothing (a
     // ref row that already exists) checks nothing.
     let mut required_touched: Vec<(Uuid, String)> = vec![];
-    // entities whose indexed nulls are already written
-    let mut backfilled: HashSet<Uuid> = HashSet::new();
-    // entities this tx wrote an `id` triple for: legacy's indexed-null CTE
-    // only backfills those (triple.clj indexed-null-triples joins the
-    // statement's inserts on the `id` ident), so an entity a lookup on
-    // another unique attr creates gets no null rows
-    let mut id_inserted: HashSet<Uuid> = HashSet::new();
 
     for (op, group) in groups {
         match op {
@@ -950,6 +943,7 @@ pub async fn transact(
                     check_ref_value(attrs, &attr_id, &value)?;
                     items.push((eid, attr_id, value, mode));
                 }
+                let created_before = resolver.created.clone();
                 let (resolved, id_lookup_refusal) = resolve_add_batch(
                     &mut *conn,
                     app_id,
@@ -968,6 +962,10 @@ pub async fn transact(
                         required_touched.push((*eid, a.etype.clone()));
                     }
                 }
+                // the `id` rows legacy's statement writes: a new entity's, and
+                // an existing entity's when the batch changed something else
+                // of it (triple.clj ea-id-inserts)
+                let mut id_rows: Vec<(Uuid, String)> = vec![];
                 for t in &resolved {
                     report.touched.push((t.entity_id, t.attr.etype.clone()));
                     if t.attr.label == "id"
@@ -975,10 +973,20 @@ pub async fn transact(
                             || outcome.changed.contains(&t.entity_id))
                     {
                         report.id_written.push((t.entity_id, t.attr.etype.clone()));
+                        id_rows.push((t.entity_id, t.attr.etype.clone()));
                     }
                 }
+                // a lookup on the `id` attr inserts the id triple itself
+                for ((a, _), e) in &resolver.resolved {
+                    if resolver.created.contains(e) && !created_before.contains(e) {
+                        if let Some(a) = attrs.get(a).filter(|a| a.label == "id") {
+                            id_rows.push((*e, a.etype.clone()));
+                        }
+                    }
+                }
+                id_rows.sort_unstable();
+                id_rows.dedup();
                 for eid in outcome.created {
-                    id_inserted.insert(eid);
                     if let Some(t) = resolved.iter().find(|t| t.entity_id == eid) {
                         created_etypes.insert(eid, t.attr.etype.clone());
                     }
@@ -993,6 +1001,16 @@ pub async fn transact(
                     report.attrs_changed = true;
                     report.changed_attrs.extend(changed);
                 }
+                // legacy writes the indexed nulls in the statement that
+                // writes the `id` row (insert-multi! indexed-null-inserts):
+                // after this group, so a delete-entity later in the tx
+                // removes them too, and for every `id` row written, not only
+                // a new entity's. An attr whose triple was retracted gets its
+                // null back with the entity's next real update (syncfuzz seed
+                // 106645). No `id` row, no nulls: not for an entity a lookup
+                // on another unique attr creates, nor for a deep-merge
+                // (deep-merge-multi! has no such insert)
+                backfill_indexed_nulls(&mut *conn, app_id, attrs, &id_rows).await?;
             }
             "deep-merge-triple" => {
                 let mut merges: Vec<(Uuid, Attr, Vec<Value>)> = vec![];
@@ -1047,7 +1065,6 @@ pub async fn transact(
                     }
                 }
                 for eid in newly {
-                    id_inserted.insert(eid);
                     if let Some((_, attr, _)) = merges.iter().find(|(e, _, _)| *e == eid) {
                         created_etypes.insert(eid, attr.etype.clone());
                     }
@@ -1151,22 +1168,6 @@ pub async fn transact(
             }
             _ => unreachable!(),
         }
-        // legacy writes a new entity's indexed nulls in the same statement
-        // that creates it (triple.clj insert-multi! / deep-merge-multi!
-        // indexed-null-inserts), so a later delete-entity step in the tx
-        // removes them along with the rest of the entity
-        // a lookup on the `id` attr inserts the id triple itself
-        for ((a, _), e) in &resolver.resolved {
-            if resolver.created.contains(e) && attrs.get(a).is_some_and(|a| a.label == "id") {
-                id_inserted.insert(*e);
-            }
-        }
-        let fresh: Vec<(Uuid, String)> = created_etypes
-            .iter()
-            .filter(|(e, _)| id_inserted.contains(*e) && backfilled.insert(**e))
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
-        backfill_indexed_nulls(&mut *conn, app_id, attrs, &fresh).await?;
     }
 
     report.created = created_etypes.into_iter().collect();

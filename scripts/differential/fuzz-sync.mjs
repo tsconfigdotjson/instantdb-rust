@@ -586,6 +586,8 @@ function buildPlan() {
     from: "2024-01-01T00:00:00Z",
     to: 1704067200000,
   };
+  const userId = mk();
+  const nullProbe = indexedNullProbe(attrs, mk(), mk());
   script.splice(
     probeAt,
     0,
@@ -628,6 +630,7 @@ function buildPlan() {
     },
     { kind: "tx", session: "M", name: "probe-date-delete", etypes: [DOCS], sync: true, steps: [["delete-entity", probeDoc, DOCS]] },
     { kind: "checkpoint", name: "after-probe-date" },
+    ...nullProbe.script,
   );
   pinSameInstantDates(script, [attrs.due, attrs.noteDue], [attrs.tags]);
   annotateSyncChanges(script, [attrs.tags]);
@@ -638,8 +641,53 @@ function buildPlan() {
     labelByAttr,
     byLabel,
     probe,
-    user: { id: mk(), email: `sync-fuzz-${seed}@fuzz.example` },
+    nullProbe,
+    user: { id: userId, email: `sync-fuzz-${seed}@fuzz.example` },
   };
+}
+
+// Fixed probe, compared strictly (seed 106645, scheduled run 52414865766):
+// when an indexed attr without a triple gets its `null` row. Legacy inserts it
+// in the add-triple statement, for every entity whose `id` row that statement
+// writes (triple.clj insert-multi! indexed-null-triples): a new entity, and an
+// existing one the statement changes. So a retracted rank stays absent through
+// a tx that only repeats the id, a change that doesn't carry the id, and a
+// merge (its add-triple group is only the id, and deep-merge-multi! inserts no
+// nulls), and comes back as null with the next update. An entity made by
+// merges alone has no nulls at all.
+function indexedNullProbe(attrs, doc, merged) {
+  const op = (name, steps) => ({ kind: "tx", session: "M", name, etypes: [DOCS], sync: true, steps });
+  const id = (e) => ["add-triple", e, attrs.docsId, e];
+  return {
+    doc,
+    merged,
+    rank: attrs.rank,
+    fillOp: "probe-null-update",
+    script: [
+      op("probe-null-create", [id(doc), ["add-triple", doc, attrs.title, "null-1"], ["add-triple", doc, attrs.rank, 5]]),
+      op("probe-null-retract", [["retract-triple", doc, attrs.rank, 5]]),
+      op("probe-null-id-only", [id(doc)]),
+      op("probe-null-without-id", [["add-triple", doc, attrs.title, "null-2"]]),
+      op("probe-null-merge", [id(doc), ["deep-merge-triple", doc, attrs.title, "null-3"]]),
+      op("probe-null-update", [id(doc), ["add-triple", doc, attrs.title, "null-4"]]),
+      op("probe-null-merged-create", [["deep-merge-triple", merged, attrs.docsId, merged], ["deep-merge-triple", merged, attrs.title, "null-5"]]),
+      { kind: "checkpoint", name: "after-probe-null" },
+      op("probe-null-delete", [["delete-entity", doc, DOCS], ["delete-entity", merged, DOCS]]),
+      { kind: "checkpoint", name: "after-probe-null-delete" },
+    ],
+  };
+}
+
+// The ops whose sync frames add a null the probe is about: the first entity's
+// rank, or anything on the entity made by merges.
+function probeNullOps(outcomes, { doc, merged, rank }) {
+  const added = (o) =>
+    Object.values(o.frames ?? {})
+      .flat()
+      .flatMap((f) => (f.op === "sync-update-triples" ? f.txes : []))
+      .flatMap((tx) => tx.changes)
+      .some((c) => c.action === "added" && c.triple[2] === null && (c.triple[0] === merged || (c.triple[0] === doc && c.triple[1] === rank)));
+  return outcomes.filter(added).map((o) => o.name);
 }
 
 // A view rule hides some rows from client queries; admin sync tables bypass
@@ -1220,6 +1268,15 @@ for (let i = 0; i < maxOutcomes; i++) {
   console.error(" legacy:", JSON.stringify(fd.a)?.slice(0, 1200));
   console.error(" rust:  ", JSON.stringify(fd.b)?.slice(0, 1200));
   for (const line of lines) console.error(line);
+}
+
+// the comparison above pins rust to legacy; this pins the rule the probe is
+// about, so it cannot pass because neither server sent a null
+for (const [name, run] of Object.entries({ legacy, rust })) {
+  const ops = probeNullOps(run.outcomes, plan.nullProbe);
+  if (canon(ops) === canon([plan.nullProbe.fillOp])) continue;
+  console.error(`\nDIVERGENCE syncfuzz:${plan.nullProbe.fillOp}: ${name} sent the probe's indexed nulls in ${JSON.stringify(ops)}, expected only ${plan.nullProbe.fillOp}`);
+  mismatches++;
 }
 
 const stale = allowlist.reportStale();
