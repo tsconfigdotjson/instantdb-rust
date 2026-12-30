@@ -1,9 +1,9 @@
 // Self-test for fuzz-exceptions.mjs, the parts of fuzz.mjs's documented
 // exceptions that nightly seeds 131903, 131915, 131924, 132259, 132263 and
-// 134286 shaped. Pins those shapes and, above all, what must keep failing.
+// 134286 and fuzz-perms seed 111460 shaped. Pins those shapes and, above all, what must keep failing.
 import assert from "node:assert/strict";
 import { canon } from "./lib.mjs";
-import { cutRolledBack, hollowProjection, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, hollowProjection, hollowTriples, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
 
 const ids = new Set(["fuzz.id", "profile.id"]);
 const refs = new Set(["fuzz.tags"]);
@@ -79,6 +79,39 @@ assert.equal(hollow([{ owner: null }], [{ owner: cy }], { fuzz: [full24] }), fal
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], null), false, "no witness");
 assert.equal(hollow([{ owner: null }], [{ owner: cy }], full, { fuzz: { $: {}, owner: {} } }), false, "no fields projection");
 assert.equal(hollow([full24], [full24]), false, "nothing differs");
+
+// --- fuzz-perms seed 111460 op 148: the same on an admin socket, as triples
+const pq = { pz: { $: { where: { "owner.name": "cy" }, fields: ["tnum", "tstr"] }, owner: { $: { fields: ["name"] } } } };
+const pzLinks = { pz: { owner: "pz.owner" } };
+const pzFields = { pz: { id: "pz.id", tnum: "pz.tnum", tstr: "pz.tstr", owner: "pz.owner" } };
+const toCy = ["e7", "pz.owner", "o3", "<ts>"];
+const cyName = ["o3", "owner.name", "cy", "<ts>"];
+const cyId = ["o3", "owner.id", "o3", "<ts>"];
+const e8 = [["e8", "pz.id", "e8", "<ts>"], ["e8", "pz.tnum", 1, "<ts>"]];
+const res = (triples, extra = {}) => ({ triples, "page-info": null, aggregate: null, ...extra });
+const hollowT = (l, r, w = [toCy, cyName, cyId], query = pq) =>
+  hollowTriples(query, Array.isArray(l) ? res(l) : l, Array.isArray(r) ? res(r) : r, w && res(w), pzLinks, pzFields);
+assert.ok(hollowT([toCy, cyName], [toCy, cyName, cyId]), "the seed's two answers");
+assert.ok(hollowT([toCy, cyName, ...e8], [toCy, cyName, cyId, ...e8], [toCy, cyName, cyId, ...e8]), "next to an entity both return");
+assert.ok(hollowT([["e7", "pz.p1", "a"]], [["e7", "pz.p1", "a"], toCy, cyName, cyId], [["e7", "pz.p1", "a"], toCy, cyName, cyId]), "matched by another attr: the whole link is missing");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName]), false, "nothing differs");
+assert.equal(hollowT([toCy, cyName, cyId], [toCy, cyName]), false, "the other way round");
+assert.equal(hollowT([toCy, cyName, ...e8], [toCy, cyName, cyId]), false, "a triple only legacy has");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], null), false, "no witness");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], [toCy, cyName]), false, "a triple legacy's witness lacks");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId, ...e8], [toCy, cyName, cyId, ...e8]), false, "a further entity, link or not");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, ["o3", "owner.id", "o4"]]), false, "another value");
+assert.equal(hollowT([["e7", "pz.p1", "a"]], [["e7", "pz.p1", "a"], toCy, cyId], [["e7", "pz.p1", "a"], toCy, cyName, cyId]), false, "only part of the link");
+assert.equal(hollowT([], [toCy, cyName, cyId]), false, "an entity legacy did not match");
+for (const own of [["e7", "pz.id", "e7"], ["e7", "pz.tstr", null]]) {
+  assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], [toCy, cyName, cyId, own]), false, `the entity has a ${own[1]} triple`);
+}
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], undefined, { pz: { $: { where: pq.pz.$.where }, owner: {} } }), false, "no fields projection");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], undefined, { pz: { $: { ...pq.pz.$, fields: ["owner"] }, owner: {} } }), false, "the link itself is projected");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], undefined, { pz: { $: pq.pz.$, creator: {} } }), false, "a link the caller did not name");
+assert.equal(hollowT([toCy, cyName], [toCy, cyName, cyId], undefined, { pz: { $: pq.pz.$, owner: { items: {} } } }), false, "a deeper link");
+assert.equal(hollowT([toCy, cyName], res([toCy, cyName, cyId], { "page-info": { pz: {} } })), false, "page-info differs");
+assert.equal(hollowT({ type: "x", status: 400 }, [toCy, cyName, cyId]), false, "an error");
 
 // --- seed 132263: tx 27 writes #23 through its id lookup, deletes it, and
 // also deletes profile #39, which #22 (not in the tx) links to

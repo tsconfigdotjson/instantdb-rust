@@ -611,11 +611,13 @@ jobs:
           # `fields` and `$not` on the unindexed p2, legacy's DISTINCT ON
           # where row for a stored-null p2) needs the nightly 300 rounds to
           # reach its op; 108291 (op 94: a page-subscribe after a stale legacy
-          # first page) is inside the PR depth.
-          FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291 108432"
+          # first page) is inside the PR depth. So is 111460 (scheduled run
+          # 52509080458, op 148: on an admin socket, `fields` hides the nested
+          # link of an entity a link step alone made on legacy).
+          FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291 108432 111460"
           FUZZ_PERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '300' || '120' }}
-          # a leg's perms seeds are one wave of at most four (PR 4 + 3, nightly
-          # 19 = 7 pinned + 12 fresh over five legs)
+          # a leg's perms seeds are one wave of at most four (PR 4 + 4, nightly
+          # 20 = 8 pinned + 12 fresh over five legs)
           FUZZ_PERMS_JOBS: "4"
           # 110 is the re-join-after-leave lost-snapshot seed from the
           # 2026-11-08 scheduled run; run presence at the same depth in PRs so

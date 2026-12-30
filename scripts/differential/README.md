@@ -386,7 +386,8 @@ rotation doesn't run it twice).
   mirrored query with `fields` and nested links is also asked without the
   `fields`; the exception needs legacy's object to hold only empty links, and
   this server's links to equal an id-less entity's links in legacy's own
-  answer without the projection.
+  answer without the projection. fuzz-perms applies the same exception to an
+  admin session's socket results (see its section).
   `legacy-stale-retract-after-deep-merge`: legacy hashes `value_md5` from
   the raw client JSON on add / retract but from canonical jsonb text after
   a deep-merge, so retracting the same object value leaves the merged triple
@@ -755,6 +756,16 @@ rotation doesn't run it twice).
   ids make id sets with equal Clojure hashes routine, and legacy's datalog
   cache treats two queries differing only in such a set as one (seed 108500,
   docs/PARITY.md; pinned by `id-hash.test.mjs`).
+  - `admin-fields-hide-links` on the admin session (one-shot queries and
+    checkpointed subscriptions; seed 111460 op 148): legacy leaves out the
+    nested links of an entity that has no `id` triple and none of the
+    projected attrs. Legacy is also asked the query without its `fields` on a
+    new connection. The exception accepts only triples this server alone sent
+    that belong to such an entity's nested link, and only when they are all
+    the triples that witness has for the link (fuzz-exceptions.mjs
+    `hollowTriples`, pinned by `fuzz-exceptions.test.mjs`). The script's last
+    op makes such an entity and queries it on every seed; the seed fails if
+    that probe does not show the difference.
   - an explicit empty nested link in an impersonated admin query. Legacy's
     permission filter drops the nested form when it has no viewable rows,
     while this server answers `[]`; the probe runs for all three
@@ -778,10 +789,10 @@ rotation doesn't run it twice).
   among an entity's own (cardinality-one) triples, so only the where row or
   a nested form ships them.
   `node fuzz-perms.mjs <app> <app> <token> [seed] [rounds]`; seeds 7, 8, 9,
-  17, 108282, 108291 and 108432 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
+  17, 108282, 108291, 108432 and 111460 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
   `FUZZ_PERMS_ROUNDS`), those plus 12 fresh seeds at 300 nightly,
-  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its seven seeds
-  over four legs, nightly runs four per leg per wave).
+  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its eight seeds
+  over two legs, nightly runs four per leg per wave).
 - `fuzz-presence.mjs` — seeded rooms / presence sequences over several
   concurrent sessions: two old clients (`@instantdb/core` 0.17.5), two modern
   clients (0.21.0 / 0.22.76, the latter also exercising array frames), two
