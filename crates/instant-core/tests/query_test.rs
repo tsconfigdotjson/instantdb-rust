@@ -934,13 +934,15 @@ async fn fields_projection() {
 /// A `fields` projection doesn't change what a nested link points to. Legacy
 /// joins a child form to its parent's projected rows, so an entity with no
 /// triple for `id` or any projected attr loses its links there (core fuzz
-/// seed 131924, docs/PARITY.md); here it keeps them.
+/// seed 131924, fuzz-perms seed 111460 on an admin socket, docs/PARITY.md);
+/// here it keeps them, down to the linked entity's `id` triple on the wire.
 #[tokio::test]
 async fn fields_projection_keeps_links_of_an_entity_without_those_fields() {
     let pool = pool().await;
     let fx = fixture(&pool).await;
     let attrs = attrs_of(&pool, fx.app).await;
-    // a link step alone: no id triple, nothing but the link
+    // a link step alone: no id triple, nothing but the link. No other post
+    // links to carol, so only this one can bring her triples along
     let ghost = Uuid::new_v4();
     transact_json(
         &pool,
@@ -949,23 +951,35 @@ async fn fields_projection_keeps_links_of_an_entity_without_those_fields() {
             "add-triple",
             ghost,
             attrs.by_fwd_name("posts", "author").unwrap().id,
-            fx.users["alice"]
+            fx.users["carol"]
         ]]),
     )
     .await
     .unwrap();
-    for opts in [
-        json!({"where": {"author.handle": "alice"}}),
-        json!({"where": {"author.handle": "alice"}, "fields": ["title"]}),
+    let user_id = attrs.by_fwd_name("users", "id").unwrap().id;
+    let carol = fx.users["carol"];
+    let all = json!({"where": {"author.handle": "carol"}});
+    let projected = json!({"where": {"author.handle": "carol"}, "fields": ["title"]});
+    // seed 111460's shape: the nested form projects too
+    let handle_only = json!({"$": {"fields": ["handle"]}});
+    for (opts, author_form) in [
+        (&all, &json!({})),
+        (&projected, &json!({})),
+        (&projected, &handle_only),
     ] {
-        let res = run_query(&pool, fx.app, json!({"posts": {"$": opts, "author": {}}})).await;
+        let q = json!({"posts": {"$": opts, "author": author_form}});
+        let res = run_query(&pool, fx.app, q.clone()).await;
         let node = res.forms[0]
             .entities
             .iter()
             .find(|e| e.eid == ghost)
             .expect("the where clause matches the id-less post");
         let author: Vec<Uuid> = node.children[0].entities.iter().map(|e| e.eid).collect();
-        assert_eq!(author, vec![fx.users["alice"]], "{opts}");
+        assert_eq!(author, vec![carol], "{q}");
+        assert!(
+            ws_triples(&res).contains(&(carol, user_id, json!(carol))),
+            "{q}"
+        );
     }
 }
 

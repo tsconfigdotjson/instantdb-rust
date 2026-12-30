@@ -290,6 +290,51 @@ export function hollowProjection(q, legacy, rust, witness) {
   return explained;
 }
 
+// The same legacy defect in a socket result, whose triples are one flat list
+// (fuzz-perms seed 111460 op 148, an admin session: `where: {"owner.name":
+// "cy"}, fields: ["tnum", "tstr"]` with a nested `owner: {fields: ["name"]}`
+// over an entity a link step alone made. The where row carries the link and
+// the owner's name on both servers; legacy leaves out the nested owner's id).
+//
+// True only when that explains every difference between the two results:
+// legacy has no triple of its own, page-info and aggregate agree, and each
+// triple only this server sent belongs to the nested link of a "hollow"
+// entity: one legacy's result matched, and which has neither an `id` nor a
+// projected triple in legacy's own answer to the query without `fields`
+// (`witness`). Those links must be whole: this server returned every triple
+// the witness has for them. Forward links to a form without links of its own
+// only; anything else still fails.
+//   links       etype -> nested label -> the link attr's id
+//   fieldAttrs  etype -> field (`id` included) -> attr id
+export function hollowTriples(q, legacy, rust, witness, links, fieldAttrs) {
+  if (![legacy, rust, witness].every((x) => Array.isArray(x?.triples))) return false;
+  if (canon({ ...legacy, triples: null }) !== canon({ ...rust, triples: null })) return false;
+  const key = (t) => canon(t.slice(0, 3));
+  const inLegacy = new Set(legacy.triples.map(key));
+  const inRust = new Set(rust.triples.map(key));
+  if ([...inLegacy].some((k) => !inRust.has(k))) return false;
+  const onlyRust = [...inRust].filter((k) => !inLegacy.has(k));
+  if (!onlyRust.length) return false;
+  const matched = new Set(legacy.triples.map((t) => t[0]));
+  const hidden = new Set();
+  for (const [etype, form] of Object.entries(q ?? {})) {
+    if (!projectsWithLinks(form)) continue;
+    const projected = new Set(["id", ...form.$.fields].map((f) => fieldAttrs[etype]?.[f]));
+    if (projected.has(undefined)) return false;
+    const solid = new Set(witness.triples.filter((t) => projected.has(t[1])).map((t) => t[0]));
+    for (const label of nestedLabels(form)) {
+      const link = links[etype]?.[label];
+      if (!link || nestedLabels(form[label]).length) return false;
+      for (const t of witness.triples) {
+        if (t[1] !== link || !matched.has(t[0]) || solid.has(t[0])) continue;
+        hidden.add(key(t));
+        for (const c of witness.triples) if (c[0] === t[2]) hidden.add(key(c));
+      }
+    }
+  }
+  return onlyRust.every((k) => hidden.has(k)) && [...hidden].every((k) => inRust.has(k));
+}
+
 // The entities a `date` page walk of this server skipped because a page ended
 // on a fractional epoch ms. Both servers read a number cursor as legacy's
 // `Instant/ofEpochMilli` does, truncated toward zero, so after `-0.5`

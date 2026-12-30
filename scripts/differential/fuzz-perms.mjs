@@ -53,6 +53,7 @@ import {
   stripDivertedSubs,
   uuid,
 } from "./lib.mjs";
+import { hollowTriples, withoutFields } from "./fuzz-exceptions.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -147,6 +148,8 @@ function buildScript() {
   // an owner with no items, for the empty reverse link (the shape legacy's
   // permission filter drops; rule-wheres.mjs pins the same bug)
   const emptyOwner = mk();
+  // written by the hollow-link probe alone, the script's last op
+  const linkOnlyEntity = mk();
   const names = ["ann", "bob", "cy"];
   const values = ["a", "b", "c", 1, true, null, EMAILS.U1, EMAILS.U2, "x"];
   const nums = [0, 1, 7, 49, 51, -3];
@@ -531,6 +534,19 @@ function buildScript() {
   for (const s of IMPERSONATIONS) {
     script.push({ kind: "empty-nested", session: s, q: { [OWNER]: { $: { where: { id: emptyOwner } }, items: {} } } });
   }
+  // The other documented legacy bug, on every seed (seed 111460 op 148 met it
+  // by chance): an entity a link step alone made loses its nested links under
+  // a `fields` projection (fuzz-exceptions.mjs hollowTriples). Last, because
+  // it gives emptyOwner an item. Only this entity matches the where.
+  script.push({
+    kind: "hollow-link",
+    session: "ADM",
+    steps: [["add-triple", linkOnlyEntity, attrs.owner, emptyOwner]],
+    q: { [NS]: { $: { where: { "owner.name": "empty" }, fields: ["tnum", "tstr"] }, owner: { $: { fields: ["name"] } } } },
+  });
+  // what hollowTriples needs to know of the schema
+  const { id, p1, p2, p3, tnum, tstr, owner } = attrs;
+  const hollowSchema = { links: { [NS]: { owner } }, fields: { [NS]: { id, p1, p2, p3, tnum, tstr, owner } } };
   // the attrs a where path reads, by path (see project below)
   const pathAttrs = {
     p1: [attrs.p1], p2: [attrs.p2], p3: [attrs.p3], tnum: [attrs.tnum], tstr: [attrs.tstr],
@@ -543,7 +559,7 @@ function buildScript() {
     ["add-triple", entities[2], attrs.creator, users.U1.id],
     ["add-triple", entities[3], attrs.creator, users.U2.id],
   ];
-  return { rules, schema, seedData, script, pathAttrs, indexedPaths, linkUsers };
+  return { rules, schema, seedData, script, pathAttrs, indexedPaths, hollowSchema, linkUsers };
 }
 
 async function mintUser(url, appId, email) {
@@ -669,8 +685,8 @@ async function runOn(serverName, plan, witnessAsk = null) {
         return [k, { ...form, $: opts }];
       }),
     );
-  const probe = async (s, q0) => {
-    const q = variant(q0);
+  // the answer to `q` on a new connection, projected as q0's
+  const askFresh = async (s, q0, q) => {
     const c = await open(s, ":probe");
     try {
       const ceid = c.send({ "client-event-id": uuid(), op: "add-query", q });
@@ -679,6 +695,16 @@ async function runOn(serverName, plan, witnessAsk = null) {
     } finally {
       c.close();
     }
+  };
+  const probe = (s, q0) => askFresh(s, q0, variant(q0));
+  // `op|subscription key` -> legacy's own answer to an admin session's query
+  // without its `fields`: read by the admin-fields-hide-links exception only.
+  // Not the probe's variant, which asks for an `id` and so leaves out the
+  // very entities the exception is about.
+  const unprojected = new Map();
+  const askUnprojected = async (i, s, q, key = "") => {
+    const full = serverName === "legacy" && s === "ADM" ? withoutFields(q) : null;
+    if (full) unprojected.set(`${i}|${key}`, await askFresh(s, q, full));
   };
   // op index -> the probe's answers (not part of the compared outcomes)
   const fresh = {};
@@ -914,7 +940,15 @@ async function runOn(serverName, plan, witnessAsk = null) {
         await removeQuery(op.session, op.q);
       }
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, ...(r.op === "add-query-ok" ? { result: project(plan, op.q, r.result) } : r.op === "error" ? errView(r) : { op: r.op }) });
-      if (r.op === "add-query-ok") fresh[i] = await probe(op.session, op.q);
+      if (r.op === "add-query-ok") {
+        fresh[i] = await probe(op.session, op.q);
+        await askUnprojected(i, op.session, op.q);
+      }
+    } else if (op.kind === "hollow-link") {
+      const tx = txOutcome(await txReply(op.session, send(op.session, { op: "transact", "tx-steps": op.steps })));
+      const r = await addQuery(op.session, op.q);
+      outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, tx, ...(r.op === "add-query-ok" ? { result: project(plan, op.q, r.result) } : r.op === "error" ? errView(r) : { op: r.op }) });
+      await askUnprojected(i, op.session, op.q);
     } else if (op.kind === "admin-query") {
       const view = adminQueryView(await adminCall(op.session, "/admin/query", { query: op.q }));
       outcomes.push({ i, kind: op.kind, session: op.session, q: op.q, ...view });
@@ -1063,6 +1097,10 @@ async function runOn(serverName, plan, witnessAsk = null) {
       // admin answers compare like for like; only the per-subscription
       // excuse `uncached legacy agreed` reads them.
       const final = outcomes[outcomes.length - 1].state;
+      for (const key of Object.keys(final.ADM.subs)) {
+        const q = subQ.ADM.get(key);
+        if (q) await askUnprojected(i, "ADM", q, key);
+      }
       const ask = witnessAsk
         ? witnessAsk[i] ?? []
         : SESSIONS.flatMap((s) =>
@@ -1079,14 +1117,14 @@ async function runOn(serverName, plan, witnessAsk = null) {
   }
   for (const c of all) c.close();
   if (reregistered) console.log(`[${serverName}] re-registered a removed query ${reregistered} times (asked again)`);
-  return { outcomes, fresh, sseRefs, pageSubRefs, witness };
+  return { outcomes, fresh, sseRefs, pageSubRefs, witness, unprojected };
 }
 
 const plan = buildScript();
 console.log(`fuzz-perms: seed=${seed} rounds=${rounds} ops=${plan.script.length}`);
 console.log(`rules: ${JSON.stringify(plan.rules)}`);
 console.log("running against legacy…");
-const { outcomes: legacy, fresh: legacyFresh, sseRefs: legacySseRefs, pageSubRefs: legacyPageSubRefs, witness: legacyWitness } = await runOn("legacy", plan);
+const { outcomes: legacy, fresh: legacyFresh, sseRefs: legacySseRefs, pageSubRefs: legacyPageSubRefs, witness: legacyWitness, unprojected: legacyUnprojected } = await runOn("legacy", plan);
 const witnessAsk = Object.fromEntries(
   Object.entries(legacyWitness).map(([i, bySession]) => [i, Object.entries(bySession).flatMap(([s, byKey]) => Object.keys(byKey).map((key) => [s, key]))]),
 );
@@ -1240,6 +1278,16 @@ function legacyViewCacheStalePage(l, r) {
   return true;
 }
 
+// Named exception `admin-fields-hide-links` (fuzz.mjs has it for the
+// /admin/query tree): legacy loses the nested links of an entity without an
+// `id` or a projected triple under `fields`. Admin sockets only: without an
+// admin token both servers drop such an entity.
+const HIDES_LINKS = "admin-fields-hide-links";
+const fieldsHideLinks = (i, s, q, lv, rv, key = "") =>
+  s === "ADM" && hollowTriples(q, lv, rv, legacyUnprojected.get(`${i}|${key}`), plan.hollowSchema.links, plan.hollowSchema.fields);
+let hiddenLinks = 0;
+let hollowProbeHit = false;
+
 // The checkpoint excuses above, one subscription at a time (lib.mjs
 // excuseCheckpointSubs): legacy's shared cache goes stale per query, so one
 // checkpoint can mix a subscription a fresh legacy session already agrees on
@@ -1254,6 +1302,11 @@ function legacyViewCacheStalePage(l, r) {
 // probe. Anything else still fails.
 let mixedStaleSubs = 0;
 const subExcuses = (i) => ({
+  [HIDES_LINKS]: (s, key, lv, rv) => {
+    let q;
+    try { q = JSON.parse(key); } catch { return false; }
+    return fieldsHideLinks(i, s, q, lv, rv, key);
+  },
   "fresh legacy agreed": (s, key, lv, rv) => same(legacyFresh[i]?.[s]?.[key], rv) && same(rustFresh[i]?.[s]?.[key], rv),
   "legacy omitted rows": (s, key, lv, rv) => same(rustFresh[i]?.[s]?.[key], rv) && subsetOf(lv, rv),
   "stale page slot": (s, key, lv, rv) => {
@@ -1426,6 +1479,16 @@ for (let [l, r] of pairs) {
       for (const line of describeAllowVerdict(verdict)) console.error(line);
     }
   }
+  if (
+    ((l?.kind === "query" && l.page === undefined) || l?.kind === "hollow-link") &&
+    canon({ ...l, result: null }) === canon({ ...r, result: null }) &&
+    fieldsHideLinks(l.i, l.session, l.q, l.result, r.result)
+  ) {
+    hiddenLinks++;
+    if (l.kind === "hollow-link") hollowProbeHit = true;
+    console.log(`[EXCEPTION ${HIDES_LINKS}] op ${l.i} (${l.kind}): legacy lost the nested link of an entity with no projected triple; its answer without \`fields\` has it`);
+    continue;
+  }
   if (legacyStalePageSubscribe(l, r)) {
     staleLegacy++;
     console.log(`legacy's first page at op ${l.i} (page-subscribe on ${l.session}) was stale, so the servers subscribed to different pages (legacy ${l.q ? JSON.stringify(l.q).slice(0, 300) : "-"}, rust ${r.q ? JSON.stringify(r.q).slice(0, 300) : "-"}); legacy's /admin/query of that page agreed with rust`);
@@ -1470,9 +1533,13 @@ for (let [l, r] of pairs) {
   {
     const subs = excuseCheckpointSubs(l, r, SESSIONS, subExcuses(l?.i));
     if (subs) {
-      staleLegacy++;
-      mixedStaleSubs++;
-      console.log(`legacy served stale subscriptions at op ${l.i} (checkpoint), each excused on its own:`);
+      const hides = subs.filter((x) => x.kind === HIDES_LINKS).length;
+      hiddenLinks += hides;
+      if (hides < subs.length) {
+        staleLegacy++;
+        mixedStaleSubs++;
+      }
+      console.log(`legacy's subscriptions differ at op ${l.i} (checkpoint), each excused on its own:`);
       for (const x of subs) console.log(`  ${x.session} ${x.key.slice(0, 200)}: ${x.kind}`);
       continue;
     }
@@ -1518,6 +1585,13 @@ for (let [l, r] of pairs) {
     resultDiff(l, r, "  ");
   }
 }
+// The probe pins both sides: when the servers agree on it, legacy no longer
+// has the defect (drop the exception) or this server picked it up.
+if (!hollowProbeHit && legacy.some((o) => o.kind === "hollow-link")) {
+  mismatches++;
+  const at = (outs) => JSON.stringify(outs.find((o) => o.kind === "hollow-link"))?.slice(0, 1500);
+  console.error(`the hollow-link probe did not show exception ${HIDES_LINKS}:\n  legacy: ${at(legacy)}\n  rust:   ${at(rust)}`);
+}
 const txTotal = legacy.filter((o) => o.kind === "tx").length;
 const txOkLegacy = legacy.filter((o) => o.kind === "tx" && o.ok).length;
 const viewedLegacy = legacy.filter((o) => o.kind === "query" && o.result?.triples?.length).length;
@@ -1533,6 +1607,7 @@ const cursorPages = walkPages.filter((o) => o.page !== 0).length;
 const ssePages = legacy.filter((o) => o.kind === "admin-sse-walk").reduce((n, o) => n + o.pages.length, 0);
 const pageSubsOk = legacy.filter((o) => o.kind === "page-subscribe" && o.ok === "add-query-ok").length;
 const fieldRules = [...Object.keys(plan.rules.pz.fields ?? {}).map((f) => `pz.${f}`), ...Object.keys(plan.rules.pzowner.fields ?? {}).map((f) => `pzowner.${f}`)];
+if (hiddenLinks) console.log(`${HIDES_LINKS}: ${hiddenLinks} admin results where legacy lost the nested links of an entity with no projected triple`);
 if (stringFlagHits) console.log(`string-order-page-info-flags: ${stringFlagHits} outcomes differed only in legacy's string-order flags`);
 console.log(`pagination: ${walkPages.length} socket pages (${cursorPages} after a real cursor), ${legacy.filter((o) => o.kind === "admin-page").length} impersonated /admin/query pages, ${ssePages} /admin/subscribe-query pages, ${pageSubsOk} cursor-page subscriptions; field rules: ${fieldRules.join(", ") || "none"}; ${cutPages} pages after a stale legacy page not compared, ${divertedSkips} checkpointed subscriptions after a stale legacy first page not compared; ${Object.values(witnessAsk).reduce((n, a) => n + a.length, 0)} uncached /admin/query witnesses of stale legacy subscriptions, ${mixedStaleSubs} checkpoints excused per subscription`);
 const adminQueries = legacy.filter((o) => o.kind === "admin-query").length;
