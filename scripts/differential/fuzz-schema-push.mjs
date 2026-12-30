@@ -58,7 +58,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyBadCastUniqueJobs, legacyCutsUniqueValue, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf, uncutUniqueJob } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyBadCastUniqueJobs, legacyCutsUniqueValue, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf, uncutUniqueJob, withoutLookupJson } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -160,6 +160,10 @@ function learnSteps(name, steps) {
   for (const s of steps ?? []) if (Array.isArray(s) && s[0] === "add-attr") learnAttr(name, s[1]);
 }
 
+// "etype.id" of the attrs a probe wrote through an entity lookup (exception
+// `lookup-id-inferred-json`, lib.mjs withoutLookupJson)
+const lookupWrittenIds = new Set();
+
 function norm(name, v, key = null) {
   if (typeof v === "string") {
     if (isFixedId(v)) return v;
@@ -170,7 +174,7 @@ function norm(name, v, key = null) {
   if (Array.isArray(v)) return v.map((x) => norm(name, x));
   if (v && typeof v === "object") {
     const out = {};
-    for (const [k, x] of Object.entries(v)) {
+    for (const [k, x] of Object.entries(name === "legacy" ? withoutLookupJson(v, lookupWrittenIds) : v)) {
       if (k === "trace-id") continue;
       if (k === "debug-uri") {
         out[k] = "<debug-uri>";
@@ -1525,6 +1529,12 @@ async function requiredNoopProbe() {
   await passes("update-empty", ["update", "reqDst", e, {}]);
   await passes("update-empty-strict", ["update", "reqDst", e, {}, { upsert: false }]);
   await passes("update-empty-lookup", ["update", "reqDst", { slug: "s" }, {}]);
+  // exception `lookup-id-inferred-json`: legacy typed the lookup pair itself.
+  // Read from its database, so the exception goes once legacy stops doing it
+  const [[bits]] = psqlRows(DBS.legacy, `SELECT inferred_types::int4 FROM attrs WHERE id = ${sqlStr(pulledAttr(probe, "legacy", "reqDst.id").id)}::uuid`);
+  if (Number(bits) !== 10) throw new Error(`${probe}: legacy's reqDst.id has inferred_types ${bits}, expected 10 (string | json); revisit lookup-id-inferred-json in docs/PARITY.md`);
+  lookupWrittenIds.add("reqDst.id");
+  console.log(`[EXCEPTION lookup-id-inferred-json] ${probe}: legacy typed reqDst.id "json" from a lookup; rust must have only "string"`);
   await passes("update-same", ["update", "reqDst", e, { title: "t", tag: { a: 1 } }]);
   await passes("merge-empty", ["merge", "reqDst", e, {}]);
   await passes("merge-empty-strict", ["merge", "reqDst", e, {}, { upsert: false }]);

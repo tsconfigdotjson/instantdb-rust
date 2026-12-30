@@ -1111,6 +1111,22 @@ export function legacyInferredTypesLag(legacy, rust) {
   return walk(legacy, rust, null) && lagging;
 }
 
+// Exception `lookup-id-inferred-json` (docs/PARITY.md): an admin write that
+// addresses its entity by lookup sends the lookup as the `id` value too
+// (`[id-triple [slug "s"] = [slug "s"]]`, admin/model.clj expand-update).
+// Legacy resolves it in SQL but infers the type from the step's raw value
+// (triple.clj insert-attr-inferred-types-cte), so the `id` attr gains "json"
+// though every stored value is a uuid string. Returns legacy's attr without
+// that "json"; only for the `id` attrs in `ids` ("etype.id") the caller wrote
+// through a lookup, and only for exactly ["string", "json"]. Anything else
+// comes back as it is, the same object.
+export function withoutLookupJson(attr, ids) {
+  const fwd = attr?.["forward-identity"];
+  if (!Array.isArray(fwd) || fwd[2] !== "id" || !ids.has(`${fwd[1]}.id`)) return attr;
+  if (canon(attr["inferred-types"]) !== canon(["string", "json"])) return attr;
+  return { ...attr, "inferred-types": ["string"] };
+}
+
 // Indexing jobs of different serial keys on one attr run at the same time on
 // legacy's 32 workers, and their triple batches lock the attr's rows in
 // different orders (indexing_jobs.clj:642-697, 919-939, 1067-1087), so

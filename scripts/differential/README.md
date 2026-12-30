@@ -1095,7 +1095,9 @@ rotation doesn't run it twice).
   it, then runs updates, merges, links, unlinks and deletes against that
   entity: the ones that change nothing pass, the others are refused. It also
   repeats `required?: true` on the attr, directly and through an index push,
-  and pins legacy's own answer to every write. The fixed `fixed/dup-order`
+  and pins legacy's own answer to every write. Its update by lookup makes
+  legacy type `reqDst.id` as "json" too (exception `lookup-id-inferred-json`,
+  `withoutLookupJson` in lib.mjs, pinned by `lookup-id-types.test.mjs`). The fixed `fixed/dup-order`
   probe makes two attrs unique in the background over three duplicated values
   each: the job walks the triples by `(created_at, entity_id)`, so which value
   it names follows from the data and is compared exactly, with no
