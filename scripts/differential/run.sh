@@ -268,6 +268,8 @@ echo "== differential legacy job deadlock self-test =="
 node job-deadlock.test.mjs
 echo "== differential legacy unique-job cut value self-test =="
 node job-unique-cut.test.mjs
+echo "== differential lookup id inferred-type self-test =="
+node lookup-id-types.test.mjs
 export COVERAGE_FILE="${COVERAGE_FILE:-$(pwd)/.coverage.jsonl}"
 rm -f "$COVERAGE_FILE"
 

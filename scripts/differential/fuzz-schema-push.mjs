@@ -58,7 +58,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyBadCastUniqueJobs, legacyCutsUniqueValue, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf, uncutUniqueJob } from "./lib.mjs";
+import { canon, DIVERGENCE_PREFIXES, describeAllowVerdict, firstDifference, isFixedId, legacyBadCastUniqueJobs, legacyCutsUniqueValue, legacyDeadlockVictims, legacyInferredTypesLag, loadAllowlist, makeIdFactory, psqlRows, rerunInPlaceOf, uncutUniqueJob, withoutLookupJson } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appIdLegacy = process.argv[2];
@@ -160,6 +160,10 @@ function learnSteps(name, steps) {
   for (const s of steps ?? []) if (Array.isArray(s) && s[0] === "add-attr") learnAttr(name, s[1]);
 }
 
+// "etype.id" of the attrs a probe wrote through an entity lookup (exception
+// `lookup-id-inferred-json`, lib.mjs withoutLookupJson)
+const lookupWrittenIds = new Set();
+
 function norm(name, v, key = null) {
   if (typeof v === "string") {
     if (isFixedId(v)) return v;
@@ -170,7 +174,7 @@ function norm(name, v, key = null) {
   if (Array.isArray(v)) return v.map((x) => norm(name, x));
   if (v && typeof v === "object") {
     const out = {};
-    for (const [k, x] of Object.entries(v)) {
+    for (const [k, x] of Object.entries(name === "legacy" ? withoutLookupJson(v, lookupWrittenIds) : v)) {
       if (k === "trace-id") continue;
       if (k === "debug-uri") {
         out[k] = "<debug-uri>";
@@ -707,6 +711,7 @@ async function writeData(label, steps) {
   stats.writes++;
   if (res.legacy.status !== 200) stats.writeErrors++;
   compare(label, views, steps);
+  return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1426,13 @@ async function deadlockProbe(server) {
   throw new Error(`${probe}: no attempt made ${server}'s remove-index batch a deadlock victim`);
 }
 
+// one server's own copy of an attr, from its last pull
+function pulledAttr(probe, n, key) {
+  const a = (lastPullBy[n]?.attrs ?? []).find((x) => attrKey(x) === key);
+  if (!a) throw new Error(`${probe}: ${n} pulled no ${key}`);
+  return a;
+}
+
 // update-attr renames onto a name that is already live, the way instant-cli
 // sends them (seed 610 round 71 cli-rename, run 47728203792: posts.title ->
 // title2 while posts.title2 existed). Legacy's update-multi! writes the attrs
@@ -1444,11 +1456,7 @@ async function renameCollisionProbe() {
     ["update", "rnm", mk(), { a: "dup" }],
   ]);
   await pullBoth("fixed/rename-collision/pull");
-  const attr = (n, key) => {
-    const a = (lastPullBy[n]?.attrs ?? []).find((x) => attrKey(x) === key);
-    if (!a) throw new Error(`fixed/rename-collision: ${n} pulled no ${key}`);
-    return a;
-  };
+  const attr = (n, key) => pulledAttr("fixed/rename-collision", n, key);
   const fwd = (n, key, etype, label) => {
     const a = attr(n, key);
     return [["update-attr", { id: a.id, "forward-identity": [a["forward-identity"][0], etype, label] }]];
@@ -1481,6 +1489,83 @@ async function renameCollisionProbe() {
   await pullBoth("fixed/rename-collision/pull-after");
 }
 
+// Writes to an entity that lacks a required attr. validate-required! only gets
+// the rows a statement returned, and an existing entity's `id` row is one only
+// when something else of the entity changed (triple.clj insert-multi-new!
+// `ea-id-inserts`), so `update({})` or an update to the same values passes
+// where any real change is refused. The state comes from moving a required
+// attr into a populated namespace, which neither server checks: the step
+// carries no `required?` (attr.clj validate-update-required!). Each write also
+// pins legacy's own answer, so the probe can't pass without reaching it.
+async function requiredNoopProbe() {
+  const probe = "fixed/required-noop";
+  const optional = (type, o = {}) => attrDef(type, { required: false, ...o });
+  const dst = { title: optional("string"), tag: optional("json"), slug: optional("string", { unique: true }) };
+  const d = {
+    entities: { reqSrc: { attrs: { req: attrDef("string") }, links: {} }, reqDst: { attrs: dst, links: {} }, reqPeer: { attrs: { n: optional("number") }, links: {} } },
+    links: { reqDstPeers: { forward: { on: "reqDst", has: "many", label: "peers" }, reverse: { on: "reqPeer", has: "many", label: "dsts" } } },
+    rooms: {},
+  };
+  const noJobs = { check_types: true, supports_background_updates: false };
+  const pin = (label, want, res) => {
+    if ((res.legacy.status === 200) !== want) throw new Error(`${probe}/${label}: legacy answered ${res.legacy.status}, expected it to ${want ? "pass" : "refuse"}: ${JSON.stringify(res.legacy.body)}`);
+  };
+  const passes = async (label, ...steps) => pin(label, true, await writeData(`${probe}/${label}`, steps));
+  const refused = async (label, ...steps) => pin(label, false, await writeData(`${probe}/${label}`, steps));
+  const updateAttr = (label, want, patch) =>
+    cliApply(`${probe}/${label}`, (n) => [["update-attr", patch(n)]], label).then((res) => pin(label, want, res));
+
+  pin("add", true, await push(`${probe}/add`, "dash", "apply", { schema: d, ...noJobs }));
+  const [e, p0, p1] = [mk(), mk(), mk()];
+  await passes("data", ["update", "reqPeer", p0, { n: 0 }], ["update", "reqPeer", p1, { n: 1 }], ["update", "reqDst", e, { title: "t", tag: { a: 1 }, slug: "s" }], ["link", "reqDst", e, { peers: p0 }]);
+  await pullBoth(`${probe}/pull`);
+  await updateAttr("move", true, (n) => {
+    const a = pulledAttr(probe, n, "reqSrc.req");
+    return { id: a.id, "forward-identity": [a["forward-identity"][0], "reqDst", "req"] };
+  });
+  // also shows both attr caches hold the move before the writes rely on it
+  await pullBoth(`${probe}/pull-moved`);
+
+  await passes("update-empty", ["update", "reqDst", e, {}]);
+  await passes("update-empty-strict", ["update", "reqDst", e, {}, { upsert: false }]);
+  await passes("update-empty-lookup", ["update", "reqDst", { slug: "s" }, {}]);
+  // exception `lookup-id-inferred-json`: legacy typed the lookup pair itself.
+  // Read from its database, so the exception goes once legacy stops doing it
+  const [[bits]] = psqlRows(DBS.legacy, `SELECT inferred_types::int4 FROM attrs WHERE id = ${sqlStr(pulledAttr(probe, "legacy", "reqDst.id").id)}::uuid`);
+  if (Number(bits) !== 10) throw new Error(`${probe}: legacy's reqDst.id has inferred_types ${bits}, expected 10 (string | json); revisit lookup-id-inferred-json in docs/PARITY.md`);
+  lookupWrittenIds.add("reqDst.id");
+  console.log(`[EXCEPTION lookup-id-inferred-json] ${probe}: legacy typed reqDst.id "json" from a lookup; rust must have only "string"`);
+  await passes("update-same", ["update", "reqDst", e, { title: "t", tag: { a: 1 } }]);
+  await passes("merge-empty", ["merge", "reqDst", e, {}]);
+  await passes("merge-empty-strict", ["merge", "reqDst", e, {}, { upsert: false }]);
+  await passes("link-again", ["link", "reqDst", e, { peers: p0 }]);
+  await passes("unlink-absent", ["unlink", "reqDst", e, { peers: p1 }]);
+  await refused("update-changed", ["update", "reqDst", e, { title: "t2" }]);
+  // deep-merge-multi! returns every row it is given, changed or not
+  await refused("merge-same", ["merge", "reqDst", e, { tag: { a: 1 } }]);
+  await refused("link-new", ["link", "reqDst", e, { peers: p1 }]);
+  await refused("unlink", ["unlink", "reqDst", e, { peers: p0 }]);
+  await refused("delete-peer", ["delete", "reqPeer", p0]);
+  await refused("create", ["update", "reqDst", mk(), {}]);
+  await refused("create-lookup", ["update", "reqDst", { slug: "new" }, {}]);
+  await refused("update-missing-strict", ["update", "reqDst", mk(), {}, { upsert: false }]);
+  await refused("merge-missing-strict", ["merge", "reqDst", mk(), { tag: { a: 1 } }, { upsert: false }]);
+
+  // validate-update-required! goes by the step's own `required?`, flip or not:
+  // an update-attr repeating it is refused, and so is a push that only adds an
+  // index, whose update-attr carries every flag
+  const again = (n) => ({ id: pulledAttr(probe, n, "reqDst.req").id, "required?": true });
+  await updateAttr("required-again", false, again);
+  const indexed = { entities: { reqDst: { attrs: { ...dst, req: attrDef("string", { indexed: true }) }, links: {} } }, links: {}, rooms: {} };
+  pin("index-push", false, await push(`${probe}/index-push`, "dash", "apply", { schema: indexed, ...noJobs }));
+
+  await passes("fill", ["update", "reqDst", e, { req: "r" }]);
+  await passes("update-filled", ["update", "reqDst", e, { title: "t2" }]);
+  await refused("null", ["update", "reqDst", e, { req: null }]);
+  await updateAttr("required-filled", true, again);
+  await pullBoth(`${probe}/pull-after`);
+}
+
 async function fixedSuffix() {
   await renameCollisionProbe();
   await uniqueLinkProbe();
@@ -1488,6 +1573,7 @@ async function fixedSuffix() {
   await uniqueJobCutProbe();
   await deadlockProbe("rust");
   await deadlockProbe("legacy");
+  await requiredNoopProbe();
   const pulled = await pullBoth("fixed/pull-final");
   const d = pulledToDefs(pulled.schema);
   d.links.postsReviewer = { forward: { on: "posts", has: "few", label: "reviewer" }, reverse: { on: "$users", has: "many", label: "reviewed" } };

@@ -759,6 +759,120 @@ async fn required_validation_reports_every_missing_attr_like_legacy() {
     );
 }
 
+/// triple.clj insert-multi-new! `ea-id-inserts`: an existing entity's `id`
+/// row is only written, and so only handed to validate-required!, when the
+/// batch changed something else of the entity. Moving a required attr into a
+/// populated namespace leaves its entities without it (validate-update-required!
+/// runs only for a step that carries `required?`), so clients can get here.
+#[tokio::test]
+async fn an_update_that_changes_nothing_skips_the_required_check() {
+    let pool = pool().await;
+    let app = mk_app(&pool).await;
+    let [src_id, req, dst_id, title, slug, owners_id, owner] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    transact_json(
+        &pool,
+        app,
+        json!([
+            blob(src_id, "src", "id", true, false, json!({})),
+            blob(req, "src", "req", false, false, json!({"required?": true})),
+            blob(dst_id, "dst", "id", true, false, json!({})),
+            blob(title, "dst", "title", false, false, json!({})),
+            blob(slug, "dst", "slug", true, false, json!({})),
+            blob(owners_id, "owners", "id", true, false, json!({})),
+            link(
+                owner,
+                "dst",
+                "owner",
+                "owners",
+                "dsts",
+                json!({"cardinality": "many"})
+            ),
+        ]),
+    )
+    .await
+    .unwrap();
+    let [d, o, o2, fresh] = std::array::from_fn(|_| Uuid::new_v4());
+    transact_json(
+        &pool,
+        app,
+        json!([
+            ["add-triple", o, owners_id, o],
+            ["add-triple", o2, owners_id, o2],
+            ["add-triple", d, dst_id, d],
+            ["add-triple", d, title, "t"],
+            ["add-triple", d, slug, "s"],
+            ["add-triple", d, owner, o],
+        ]),
+    )
+    .await
+    .unwrap();
+    transact_json(
+        &pool,
+        app,
+        json!([["update-attr", {"id": req, "forward-identity": [Uuid::new_v4(), "dst", "req"]}]]),
+    )
+    .await
+    .unwrap();
+
+    // nothing of the entity changes: no check
+    for steps in [
+        json!([["add-triple", d, dst_id, d]]),
+        json!([["add-triple", d, dst_id, d, {"mode": "update"}]]),
+        json!([["add-triple", [slug, "s"], dst_id, [slug, "s"]]]),
+        json!([["add-triple", d, dst_id, d], ["add-triple", d, title, "t"]]),
+        json!([["add-triple", d, dst_id, d], ["add-triple", d, owner, o]]),
+        json!([["retract-triple", d, owner, o2]]),
+    ] {
+        if let Err(e) = transact_json(&pool, app, steps.clone()).await {
+            panic!("{steps} was refused: {}", e.message);
+        }
+    }
+    // something does, or the entity is new. deep-merge-multi! returns every
+    // row it is given, changed or not
+    for (eid, steps) in [
+        (d, json!([["add-triple", d, title, "t2"]])),
+        (
+            d,
+            json!([["add-triple", d, dst_id, d], ["add-triple", d, title, "t2"]]),
+        ),
+        (
+            d,
+            json!([["add-triple", d, dst_id, d], ["add-triple", d, owner, o2]]),
+        ),
+        (d, json!([["deep-merge-triple", d, title, "t"]])),
+        (d, json!([["retract-triple", d, owner, o]])),
+        (d, json!([["delete-entity", o, "owners"]])),
+        (fresh, json!([["add-triple", fresh, dst_id, fresh]])),
+    ] {
+        let Err(err) = transact_json(&pool, app, steps.clone()).await else {
+            panic!("{steps} went through");
+        };
+        assert_eq!(err.error_type, "validation-failed", "{steps}");
+        assert_eq!(
+            err.message,
+            format!("Missing required attribute `dst/req`: {eid}"),
+            "{steps}"
+        );
+    }
+
+    // an update-attr that carries `required?: true` is checked even though the
+    // attr already is required (the schema push repeats every flag)
+    let again = json!([["update-attr", {"id": req, "required?": true}]]);
+    let err = transact_json(&pool, app, again.clone()).await.unwrap_err();
+    assert_eq!(
+        err.message,
+        "Validation failed for attributes: Can't update attribute `req` to required because `dst` already have entities without it"
+    );
+    transact_json(&pool, app, json!([["add-triple", d, req, "r"]]))
+        .await
+        .unwrap();
+    transact_json(&pool, app, again).await.unwrap();
+    transact_json(&pool, app, json!([["add-triple", d, title, "t2"]]))
+        .await
+        .unwrap();
+}
+
 /// permissioned_transaction.clj:72-79: stream-backed file paths are locked
 /// for everyone, admins included.
 #[tokio::test]
