@@ -1066,7 +1066,8 @@ pub fn translate_steps(attrs: &AttrMap, steps: &Value, throw_missing: bool) -> R
                 let opts = sarr.get(4).and_then(|v| v.as_object());
                 let mode: Option<&str> = match action {
                     "create" => Some("create"),
-                    "update" => {
+                    // legacy expand-update / expand-merge (convert-opts)
+                    "update" | "merge" => {
                         match opts.and_then(|o| o.get("upsert")).and_then(|v| v.as_bool()) {
                             Some(false) => Some("update"),
                             _ => None,
@@ -2696,6 +2697,31 @@ mod link_value_tests {
         assert!(bool_param(&json!({"inference?": 0}), "inference?"));
         assert!(bool_param(&json!({"inference?": "false"}), "inference?"));
         assert!(bool_param(&json!({"inference?": []}), "inference?"));
+    }
+
+    /// legacy expand-merge (admin/model.clj) passes `upsert` on like
+    /// expand-update: a strict merge must not create the entity.
+    #[test]
+    fn a_strict_merge_carries_the_update_mode() {
+        let fx = fixture();
+        let t = Uuid::new_v4().to_string();
+        let modes = |action: &str, opts: Value| -> Vec<Value> {
+            let steps = json!([[action, "tags", t, {"name": "x"}, opts]]);
+            let out = translate_steps(&fx.attrs, &steps, true).expect("translate");
+            let out = out.as_array().unwrap();
+            assert_eq!(out.len(), 2);
+            out.iter()
+                .map(|s| s.get(4).cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+        let strict = json!({"mode": "update"});
+        for action in ["update", "merge"] {
+            assert_eq!(
+                modes(action, json!({"upsert": false})),
+                vec![strict.clone(), strict.clone()]
+            );
+            assert_eq!(modes(action, json!({})), vec![Value::Null, Value::Null]);
+        }
     }
 
     #[test]

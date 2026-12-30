@@ -1090,7 +1090,12 @@ rotation doesn't run it twice).
   already live (another attr's forward name, while also flipping `unique?`
   over duplicates, a link's reverse name, and a reverse onto a forward name),
   which legacy refuses from the attrs table ("Record not unique: attr",
-  seed 610 round 71, push run 47728203792). The fixed `fixed/dup-order`
+  seed 610 round 71, push run 47728203792). The fixed `fixed/required-noop`
+  probe moves a required attr into a populated namespace, so an entity lacks
+  it, then runs updates, merges, links, unlinks and deletes against that
+  entity: the ones that change nothing pass, the others are refused. It also
+  repeats `required?: true` on the attr, directly and through an index push,
+  and pins legacy's own answer to every write. The fixed `fixed/dup-order`
   probe makes two attrs unique in the background over three duplicated values
   each: the job walks the triples by `(created_at, entity_id)`, so which value
   it names follows from the data and is compared exactly, with no

@@ -779,8 +779,9 @@ pub async fn transact(
     // eid -> etype for entities created in this tx
     let mut created_etypes: HashMap<Uuid, String> = HashMap::new();
     // what legacy feeds validate-required! (transaction.clj:608-616): the
-    // rows each op's statement returned. An add-triple that wrote nothing (a
-    // ref row that already exists) checks nothing.
+    // rows each op's statement returned. An add-triple that changed nothing
+    // (a ref row that already exists, an id-only update of an existing
+    // entity) checks nothing.
     let mut required_touched: Vec<(Uuid, String)> = vec![];
 
     for (op, group) in groups {
@@ -870,7 +871,9 @@ pub async fn transact(
                         || patch.get("reverse-identity").is_some();
                     let updated =
                         crate::attr::update(&mut *conn, app_id, &existing, &patch).await?;
-                    if updated.is_required && !existing.is_required {
+                    // legacy filters on the step's own `required?`, not on a
+                    // flip: a step that repeats it is checked again
+                    if patch.get("required?") == Some(&Value::Bool(true)) {
                         required_updates.push(updated.id);
                     }
                     attrs.remove(&id);

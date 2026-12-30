@@ -625,9 +625,10 @@ impl InsertCols {
 pub struct InsertResult {
     pub created: HashSet<Uuid>,
     pub changed: HashSet<Uuid>,
-    /// the `(entity, attr)` rows the statements returned, i.e. actually
-    /// wrote: what legacy hands validate-required! (a duplicate ref row and a
-    /// no-op rewrite of a non-id value write nothing)
+    /// the `(entity, attr)` rows legacy's statement would return, i.e. what
+    /// it hands validate-required!. A duplicate ref row and an unchanged value
+    /// are not in it, nor is the `id` row of an existing entity nothing else
+    /// changed on (`ea-id-inserts`): an id-only `update({})` checks nothing.
     pub written: Vec<(Uuid, Uuid)>,
 }
 
@@ -648,6 +649,9 @@ pub async fn insert_triples(
     let mut created: HashSet<Uuid> = HashSet::new();
     let mut changed: HashSet<Uuid> = HashSet::new();
     let mut written: Vec<(Uuid, Uuid)> = vec![];
+    // existing entities' `id` rows; they count as written only if the batch
+    // changed something else of the entity
+    let mut rewritten_ids: Vec<(Uuid, Uuid)> = vec![];
 
     // Split ea (cardinality-one upsert) from non-ea; dedupe ea keeping the last
     // write per (entity, attr).
@@ -728,14 +732,15 @@ pub async fn insert_triples(
         .map_err(|e| translate_unique_violation(e, attrs))?;
         for row in rows {
             let (eid, aid): (Uuid, Uuid) = (row.get("entity_id"), row.get("attr_id"));
-            written.push((eid, aid));
-            if id_attr_ids.contains(&aid) {
-                if row.get::<bool, _>("inserted") {
-                    created.insert(eid);
-                }
-            } else {
+            if !id_attr_ids.contains(&aid) {
                 changed.insert(eid);
+            } else if row.get::<bool, _>("inserted") {
+                created.insert(eid);
+            } else {
+                rewritten_ids.push((eid, aid));
+                continue;
             }
+            written.push((eid, aid));
         }
     }
 
@@ -781,6 +786,11 @@ pub async fn insert_triples(
             changed.insert(eid);
         }
     }
+    written.extend(
+        rewritten_ids
+            .into_iter()
+            .filter(|(eid, _)| changed.contains(eid)),
+    );
 
     Ok(InsertResult {
         created,
