@@ -4,7 +4,8 @@
 // run 49764685297; and which date `$in` lists the legacy-date-in-list-iso
 // exception reads as unreadable for legacy (core fuzz seed 135073, scheduled
 // run 51383941407); and the barrier its held subscriptions wait on (core fuzz
-// seed 137220, scheduled run 52034379717).
+// seed 137220, scheduled run 52034379717). The two-defect exception also has
+// the forms core fuzz seed 138745 (scheduled run 52880954968) hit.
 import assert from "node:assert/strict";
 import { RAW_FRAME } from "./lib.mjs";
 import { VALUE_NS, compareValueEdges, proj, losslessParse, raw, settleSubs, socketQuery } from "./value-edges.mjs";
@@ -188,6 +189,72 @@ for (const [what, over, st] of [
   assert.equal(mismatches(over, st), 1, `still fails: ${what}`);
 }
 console.log("value-edges: legacy's unsent zero on a page missing an unreadable-date row is excused; every other difference still fails");
+
+// Seed 138745: a str-ordered page. The session kept null where "" and 1e-400
+// (0.0) were stored, and an unreadable date went onto an entity already on
+// the page, so legacy's fresh read has that entity with its old date.
+{
+  const S = { ...A, str: "a-str" };
+  const row = (e, { str = "s", n = num("1"), date = null } = {}) => [[e, S.id, e], [e, S.num, n], [e, S.str, str], [e, S.date, date]];
+  const strPage = (rows, end = "r5") => ({
+    triples: rows.flat(),
+    pageInfo: { [VALUE_NS]: { "start-cursor": ["r1", S.str, "z"], "end-cursor": [end, S.str, null] } },
+  });
+  const COMPACT = "20240615T100000Z";
+  // the page's rows with the three written values replaced; `last` is the row
+  // the uncached page (one longer) adds
+  const rows = ({ str = "", n = num("0.0"), date = COMPACT, other = {} } = {}) => [
+    row("r1", { str: "z" }), row("r2", { str }), row("r3", { n }), row("r4", { date, ...other }), row("r5", { str: null }),
+  ];
+  const last = row("r6", { str: null });
+  const cold = (over) => strPage([...rows(over), last], "r6");
+  const st = { k: "sub-final", label: "sub 2 settled", q: { [VALUE_NS]: { $: { order: { str: "desc" }, limit: 5 } } } };
+  // `stored`: what the writes stored; `fresh` / `session`: what legacy's
+  // fresh read and its session have instead
+  const run = ({ stored = {}, fresh = { date: null }, session = { str: null, n: null }, l = {}, r = {} } = {}) => {
+    const truth = strPage(rows(stored));
+    return mismatches(
+      {
+        r: { settled: truth, fresh: truth, cold: cold(stored), ...r },
+        l: {
+          settled: strPage(rows({ ...stored, ...fresh, ...session })),
+          fresh: strPage(rows({ ...stored, ...fresh })),
+          cold: cold(stored),
+          ...l,
+        },
+      },
+      st,
+    );
+  };
+  assert.equal(run(), 0, "seed 138745's shape");
+  assert.equal(run({ session: { str: null } }), 0, "an unsent empty string alone");
+  assert.equal(run({ fresh: { date: "2024-06-15" } }), 0, "the old date is a date, not null");
+  for (const [what, over] of [
+    ["the unsent string is not empty", { stored: { str: " " } }],
+    ["the unsent string is \"0\"", { stored: { str: "0" } }],
+    ["the unsent value is false", { stored: { str: false } }],
+    ["the unsent number is not zero", { stored: { n: num("1e-300") } }],
+    ["the session kept an old string, not null", { session: { str: "old" } }],
+    ["the session has the empty string where null is stored", { stored: { str: null }, session: { str: "" } }],
+    ["the stale date is one legacy reads", { stored: { date: "2024-06-15" } }],
+    ["the stale date was retracted", { stored: { date: null }, fresh: { date: COMPACT } }],
+    ["another value of the stale-date entity is stale too", { fresh: { date: null, other: { n: num("8") } } }],
+    ["a value of another entity is stale too", { fresh: { date: null, n: num("8") }, session: { str: null } }],
+    ["the stale-date entity has no date row", {
+      l: Object.fromEntries([["settled", { str: null, n: null }], ["fresh", {}]].map(([k, o]) => [k, strPage(rows(o).map((x) => x.filter(([e, a]) => !(e === "r4" && a === S.date))))])),
+    }],
+    ["legacy's fresh page-info differs", {
+      l: { settled: strPage(rows({ str: null, n: null, date: null }), "r4"), fresh: strPage(rows({ date: null }), "r4") },
+    }],
+    ["legacy's uncached page has the old date too", { l: { cold: cold({ date: null }) } }],
+    ["legacy's uncached page has no empty string either", { l: { cold: cold({ str: null }) } }],
+    ["this server's uncached page differs", { r: { cold: cold({ str: null }) } }],
+    ["this server's session is not its fresh read", { r: { freshMatches: false } }],
+  ]) {
+    assert.equal(run(over), 1, `still fails: ${what}`);
+  }
+}
+console.log("value-edges: the same for an unsent empty string and an unreadable date on a row the page keeps; neighbouring shapes still fail");
 
 // --- legacy-date-in-list-iso ------------------------------------------------
 

@@ -1119,12 +1119,14 @@ function prefixOf(page, longer, ns, limit) {
   return extra.length === 1 && longer?.pageInfo?.[ns]?.["end-cursor"]?.[0] === extra[0];
 }
 // Legacy sends a live query's refresh only when `(hash result)` moved
-// (query.clj, store.clj add-instaql-query!), and Clojure hashes nil, 0 and 0.0
-// all to 0: a session keeps `null` where the write stored a zero. Whether that
-// is all that separates `session` from `fresh` (the same query read again),
-// and it happened at least once.
-const isZero = (v) => v !== null && typeof v === "object" && "#num" in v && /^(d:)?-?0$/.test(String(v["#num"]));
-function onlyUnsentZeros(session, fresh) {
+// (query.clj, store.clj add-instaql-query!), and Clojure 1.12 hashes nil, 0,
+// 0.0, -0.0 and "" all to 0 (Murmur3 leaves a zero as it is): a session keeps
+// `null` where the write stored a zero or an empty string. Of the pools' other
+// strings only "\u0000" hashes to 0, which Postgres can't store; booleans
+// don't. Whether that is all that separates `session` from `fresh` (the same
+// query read again), and it happened at least once.
+const hashesLikeNull = (v) => v === "" || (v !== null && typeof v === "object" && "#num" in v && /^(d:)?-?0$/.test(String(v["#num"])));
+function onlyUnsentNullHashes(session, fresh) {
   if (!session?.triples || !fresh?.triples || session.triples.length !== fresh.triples.length) return false;
   if (canon(session.pageInfo) !== canon(fresh.pageInfo)) return false;
   const inFresh = new Set(fresh.triples.map(canon));
@@ -1134,19 +1136,29 @@ function onlyUnsentZeros(session, fresh) {
   return (
     kept.length > 0 &&
     kept.length === read.length &&
-    kept.every(([e, a, v]) => v === null && read.filter((t) => t[0] === e && t[1] === a && isZero(t[2])).length === 1)
+    kept.every(([e, a, v]) => v === null && read.filter((t) => t[0] === e && t[1] === a && hashesLikeNull(t[2])).length === 1)
   );
 }
-// Whether `page` is `truth` without the rows of entities whose stored date
-// string legacy's parser refuses (its invalidator drops that tx's WAL record,
-// so a cached page never learns of it), at least one, and nothing else.
-function missesOnlyUnreadableDates(page, truth, dateAttr) {
+// Whether `page` is `truth` as it was before writes of date strings legacy's
+// parser refuses (its invalidator drops that tx's WAL record, so a cached page
+// never learns of it), at least one, and nothing else: such a write's entity
+// is missing from the page, or is on it with only its `date` differing. With
+// no entity missing the page-info must agree too.
+function staleOnlyByUnreadableDates(page, truth, dateAttr) {
   const a = pageEntities(page);
   const b = pageEntities(truth);
-  if (![...a].every(([e, ts]) => b.get(e) === ts)) return false;
-  const missing = [...b.keys()].filter((e) => !a.has(e));
+  if (![...a.keys()].every((e) => b.has(e))) return false;
+  const stale = [...b.keys()].filter((e) => a.get(e) !== b.get(e));
+  const missing = stale.filter((e) => !a.has(e));
   const date = new Map((truth?.triples ?? []).filter((t) => t[1] === dateAttr).map((t) => [t[0], t[2]]));
-  return missing.length > 0 && missing.every((e) => LEGACY_UNREADABLE_DATES.has(date.get(e)));
+  const rest = (res, e) => canon(res.triples.filter((t) => t[0] === e && t[1] !== dateAttr).map(canon).sort());
+  const dates = (res, e) => res.triples.filter((t) => t[0] === e && t[1] === dateAttr).length;
+  return (
+    stale.length > 0 &&
+    stale.every((e) => LEGACY_UNREADABLE_DATES.has(date.get(e))) &&
+    stale.every((e) => !a.has(e) || (dates(page, e) === 1 && rest(page, e) === rest(truth, e))) &&
+    (missing.length > 0 || canon(page.pageInfo) === canon(truth.pageInfo))
+  );
 }
 const YIKES = "Yikes, something broke on our end! Sorry about that.";
 const WHERE_OPS = new Set(["in", "$in", "$not", "$ne", "$isNull", "$gt", "$gte", "$lt", "$lte", "$like", "$ilike", "$entityIdStartsWith"]);
@@ -1475,8 +1487,12 @@ export const VALUE_EXCEPTIONS = [
     // run 49764685297): the session kept `num: null` where an admin update
     // stored -0.0, and a later tx's `2024-167` date, which legacy's parser
     // refuses, never reached its cached page, so its fresh read of the page
-    // misses that entity too. Legacy's own uncached page has both writes and
-    // must hold every row of this server's session.
+    // misses that entity too. Core fuzz seed 138745 (run 52880954968) has the
+    // same two defects in their other forms: the unsent values are `""` and
+    // `1e-400` (stored as 0.0), and the `20240615T100000Z` date went onto an
+    // entity already on a str-ordered page, so the fresh read has the entity
+    // with its old date. Legacy's own uncached page has every write and must
+    // hold every row of this server's session.
     name: "legacy-unsent-zero-on-stale-page",
     fixed: false,
     matches: (st) => st.k === "sub-final",
@@ -1484,8 +1500,8 @@ export const VALUE_EXCEPTIONS = [
       const limit = pageLimit(st, plan);
       if (limit === undefined || l?.freshMatches !== false || !r?.freshMatches || !l.cold || !r.cold) return false;
       return (
-        onlyUnsentZeros(l.settled, l.fresh) &&
-        missesOnlyUnreadableDates(l.fresh, r.settled, plan.attrs.date) &&
+        onlyUnsentNullHashes(l.settled, l.fresh) &&
+        staleOnlyByUnreadableDates(l.fresh, r.settled, plan.attrs.date) &&
         prefixOf(r.settled, l.cold, plan.ns, limit) &&
         prefixOf(r.settled, r.cold, plan.ns, limit)
       );

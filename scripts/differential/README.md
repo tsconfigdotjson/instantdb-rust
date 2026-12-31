@@ -521,7 +521,10 @@ rotation doesn't run it twice).
   hash-order tie between `0` and `0.0` in an admin order, a legacy
   subscription page its shared query cache left stale (only when legacy's
   uncached page agrees with rust), and a legacy live result that differs
-  from legacy's own fresh read (only when rust's session equals that read);
+  from legacy's own fresh read (only when rust's session equals that read),
+  and both at once on one page: nulls the session kept for a stored zero or
+  `""` (Clojure hashes them like nil, so no refresh is sent) while the cached
+  page is stale by a date string legacy can't parse (seeds 132410 and 138745);
   a fixed-probe exception that stops firing fails the seed, counted only on
   a seed whose slice holds its probe. Legacy's refresh can register a removed
   query again, so a socket read answered `add-query-exists` on legacy for a
@@ -530,10 +533,10 @@ rotation doesn't run it twice).
   subscription report also prints what legacy's own fresh and uncached reads
   hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs fifty-two seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs fifty-three seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286, 135073 and 137220); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286, 135073, 137220 and 138745); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
