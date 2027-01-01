@@ -604,7 +604,10 @@ jobs:
           # 138745 (scheduled run 52880954968): 132410's two legacy defects on
           # one live page again, now an unsent `""` and 0.0 on a page whose
           # cached copy kept a row's date from before a string legacy can't parse.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286 135073 137220 138745"
+          # 138927 (scheduled run 53006138394): a rolled-back mixed lookup tx
+          # reordered a page both servers return whole, so only its start
+          # cursor differed; a fixed regression covers the shape on every seed.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286 135073 137220 138745 138927"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
