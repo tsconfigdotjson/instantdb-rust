@@ -185,6 +185,60 @@ export function cutRolledBack(legacy, rust, { entities, deleted, refAttrIds, roo
   return [side(legacy, rust), side(rust, legacy)];
 }
 
+// A page cursor names the row at the edge of its page, so a rolled-back write
+// that reorders a page's own rows moves its cursors even when both servers
+// return the same rows (nightly seed 138927: tx 208 sets #22.tnum to 7 through
+// its `id` lookup; at slot 232 both pages hold #22, #27 and #26, but the first
+// of them is #22 (1) on legacy and #27 (1) here). cutRolledBack can't see
+// that: page-info is not a triple. Returns copies of one page's two results
+// with the differing cursors blanked on both sides, or null when none differs
+// or one of them is not explained. Explained means
+//   - both cursors are on the order attr, and at least one names a mover, an
+//     entity a rolled-back tx wrote an order / where attr of (or deleted):
+//     rows neither server moved keep their relative order;
+//   - each server's cursor is right for its own page: it names the first
+//     (start) or last (end) of the page's roots by that server's own values,
+//     nulls first and ties by entity id (all reversed under desc), and holds
+//     that row's value.
+// `rank` turns an order value into a number (null stays null); a value it
+// can't rank explains nothing. The caller still compares everything else.
+export function cutRolledBackCursors(legacy, rust, { movers, rootIdAttr, orderAttr, dir, rank }) {
+  const kinds = ["start-cursor", "end-cursor"];
+  const differing = kinds.filter((k) => canon(legacy?.pageInfo?.[k]) !== canon(rust?.pageInfo?.[k]));
+  if (!differing.length) return null;
+  const ranked = (v) => v === null || Number.isFinite(rank(v));
+  const byOrder = (a, b) => {
+    if (a.v !== b.v) return a.v === null ? -1 : b.v === null ? 1 : a.v - b.v;
+    return a.e < b.e ? -1 : a.e > b.e ? 1 : 0;
+  };
+  // the page's roots in display order, or null when one can't be placed
+  const ordered = ({ triples }) => {
+    const roots = [];
+    for (const e of new Set(triples.filter(([, a]) => a === rootIdAttr).map(([e]) => e))) {
+      const values = triples.filter((t) => t[0] === e && t[1] === orderAttr).map((t) => t[2]);
+      if (values.length !== 1 || !ranked(values[0])) return null;
+      roots.push({ e, v: values[0] === null ? null : rank(values[0]) });
+    }
+    roots.sort(byOrder);
+    return dir === "desc" ? roots.reverse() : roots;
+  };
+  const sides = [legacy, rust].map((res) => ({ info: res.pageInfo, roots: ordered(res) }));
+  if (sides.some(({ info, roots }) => !info || !roots?.length)) return null;
+  for (const k of differing) {
+    const cursors = sides.map(({ info }) => info[k]);
+    if (!cursors.every((c) => Array.isArray(c) && c[1] === orderAttr && ranked(c[2]))) return null;
+    if (!cursors.some(([e]) => movers.has(canon(e)))) return null;
+    const right = sides.every(({ roots }, i) => {
+      const edge = k === "start-cursor" ? roots[0] : roots.at(-1);
+      const [e, , v] = cursors[i];
+      return edge.e === e && edge.v === (v === null ? null : rank(v));
+    });
+    if (!right) return null;
+  }
+  const blank = Object.fromEntries(differing.map((k) => [k, null]));
+  return [legacy, rust].map((res) => ({ ...res, pageInfo: { ...res.pageInfo, ...blank } }));
+}
+
 export function diffLeaves(a, b, segs = [], out = []) {
   if (canon(a) === canon(b)) return out;
   if (Array.isArray(a) && Array.isArray(b)) {

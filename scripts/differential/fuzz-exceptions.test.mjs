@@ -1,9 +1,9 @@
 // Self-test for fuzz-exceptions.mjs, the parts of fuzz.mjs's documented
-// exceptions that nightly seeds 131903, 131915, 131924, 132259, 132263 and
-// 134286 and fuzz-perms seed 111460 shaped. Pins those shapes and, above all, what must keep failing.
+// exceptions that nightly seeds 131903, 131915, 131924, 132259, 132263,
+// 134286 and 138927 and fuzz-perms seed 111460 shaped. Pins those shapes and, above all, what must keep failing.
 import assert from "node:assert/strict";
-import { canon } from "./lib.mjs";
-import { cutRolledBack, hollowProjection, hollowTriples, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
+import { canon, dateInstant } from "./lib.mjs";
+import { cutRolledBack, cutRolledBackCursors, hollowProjection, hollowTriples, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, skippedByTruncatedCursor, withoutFields } from "./fuzz-exceptions.mjs";
 
 const ids = new Set(["fuzz.id", "profile.id"]);
 const refs = new Set(["fuzz.tags"]);
@@ -209,5 +209,60 @@ assert.deepEqual(skippedByTruncatedCursor([1.5], [["e1", 1.5]], "asc"), [], "the
 assert.deepEqual(skippedByTruncatedCursor([-0.5], [["e1", -1.5], ["e2", null], ["e3", undefined]], "asc"), [], "a row not tied with the cursor");
 assert.deepEqual(skippedByTruncatedCursor([null, null], [["e1", null]], "asc"), [], "no fractional cursor");
 assert.deepEqual(skippedByTruncatedCursor([-1], [["e1", -1]], "asc"), [], "a whole ms is exact");
+
+// --- seed 138927 slot 232: tx 208 sets #22.tnum to 7 and is rolled back on
+// legacy, so the same three rows start at #22 there and at #27 here
+const number = (v) => (typeof v === "number" ? v : NaN);
+// rows: [entity, order value] in any order; the cursors default to the page's
+// own first and last row as listed
+const cursorPage = (rows, { start = rows[0], end = rows.at(-1), attr = "tnum", ...flags } = {}) => ({
+  triples: rows.flatMap(([e, v]) => [[e, "fuzz.id", e], ...(v === undefined ? [] : [[e, "tnum", v]])]),
+  pageInfo: {
+    "start-cursor": [start[0], attr, start[1], "<ts>"],
+    "end-cursor": [end[0], attr, end[1], "<ts>"],
+    "has-next-page?": false,
+    "has-previous-page?": true,
+    ...flags,
+  },
+});
+const cursorScope = { movers: new Set([canon("f22")]), rootIdAttr: "fuzz.id", orderAttr: "tnum", dir: "asc", rank: number };
+const cutCursors = (l, r, sc = {}) => cutRolledBackCursors(l, r, { ...cursorScope, ...sc });
+const legacy232 = [["f22", 1], ["f27", 1], ["f26", 100]];
+const rust232 = [["f27", 1], ["f22", 7], ["f26", 100]];
+const cut232 = cutCursors(cursorPage(legacy232), cursorPage(rust232));
+for (const res of cut232) {
+  assert.equal(res.pageInfo["start-cursor"], null, "the moved cursor is blanked");
+  assert.deepEqual(res.pageInfo["end-cursor"], ["f26", "tnum", 100, "<ts>"], "the other one is still compared");
+}
+const nested232 = (rows) => {
+  const res = cursorPage(rows);
+  return { ...res, triples: [...res.triples, ["o31", "owner.id", "o31"], ["f00", "tnum", -5]] };
+};
+assert.ok(cutCursors(nested232(legacy232), nested232(rust232)), "a nested row is no root");
+assert.ok(cutCursors(cursorPage([...legacy232].reverse()), cursorPage([...rust232].reverse()), { dir: "desc" }), "descending, where the end cursor moves");
+assert.ok(cutCursors(cursorPage([["f22", null], ["f21", 0]]), cursorPage([["f21", 0], ["f22", 7]])), "nulls sort first; both cursors move");
+assert.ok(cutCursors(cursorPage([["f21", 0], ["f22", null]]), cursorPage([["f22", 7], ["f21", 0]]), { dir: "desc" }), "and last under desc");
+assert.ok(
+  cutCursors(cursorPage([["f22", "2000-01-01T00:00:00Z"], ["f27", 1704067200000]]), cursorPage([["f27", 1704067200000], ["f22", "2024-06-15"]]), { rank: dateInstant }),
+  "dates sort by instant",
+);
+const flagged = cutCursors(cursorPage(legacy232, { "has-next-page?": true }), cursorPage(rust232));
+assert.notEqual(canon(flagged[0].pageInfo), canon(flagged[1].pageInfo), "a flag difference is still there");
+// everything else is a real divergence
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(legacy232)), null, "no cursor differs");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232), { movers: new Set() }), null, "no rolled-back write");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232), { movers: new Set([canon("f26")]) }), null, "neither cursor names a mover");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(legacy232, { start: ["f27", 1] })), null, "this server's cursor skips its own first row");
+assert.equal(cutCursors(cursorPage(rust232, { start: ["f22", 7] }), cursorPage(rust232)), null, "nor may legacy's");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232, { start: ["f27", 2] })), null, "a cursor with another value than its row");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232, { start: ["f28", 1] })), null, "a cursor to a row the page doesn't hold");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232, { attr: "fuzz.id" })), null, "a cursor on another attr");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232, { end: ["f22", 7] })), null, "one cursor right, the other wrong");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232), { dir: "desc" }), null, "the wrong direction");
+assert.equal(cutCursors(cursorPage([["f27", 1], ["f22", 1]]), cursorPage([["f27", 1], ["f22", 7]])), null, "only the end cursor's value differs, and legacy's tie is in the wrong order");
+assert.equal(cutCursors(cursorPage([["f22", "a"], ["f27", "b"]]), cursorPage([["f27", "b"], ["f22", "c"]])), null, "a value the harness can't rank");
+assert.equal(cutCursors(cursorPage([...legacy232, ["f28", undefined]], { end: ["f26", 100] }), cursorPage(rust232)), null, "a root without the order value");
+assert.equal(cutCursors(cursorPage(legacy232), { ...cursorPage(rust232), pageInfo: null }), null, "no page-info on one side");
+assert.equal(cutCursors(cursorPage(legacy232), cursorPage(rust232, { "start-cursor": null })), null, "a missing cursor");
 
 console.log("fuzz-exceptions self-test passed");

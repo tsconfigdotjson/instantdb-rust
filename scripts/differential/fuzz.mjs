@@ -45,6 +45,7 @@ import {
   canon,
   connect,
   connectSse,
+  dateInstant,
   isFixedId,
   makeIdFactory,
   normalize,
@@ -52,7 +53,7 @@ import {
   uuid,
 } from "./lib.mjs";
 import { buildValueEdges, compareValueEdges, runValueEdges } from "./value-edges.mjs";
-import { cutRolledBack, hollowProjection, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
+import { cutRolledBack, cutRolledBackCursors, hollowProjection, mixedLookupShape, namedByTx, pinLeaves, rolledBackClaims, stepEntity, withoutFields } from "./fuzz-exceptions.mjs";
 
 const appIdLegacy = process.argv[2];
 const appIdRust = process.argv[3];
@@ -1300,6 +1301,49 @@ function buildScript() {
       ["delete-entity", claimedProfile, PROFILE],
     ),
   );
+
+  // Fixed regression from nightly seed 138927: a rolled-back mixed lookup tx
+  // reorders a page both servers return whole, so only its cursor moves. Four
+  // rows hold tnum 0, 1, 1, 100; the second tx sets the first 1 to 7 (legacy
+  // rolls it back). The last three are then the same rows on both servers,
+  // but start at the written row on legacy and at the other 1 here (checked
+  // below as ROLLED-BACK CURSOR). Ids and place as above.
+  const cursorRows = [0, 1, 1, 100].map((tnum) => [mk(), tnum]);
+  const cursorLookupCreated = mk();
+  const cursorTag = `rolled-back-cursor-${seed}`;
+  script.splice(
+    script.length - 4,
+    0,
+    tx(
+      ...cursorRows.flatMap(([e, tnum]) => [
+        ["add-triple", e, attrs.id, e],
+        ["add-triple", e, attrs.typedNum, tnum],
+        ["add-triple", e, attrs.typedStr, cursorTag],
+      ]),
+    ),
+    tx(
+      ["add-triple", [attrs.id, cursorRows[1][0]], attrs.typedNum, 7],
+      ["add-triple", [attrs.profileId, cursorLookupCreated], attrs.profileBio, "c"],
+      ["delete-entity", cursorLookupCreated, PROFILE],
+    ),
+    {
+      kind: "paginate",
+      regression: true,
+      rolledBackCursor: { legacy: cursorRows[1][0], rust: cursorRows[2][0] },
+      ns: NS,
+      key: "tnum",
+      dir: "asc",
+      size: 3,
+      modifier: "last",
+      backwards: true,
+      offset: 0,
+      where: { tstr: cursorTag },
+      nested: null,
+      inclusive: false,
+      adminSse: false,
+    },
+    tx(...cursorRows.map(([e]) => ["delete-entity", e, NS])),
+  );
   return script;
 }
 
@@ -2298,6 +2342,68 @@ const maskRolledBack = (l, r) => {
   return [l, r];
 };
 
+// The movers of a read: the entities a rolled-back tx wrote one of its order /
+// where attrs on, or deleted from its namespace by direct id. Only they sort
+// or match differently on the two servers.
+function rolledBackMovers(ns, orderLabel, where) {
+  const whereLabels = new Set();
+  for (const [k] of whereEntries(where ?? {})) {
+    if (k.startsWith("$") || k === "or" || k === "and") continue;
+    whereLabels.add(k.split(".")[0]);
+  }
+  const readLabels = new Set([orderLabel, ...whereLabels]);
+  const movers = new Set();
+  for (const label of readLabels) for (const e of rolledBackWrites.get(attrIdOf(ns, label)) ?? []) movers.add(e);
+  const deleted = rolledBackDeletes.get(ns) ?? new Set();
+  for (const e of deleted) movers.add(e);
+  return { movers, deleted, whereLabels, readLabels };
+}
+
+// A page walk whose rows differ only by rolled-back entities, as
+// maskRolledBack allows, but whose page cursors differ too, because a mover
+// sits at a page's edge on one server and not on the other (nightly seed
+// 138927, slot 232). The cursors that `cutRolledBackCursors` proves right for
+// each server's own page are blanked; then the whole walk, the inclusive page
+// and every page flag included, must match under the usual mask. Only orders
+// whose values the harness can rank qualify, so not serverCreatedAt or a
+// string.
+const ORDER_RANKS = {
+  tnum: (v) => (typeof v === "number" ? v : NaN),
+  tpage: (v) => (typeof v === "number" ? v : NaN),
+  tbool: (v) => (typeof v === "boolean" ? Number(v) : NaN),
+  tdate: dateInstant,
+};
+const rolledBackCursorSlots = [];
+function rolledBackCursorShift(l, r) {
+  const op = script[l?.i];
+  if (l?.i !== r?.i || op?.kind !== "paginate" || l.error || r.error) return false;
+  const rank = ORDER_RANKS[op.key];
+  const { movers } = rolledBackMovers(op.ns, op.key, op.where);
+  if (!rank || !movers.size || l.pages.length !== r.pages.length) return false;
+  const scope = { movers, rootIdAttr: attrIdOf(op.ns, "id"), orderAttr: attrIdOf(op.ns, op.key), dir: op.dir, rank };
+  let moved = false;
+  const cutPage = (a, b) => {
+    const cut = a?.result && b?.result && cutRolledBackCursors(a.result, b.result, scope);
+    if (!cut) return [a, b];
+    moved = true;
+    return [{ ...a, result: cut[0] }, { ...b, result: cut[1] }];
+  };
+  const pages = l.pages.map((p, k) => cutPage(p, r.pages[k]));
+  const inclusive = cutPage(l.inclusivePage, r.inclusivePage);
+  if (!moved) return false;
+  const side = (entry, k) => ({
+    ...entry,
+    pages: pages.map((p) => p[k]),
+    ...(entry.inclusivePage ? { inclusivePage: inclusive[k] } : {}),
+  });
+  const [maskedL, maskedR] = maskRolledBack(side(l, 0), side(r, 1));
+  if (canon(maskedL) !== canon(maskedR)) return false;
+  exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] = (exceptionHits[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? 0) + 1;
+  rolledBackCursorSlots.push(l.i);
+  console.log(`rolled-back mixed-lookup write moved a page cursor of ${op.key} at slot ${l.i}; each is the edge of its own server's page`);
+  return true;
+}
+
 // A window read (a page walk, or a query with limit / first / last /
 // offset) ordered or filtered by an attr a rolled-back mixed lookup tx
 // wrote: the rolled-back entity sorts (or matches) by its old value on
@@ -2346,19 +2452,9 @@ function rolledBackWindowShift(l, r) {
     where = $.where;
   } else return false;
   const attrOf = (label) => attrIdOf(ns, label);
-  const whereLabels = new Set();
-  for (const [k] of whereEntries(where ?? {})) {
-    if (k.startsWith("$") || k === "or" || k === "and") continue;
-    whereLabels.add(k.split(".")[0]);
-  }
-  const readLabels = new Set([orderLabel, ...whereLabels]);
-  // the movers: entities a rolled-back tx wrote one of the read's order /
-  // filter attrs on. Each can move in or out of the window by one position,
-  // so it bounds how many rows only one side may hold.
-  const movers = new Set();
-  for (const label of readLabels) for (const e of rolledBackWrites.get(attrOf(label)) ?? []) movers.add(e);
-  const deleted = rolledBackDeletes.get(ns) ?? new Set();
-  for (const e of deleted) movers.add(e);
+  // each mover can move in or out of the window by one position, so they
+  // bound how many rows only one side may hold
+  const { movers, deleted, whereLabels, readLabels } = rolledBackMovers(ns, orderLabel, where);
   if (!movers.size) return false;
   // only a mover on a filtered attr, or a deleted row, changes how many rows
   // match; one that only reorders leaves every page the same size
@@ -2464,7 +2560,7 @@ for (let i = 0; i < n; i++) {
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
       continue;
     }
-    if (rolledBackWindowShift(l, r)) {
+    if (rolledBackCursorShift(l, r) || rolledBackWindowShift(l, r)) {
       adminTaintedFrom = Math.min(adminTaintedFrom, l?.i ?? Infinity);
       continue;
     }
@@ -2718,6 +2814,26 @@ for (const [slot, label] of [
   if (!rolledBackHit || !claimHit || !heldBy) {
     console.error(
       `ROLLED-BACK CLAIM CASE FAILED at slot ${claimSlot}: rollback hit=${rolledBackHit}, claim hit=${claimHit}, ` +
+        `legacy=${JSON.stringify(l)}, rust=${JSON.stringify(r)}`,
+    );
+    mismatches++;
+  }
+}
+// The fixed rolled-back cursor regression (nightly seed 138927): the tx must
+// hit the rollback exception and the walk the cursor one, with the first page
+// starting at the written row on legacy and at the row tied with its old value
+// here.
+{
+  const readSlot = script.findIndex((op) => op.rolledBackCursor);
+  const expected = script[readSlot].rolledBackCursor;
+  const startOf = (entry) => entry?.pages?.[0]?.result?.pageInfo?.["start-cursor"]?.[0];
+  const l = legacy.queryResults[readSlot];
+  const r = rust.queryResults[readSlot];
+  const rolledBackHit = (exceptionSlots[MIXED_LOOKUP_ROLLBACK_EXCEPTION] ?? []).includes(readSlot - 1);
+  const cursorHit = rolledBackCursorSlots.includes(readSlot);
+  if (!rolledBackHit || !cursorHit || startOf(l) !== expected.legacy || startOf(r) !== expected.rust) {
+    console.error(
+      `ROLLED-BACK CURSOR CASE FAILED at slot ${readSlot}: rollback hit=${rolledBackHit}, cursor hit=${cursorHit}, ` +
         `legacy=${JSON.stringify(l)}, rust=${JSON.stringify(r)}`,
     );
     mismatches++;
