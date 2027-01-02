@@ -870,7 +870,7 @@ function buildScript() {
   const lookupRegressionId = mk();
   // { name, tx, read, holds }: legacy must have needed the replay of `tx`,
   // both servers must have committed it, and `holds` must be true of both
-  // servers' answers to `read`, a later op
+  // servers' answers to `read`, a later op (no `read`: nothing more to show)
   const replayCases = (script.replayCases = []);
   const lookupRegressionTx = {
     kind: "tx",
@@ -2377,7 +2377,7 @@ if (legacy.replayed.length) exceptionHits[LOOKUP_DELETE_EXCEPTION] = legacy.repl
 for (const slot of legacy.replayed) {
   console.log(`legacy refused the create-then-delete through a lookup at slot ${slot}; replayed to it with the direct id`);
 }
-for (const { name, tx, read, holds } of script.replayCases) {
+for (const { name, tx, read, holds = () => true } of script.replayCases) {
   const slot = script.indexOf(tx);
   const wasReplayed = legacy.replayed.includes(slot);
   const committed = [legacy, rust].every((s) => s.queryResults[slot]?.tx === "ok");
