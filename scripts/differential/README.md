@@ -297,68 +297,28 @@ rotation doesn't run it twice).
   first (the created entity's id is random), `record-not-unique` or the
   `lookup` refusal; this server always refuses the rename first, and its
   message is pinned. `lookup-created-entity-deleted-in-same-tx`: an
-  `id`-attr lookup creates an entity that a later `delete-entity` in the
-  same tx removes; legacy's post-create checks fetch the lookups back after
-  the writes, can no longer resolve it, and refuse the tx with
-  "Could not find the entity for this lookup", while this server commits
-  the create and delete (same final state). That is the post-create lookup
-  bug documented in docs/PARITY.md, so the exception pins legacy's refusal
-  and this server's `tx: ok` instead of copying it. Every seed appends that
-  create-then-delete tx as a fixed regression and makes the run fail unless
-  the exception fires; it also appends a truly missing link-value lookup
-  (without a same-tx create/delete) as a negative control, which must stay
-  a strict two-sided validation error and must not be covered by the
-  exception. The same shape with unrelated writes (nightly seed 32063) has
-  its own `lookup-created-entity-deleted-with-other-writes` exception: legacy
-  rolls the whole tx back while this server commits every step. It records the
-  exact entity ids the matched tx wrote or deleted by direct id or `id`-attr
-  lookup; later reads are compared with only those entities' triples masked,
-  so changed values and page membership/order shifts from the rollback are
-  accepted while every other entity, query shape and error stays strict. A
-  non-id lookup step (seed 31299's 400-round shape) names no entity
-  statically, so the harness resolves it with a where query on each server
-  right before the tx; its target is masked too only when both servers
-  resolved it to the same scenario-chosen entity (nightly seed 32446: tx140
-  deep-merged `profile[lookup('handle', 'h0')].bio`, legacy rolled it back,
-  and a nested page walk at slot 177 read the bio Rust had committed). An
-  unresolved lookup masks nothing and later reads stay strict. The generator
-  keeps producing both the pure and mixed shapes, and every seed appends a
-  fixed mixed regression with an unrelated write and a non-id lookup step,
-  plus seed 32446's shape: an `id`-attr lookup that creates a fresh entity
-  the tx deletes, next to a deep-merge through the helper's handle lookup,
-  followed by a read of the helper. The run fails unless that tx hits the
-  exception, the helper resolves and is masked, and the read still shows
-  legacy without the bio and this server with it. The tx may also delete
-  other entities by direct id (nightly seed 131903's tx 393 deletes fuzz
-  #27): legacy keeps those rows, so they are masked like its other writes and
-  count as movers of every window over their namespace. A delete takes the
-  links to its entity with it, so those links are cut on both sides too, and
-  a nested row only one side returned is cut when nothing but a cut link
-  reaches it (`cutRolledBack`; nightly seed 132263: #22's link to the deleted
-  profile #39, and tag #34 under #23). A root of the query is never cut that
-  way.
-  Such a write can also move a page's cursor without changing its rows:
-  nightly seed 138927's tx 208 set #22's `tnum` from 1 to 7, and at slot 232
-  both servers returned #22, #27 and #26, starting at #22 on legacy and at #27
-  here. `rolledBackCursorShift` accepts differing cursors on a `tnum`,
-  `tpage`, `tbool` or `tdate` walk only when one of the two names an entity a
-  rolled-back tx wrote an order or where attr of (or deleted), and each
-  server's cursor is the first or last row of its own page by its own values
-  (`cutRolledBackCursors`); the rest of the walk, page flags included, must
-  match under the usual mask. Every seed appends the shape as a fixed
-  regression, which must start at the written row on legacy and at the row
-  tied with its old value here.
-  A later write can depend on what such a tx left behind: nightly seed
-  134286's tx 187 also linked #23 to profile #37 through the unique `profile`
-  link, so tx 249, which links #26 to #37, commits on legacy and is
-  `record-not-unique` here. `unique-value-held-by-rolled-back-write` accepts
-  that pair of replies only when this server's message names a value a
-  recorded rolled-back tx gave to another entity and no step this server
-  committed since may have released (`rolledBackClaims`); legacy's writes of
-  the refused tx are then masked like the rolled-back ones. The opposite pair
-  (legacy refuses, this server commits) still fails. Every seed appends the
-  shape as a fixed regression, whose read must show the profile linked from
-  the claimant on legacy and from the holder here.
+  `id`-attr lookup creates an entity that a `delete-entity` in the same tx
+  removes; legacy's post-create checks fetch the lookups back after the
+  writes, can no longer resolve it, and roll the whole tx back with "Could
+  not find the entity for this lookup", while this server commits it
+  (docs/PARITY.md). Only for that shape and that exact refusal, the harness
+  sends legacy the same steps again with the direct id in the lookup's place
+  (`directIdReplay`), and that second reply is the slot's outcome, compared
+  with this server's strictly. Both databases then hold the same rows, so
+  nothing after the tx is masked, whatever it reads or writes: the rest of
+  the seed and its admin mirrors stay strict, and a refused replay fails
+  unless this server refused the tx alike. Until nightly seed 139268 the
+  harness left the two databases different and excused what followed, one
+  consequence at a time: the rolled-back entities' rows (seeds 32063, 32446,
+  131903, 132263), windows and cursors they moved (129233, 130445, 138927)
+  and a unique value only one server held (134286). In 139268 tx 136 also
+  deleted #21, so tx 139's update-mode write of #21 committed on legacy alone
+  and eighteen slots differed. Every seed appends the two-step shape,
+  one with a write through another lookup, and the shapes of 134286, 138927
+  and 139268; for each, the seed fails unless legacy needed the replay, both
+  servers committed the tx, and the op after it shows its writes on both
+  (`REPLAY CASE`). A truly missing link-value lookup is the negative control:
+  a strict two-sided validation error that must not be replayed.
   The shape matcher, the leaf pinning and the admin projection check below
   live in `fuzz-exceptions.mjs`, pinned by `fuzz-exceptions.test.mjs`.
   Two more fixed mixed-invalid batches cover nightly seed 31255:
@@ -388,8 +348,8 @@ rotation doesn't run it twice).
   pair (true/false or false/true). fuzz-perms applies the same exception to
   exactly those flags of those branches (`stringFlagBranches`). The pinned
   flags are taken out first and whatever else differs on that page goes
-  through the other checks, so a page can carry this defect and a rolled-back
-  entity at once (nightly seed 131915 slot 348).
+  through the other checks, so a page can carry this defect and another
+  documented one at once (nightly seed 131915 slot 348).
   `admin-fields-hide-links` (the admin `/admin/query` mirror): legacy joins a
   nested form to its parent's `fields` rows, so an entity with no `id` triple
   and none of the projected attrs loses its nested links (nightly seed 131924
@@ -417,9 +377,8 @@ rotation doesn't run it twice).
   the same tx creates. Legacy refuses it ("Could not find the entity for
   this lookup", a post-create check bug listed in docs/PARITY.md) and this
   server links it, after which the two states would differ for the rest of
-  the seed. The id-attr lookup + delete shape is still generated in both its
-  pure and mixed forms; the exceptions above cover the lookup refusal and the
-  mixed form's rolled-back entities.
+  the seed. The id-attr lookup + delete shape is still generated, alone and
+  next to other writes; the replay above covers it.
   **Admin SDK HTTP coverage rides every fuzz seed** (no extra seed or CI leg,
   so the leg inventory and the coverage baseline are unchanged). With the
   plain app admin token (no impersonation) the same generated queries are
@@ -544,10 +503,10 @@ rotation doesn't run it twice).
   subscription report also prints what legacy's own fresh and uncached reads
   hold.
   `node fuzz.mjs <app> <app> <token> [seed] [rounds]`. Every PR and push
-  runs fifty-four seeds at 400 rounds (42, 99, the nightly's original 1-10
+  runs fifty-five seeds at 400 rounds (42, 99, the nightly's original 1-10
   and the regression seeds 31201, 31255, 31299, 31586, 31642, 32047, 32063,
   32139, 32141, 32446, the value-edge `$in` seeds 32741, 32747, 32755,
-  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286, 135073, 137220, 138745 and 138927); the nightly (`schedule` in ci.yml, or a manual run with
+  32756, 32758 and 32759, 128235, 128258, 128362, 128465 and 129233, and the value-edge seeds 130167, 130175, 130199, 130211, 130234, 130235, 130445, 130457, 130463 and 131581, and 131903, 131915, 131924, 132259, 132263, 132410, 134286, 135073, 137220, 138745, 138927 and 139268); the nightly (`schedule` in ci.yml, or a manual run with
   the `nightly` input) runs the same seeds at 400 rounds plus 40 fresh seeds
   (`FUZZ_FRESH_SEEDS` `fuzz:40`, see "Scheduled runs and fresh seeds").
   `run.sh` runs every seed and lists the failing ones at the end.
@@ -796,17 +755,20 @@ rotation doesn't run it twice).
   legacy coerces `$not` / `$ne` into (the `$not` branch plus `$isNull`
   branches): `{p2: {$not: x}}` on the unindexed p2 matches a stored-null p2
   through both, so only that null p2 triple is left out (seed 108282 op 473,
-  a `last` walk with `fields: ["p1"]`). `fuzz.mjs` (`pagedWhereOnly`)
+  a `last` walk with `fields: ["p1"]`). A nested form ships its link's target
+  only when its own where matches: under a nested `owner` where `{name: "cy"}`
+  an owner named otherwise can only come from the where row, so that name is
+  left out and "cy" is still compared (seed 111770 op 165). `fuzz.mjs` (`pagedWhereOnly`)
   treats a paginated where path through a link that reaches several
   entities (has-many, or a reverse link) the same way, since the entity
   then has a where row per linked entity; a has-many link's triples aren't
   among an entity's own (cardinality-one) triples, so only the where row or
   a nested form ships them.
   `node fuzz-perms.mjs <app> <app> <token> [seed] [rounds]`; seeds 7, 8, 9,
-  17, 108282, 108291, 108432 and 111460 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
+  17, 108282, 108291, 108432, 111460 and 111770 at 120 rounds per PR (`FUZZ_PERMS_SEEDS` /
   `FUZZ_PERMS_ROUNDS`), those plus 12 fresh seeds at 300 nightly,
-  `FUZZ_PERMS_JOBS` at a time (4 at both depths: PR spreads its eight seeds
-  over two legs, nightly runs four per leg per wave).
+  `FUZZ_PERMS_JOBS` at a time (5 at both depths: PR spreads its nine seeds
+  over two legs, nightly its twenty-one over five, one wave per leg).
 - `fuzz-presence.mjs` — seeded rooms / presence sequences over several
   concurrent sessions: two old clients (`@instantdb/core` 0.17.5), two modern
   clients (0.21.0 / 0.22.76, the latter also exercising array frames), two

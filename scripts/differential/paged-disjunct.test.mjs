@@ -67,4 +67,16 @@ assert.equal(keeps(linkNot, ["e", "a-owner", "o", 1]), false);
 assert.equal(keeps(linkNot, ["o", "a-name", "bob", 1]), false);
 assert.equal(keeps(linkNot, ["e", "a-p1", "x", 1]), true);
 
+// --- seed 111770 op 165: the nested owner form has a where of its own, so it
+// ships no "bob"; that name comes with the `or`'s second branch alone
+const orWhere = { $: { order: { tnum: "asc" }, limit: 4, where: { or: [{ tnum: { $gt: 1 } }, { "owner.name": "bob" }] } }, owner: { $: { where: { name: "cy" } } } };
+assert.equal(keeps(orWhere, ["o", "a-name", "bob", 1]), false, "the where row's name: plan-dependent");
+assert.equal(keeps(orWhere, ["o", "a-name", "cy", 1]), true, "the nested form ships the name it asks for");
+assert.equal(keeps(orWhere, ["e", "a-owner", "o", 1]), true, "the link is the entity's own triple");
+assert.equal(keeps(orWhere, ["e", "a-tnum", 7, 1]), true);
+assert.equal(keeps({ ...orWhere, owner: {} }, ["o", "a-name", "bob", 1]), true, "a nested form without a where ships every name");
+assert.equal(keeps({ ...orWhere, owner: { $: { where: { name: { $ne: "cy" } } } } }, ["o", "a-name", "bob", 1]), false, "any other nested where");
+assert.equal(only({ $: { order: { tnum: "asc" }, limit: 4, where: { "owner.name": "bob" } }, owner: orWhere.owner }), null, "no disjunction: one where row, compared");
+assert.equal(only({ ...orWhere, $: { where: orWhere.$.where } }), null, "not paginated: both branches ship");
+
 console.log("paged-disjunct self-test passed");
