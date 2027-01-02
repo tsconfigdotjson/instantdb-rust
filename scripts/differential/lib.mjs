@@ -1845,8 +1845,14 @@ export function stripDivertedSubs(l, r, diverted, rustFresh) {
 // form has nothing to leave out. A one-segment `$not` / `$ne` is narrower:
 // its two branches overlap only on a stored null (a cardinality-one attr
 // holding any other value has no `$isNull` match), so only that attr's null
-// triple is left out. Every entity, its other triples and the page-info are
-// still compared.
+// triple is left out. A link's target ships with the nested form, unless that
+// form has a where of its own: the target is then the where row's alone
+// unless it matches. Under `owner: {$: {where: {name: "cy"}}}` a name other
+// than "cy" is left out (fuzz-perms seed 111770 op 165: `or: [{tnum: {$gt:
+// 1}}, {"owner.name": "bob"}]` over an entity matching both, where legacy kept
+// the second branch's row and with it the owner's name). Under any other
+// nested where every value is. Every entity, its other triples and the
+// page-info are still compared.
 //   form: the top-level form ({$: {...}, <link>: {...}})
 //   pathAttrs: where path -> the attr ids along it ("owner.name" -> [link, name])
 //   indexedPaths: where paths whose final attr is indexed
@@ -1857,7 +1863,15 @@ export function pagedDisjunctOnly(form, pathAttrs, indexedPaths, link) {
   if (!$?.where || !paginated) return null;
   const drop = new Set();
   const dropNull = new Set();
-  const kept = (path, k) => (k === 0 ? !$.fields || $.fields.includes(path.split(".")[0]) : !!form[link]);
+  const dropOthers = new Map(); // attr id -> the one value the nested form ships
+  const nestedWhere = form[link]?.$?.where;
+  const kept = (path, k) => (k === 0 ? !$.fields || $.fields.includes(path.split(".")[0]) : !!form[link] && !nestedWhere);
+  const leaveOut = (path, id, k) => {
+    if (kept(path, k)) return;
+    const shipped = k > 0 ? nestedWhere?.[path.split(".")[k]] : undefined;
+    if (typeof shipped === "string" && Object.keys(nestedWhere).length === 1) dropOthers.set(id, shipped);
+    else drop.add(id);
+  };
   const visit = (where, inOr) => {
     for (const [path, v] of Object.entries(where ?? {})) {
       if (path === "or" || path === "and") {
@@ -1868,17 +1882,16 @@ export function pagedDisjunctOnly(form, pathAttrs, indexedPaths, link) {
       const not = "$not" in op || "$ne" in op;
       const multi = path.includes(".");
       if (inOr || (multi && (not || op.$isNull === true))) {
-        (pathAttrs[path] ?? []).forEach((id, k) => {
-          if (!kept(path, k)) drop.add(id);
-        });
+        (pathAttrs[path] ?? []).forEach((id, k) => leaveOut(path, id, k));
       } else if (not && !multi && !indexedPaths.includes(path) && !kept(path, 0)) {
         for (const id of pathAttrs[path] ?? []) dropNull.add(id);
       }
     }
   };
   visit($.where, false);
-  if (!drop.size && !dropNull.size) return null;
-  return (t) => !drop.has(t[1]) && !(dropNull.has(t[1]) && t[2] === null);
+  if (!drop.size && !dropNull.size && !dropOthers.size) return null;
+  return (t) =>
+    !drop.has(t[1]) && !(dropNull.has(t[1]) && t[2] === null) && !(dropOthers.has(t[1]) && t[2] !== dropOthers.get(t[1]));
 }
 
 // Legacy's refresh lists the session's stale queries, then recomputes each one

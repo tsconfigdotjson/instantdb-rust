@@ -354,7 +354,7 @@ jobs:
   # measured harness seconds (push run 50473670709, scheduled run 50556284131):
   #                                           PR           nightly
   #   fuzz, per seed, one at a time           ~36          ~32
-  #   perms, per wave of up to 4 seeds        ~190         ~400-500
+  #   perms, per wave of up to 5 seeds        ~190         ~400-500
   #   fuzzschema, per wave of 2               ~130         ~200
   #   presence, per wave of up to 3           ~130-155     ~140
   #   storagefuzz, per wave (4)               ~100         ~145
@@ -607,7 +607,10 @@ jobs:
           # 138927 (scheduled run 53006138394): a rolled-back mixed lookup tx
           # reordered a page both servers return whole, so only its start
           # cursor differed; a fixed regression covers the shape on every seed.
-          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286 135073 137220 138745 138927"
+          # 139268 (scheduled run 53203968419): an update-mode write of an
+          # entity such a tx deleted. Those txs are now replayed to legacy with
+          # the direct id, so nothing after them differs or is masked.
+          FUZZ_SEEDS: "42 99 1 2 3 4 5 6 7 8 9 10 31201 31255 31299 31586 31642 32047 32063 32139 32141 32446 32741 32747 32755 32756 32758 32759 128235 128258 128362 128465 129233 130167 130175 130199 130211 130234 130235 130445 130457 130463 131581 131903 131915 131924 132259 132263 132410 134286 135073 137220 138745 138927 139268"
           FUZZ_ROUNDS: "400"
           # 9 stays in the PR list: its nightly run (45620798435) caught
           # legacy's refresh 500 from a cancelled shared datalog computation
@@ -619,12 +622,14 @@ jobs:
           # reach its op; 108291 (op 94: a page-subscribe after a stale legacy
           # first page) is inside the PR depth. So is 111460 (scheduled run
           # 52509080458, op 148: on an admin socket, `fields` hides the nested
-          # link of an entity a link step alone made on legacy).
-          FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291 108432 111460"
+          # link of an entity a link step alone made on legacy) and 111770
+          # (scheduled run 53172910927, op 165: a paged `or` under a nested
+          # owner where, legacy's DISTINCT ON where row again).
+          FUZZ_PERMS_SEEDS: "7 8 9 17 108282 108291 108432 111460 111770"
           FUZZ_PERMS_ROUNDS: ${{ (github.event_name == 'schedule' || inputs.nightly) && '300' || '120' }}
-          # a leg's perms seeds are one wave of at most four (PR 4 + 4, nightly
-          # 20 = 8 pinned + 12 fresh over five legs)
-          FUZZ_PERMS_JOBS: "4"
+          # a leg's perms seeds are one wave of at most five (PR 5 + 4, nightly
+          # 21 = 9 pinned + 12 fresh over five legs)
+          FUZZ_PERMS_JOBS: "5"
           # 110 is the re-join-after-leave lost-snapshot seed from the
           # 2026-11-08 scheduled run; run presence at the same depth in PRs so
           # the harness's fresh-snapshot wait is exercised.
